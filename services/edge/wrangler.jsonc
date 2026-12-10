@@ -1,0 +1,27 @@
+// Secrets (not committed): JWT_SECRET, at least 32 random bytes, for HS256 access tokens.
+//   Production: `npx wrangler secret put JWT_SECRET`. Local: `JWT_SECRET=...` in services/edge/.dev.vars.
+// Placeholders to replace before going live: database_id, APP_DOMAIN (passkey RP ID), INGEST_DOMAIN,
+//   APPLE_APP_ID (served in apple-app-site-association) and MAIL_FROM (an Email Sending domain sender).
+{
+  "name": "peanut-count-edge",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-10",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": { "bindings": [{ "name": "LEDGER", "class_name": "UserLedger" }] },
+  // Finishes account deletions that failed part-way (users.deleting = 1).
+  "triggers": { "crons": ["*/30 * * * *"] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["UserLedger"] }],
+  "d1_databases": [{
+    "binding": "REGISTRY",
+    "database_name": "peanut-registry",
+    "database_id": "00000000-0000-4000-8000-000000000000"
+  }],
+  "r2_buckets": [{ "binding": "BACKUPS", "bucket_name": "peanut-backups" }],
+  "send_email": [{ "name": "EMAIL" }],
+  "vars": {
+    "APP_DOMAIN": "ledger.example.com",
+    "INGEST_DOMAIN": "ingest.example.com",
+    "APPLE_APP_ID": "TEAMID.com.example.peanut",
+    "MAIL_FROM": "login@ledger.example.com"
+  }
+}
