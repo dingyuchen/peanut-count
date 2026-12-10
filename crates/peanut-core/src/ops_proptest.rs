@@ -193,6 +193,8 @@ struct World {
     ledger_rejections: BTreeSet<&'static str>,
     /// Entry types of accepted creates.
     created: BTreeSet<&'static str>,
+    /// Entry types of accepted amends.
+    amended: BTreeSet<&'static str>,
 }
 
 impl World {
@@ -205,6 +207,7 @@ impl World {
             unmerges_checked: 0,
             ledger_rejections: BTreeSet::new(),
             created: BTreeSet::new(),
+            amended: BTreeSet::new(),
         };
         for account in ["Liabilities:Card", "Assets:Bank"]
             .into_iter()
@@ -266,8 +269,14 @@ impl World {
                 if let Op::Unmerge { merge_op } = &op {
                     self.check_unmerge(merge_op);
                 }
-                if let Op::Create { entry } = &op {
-                    self.created.insert(entry_type(entry));
+                match &op {
+                    Op::Create { entry } => {
+                        self.created.insert(entry_type(entry));
+                    }
+                    Op::Amend { entry, .. } => {
+                        self.amended.insert(entry_type(entry));
+                    }
+                    _ => {}
                 }
                 self.history.push((id, committed.op));
                 self.accepted += 1;
@@ -402,13 +411,30 @@ impl World {
                 counter,
                 confirm,
             } => {
-                let target = self.select(target, draft);
-                let mut entry = match self.state.entry(&target) {
-                    Some(entry @ Entry::Transaction { .. }) => serde_json::to_value(entry).unwrap(),
-                    _ => json!({"type": "transaction", "date": "2026-01-05", "narration": "New"}),
+                let target = self.select(target, |entry, status| {
+                    draft(entry, status)
+                        || (status == Status::Active && matches!(entry, Entry::Budget { .. }))
+                });
+                let entry = match self.state.entry(&target) {
+                    Some(entry @ Entry::Budget { .. }) => {
+                        let mut entry = serde_json::to_value(entry).unwrap();
+                        entry["amount"]["number"] = json!(money(*cents));
+                        entry
+                    }
+                    found => {
+                        let mut entry = match found {
+                            Some(entry @ Entry::Transaction { .. }) => {
+                                serde_json::to_value(entry).unwrap()
+                            }
+                            _ => json!({
+                                "type": "transaction", "date": "2026-01-05", "narration": "New"
+                            }),
+                        };
+                        entry["flag"] = json!(if *confirm { "*" } else { "!" });
+                        entry["postings"] = postings(*cents, *counter);
+                        entry
+                    }
                 };
-                entry["flag"] = json!(if *confirm { "*" } else { "!" });
-                entry["postings"] = postings(*cents, *counter);
                 json!({"op": "amend", "target": target, "entry": entry})
             }
             Action::Void(target) => json!({"op": "void", "target": self.select(target, draft)}),
@@ -566,6 +592,7 @@ fn generated_sequences_exercise_every_op_kind() {
     let mut runner = proptest::test_runner::TestRunner::deterministic();
     let mut kinds = BTreeSet::new();
     let mut created = BTreeSet::new();
+    let mut amended = BTreeSet::new();
     let mut ledger_rejections = BTreeSet::new();
     let mut unmerges_checked = 0;
     for _ in 0..64 {
@@ -576,10 +603,12 @@ fn generated_sequences_exercise_every_op_kind() {
             kinds.insert(op.kind());
         }
         created.extend(world.created);
+        amended.extend(world.amended);
         ledger_rejections.extend(world.ledger_rejections);
         unmerges_checked += world.unmerges_checked;
     }
     assert!(created.is_superset(&BTreeSet::from(["balance", "budget", "close", "reverse"])));
+    assert_eq!(amended, BTreeSet::from(["budget", "transaction"]));
     // A balance assertion or closed account blocks ops the op rules allow, atomically.
     assert!(ledger_rejections.is_superset(&BTreeSet::from(["amend", "unmerge", "void"])));
     assert!(

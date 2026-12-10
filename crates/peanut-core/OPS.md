@@ -133,7 +133,8 @@ drafts only.
 ```
 
 Marks a draft (`!`) transaction or a budget `voided`. Voided directives stay in the
-log but leave balances, budgets, reports and export.
+log but leave balances, budgets, reports and export. A draft that is the `keep` of a
+merge in effect (a draft hold that absorbed an email) cannot be voided: unmerge first.
 
 ### `merge`
 
@@ -207,10 +208,22 @@ metadata and links), `absorb` returns to `active` as the same draft, and the mer
 alias is forgotten. The export and every materialized row are then byte-identical to
 those before the merge.
 
-Unmerge is rejected with `invariant` if `keep` changed after the merge, that is, if
-it was reversed or kept in a later merge. To undo stacked merges into one entry, undo
-the latest first. Ledger validation still applies. For example, a balance assertion
-that depends on a settled amount can block undoing a hold→settled merge.
+Unmerge is rejected with `invariant` if `keep` changed after the merge:
+
+- `keep` was kept in a later merge, or absorbed by one (a draft hold, see `merge`
+  step 2). Undo that later merge first; stacked and chained merges unwind latest
+  first.
+- `keep` was amended or reversed. That is permanent: the merge can no longer be undone.
+
+Only a merge that leaves `keep` a draft, one that absorbed a hold, allows an amend of
+`keep` at all. Such a `keep` cannot be voided while the merge is in effect (`void`
+fails with `invariant`, "unmerge first"), so the absorbed email never disappears with
+it. Ledger validation still applies. For example, a balance assertion that depends on
+a settled amount can block undoing a hold→settled merge.
+
+**For clients (M6):** after a hold-absorb merge, `undoable` turns false on any edit of
+`keep`. Offer Undo before the edit, for example when the user opens the draft to
+categorize it.
 
 ### `dismiss_duplicate`
 
@@ -235,7 +248,7 @@ last on the resulting ledger and fail with `invariant`.
 | voided or merged | `merged` | `merged` | `merged` | `merged` | `merged` |
 | `*` transaction | `invariant` | `invariant` | ok | `invariant` | ok |
 | `*` transaction that was reversed | `invariant` | `invariant` | `invariant` | `invariant` | `invariant` |
-| `!` transaction | ok | ok with `possible_duplicate_of`, else `invariant` | ok | ok if `meta.source = "email"`, else `invariant` | `invariant` |
+| `!` transaction | ok, except `void` of the `keep` of a merge in effect: `invariant` | ok with `possible_duplicate_of`, else `invariant` | ok | ok if `meta.source = "email"`, else `invariant` | `invariant` |
 | budget | ok (`amend` with a budget) | `invariant` | `invariant` | `invariant` | `invariant` |
 | other directive (open, close, balance, price, reversal, ...) | `invariant` | `invariant` | `invariant` | `invariant` | `invariant` |
 
@@ -344,7 +357,7 @@ exports exactly to Beancount, so a committed ledger can always be exported.
 ```
 
 `merges` lists merges in effect in commit order. `undoable` is false when `keep`
-changed after the merge. Ledger rules can still reject an unmerge that is undoable by
+changed after the merge (see `unmerge`). Ledger rules can still reject an unmerge that is undoable by
 this flag.
 
 ## Beancount export

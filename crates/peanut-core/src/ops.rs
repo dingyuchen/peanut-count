@@ -369,6 +369,13 @@ impl LedgerState {
             }
             Op::Void { target } => {
                 self.editable(&target, "target")?;
+                // A draft hold that absorbed an email is still a draft. Voiding it would
+                // drop the absorbed entry with no way back, so the merge must go first.
+                if let Some(merge_op) = self.merge_keeping(&target) {
+                    return Err(OpError::invariant(format!(
+                        "target {target} is the keep of merge {merge_op}; unmerge first"
+                    )));
+                }
                 let version = self.tick();
                 let directive = self.directive_mut(&target)?;
                 directive.status = Status::Voided;
@@ -693,11 +700,30 @@ impl LedgerState {
     }
 
     /// Why a merge can no longer be undone exactly, if it cannot.
+    /// The latest merge in effect whose `keep` is `id`.
+    fn merge_keeping(&self, id: &str) -> Option<&str> {
+        self.merge_order.iter().rev().find_map(|merge_op| {
+            let merge = &self.merges[merge_op];
+            (!merge.undone && merge.keep == id).then_some(merge_op.as_str())
+        })
+    }
+
     fn unmerge_conflict(&self, merge: &MergeRecord) -> Option<String> {
         let keep = self.directives.get(&merge.keep)?;
-        if keep.status != Status::Active || keep.version != merge.keep_version_after {
+        if keep.status != Status::Active {
             return Some(format!(
-                "keep {} changed after the merge (it was reversed or merged again)",
+                "keep {} was {} after the merge; undo that first",
+                merge.keep,
+                match keep.status {
+                    Status::Merged => "absorbed by a later merge",
+                    _ => "voided",
+                }
+            ));
+        }
+        if keep.version != merge.keep_version_after {
+            return Some(format!(
+                "keep {} changed after the merge: it was amended, reversed or kept in a \
+                 later merge. Undo a later merge first; an amend or reversal stays",
                 merge.keep
             ));
         }

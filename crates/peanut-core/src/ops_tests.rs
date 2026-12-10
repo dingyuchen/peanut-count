@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use crate::{
     ledger::{Entry, Flag, Ledger},
-    ops::{Alias, ErrorCode, LedgerState, Op, Status},
+    ops::{Alias, ErrorCode, LedgerState, Op, OpError, Status},
     test_support::bean_check,
 };
 
@@ -1154,4 +1154,81 @@ fn a_draft_hold_can_be_absorbed_again_and_unwinds_last_first() {
     assert_eq!(snapshot(&state), after_m1);
     assert_eq!(outcome(&mut state, "u1", unmerge("m1")), "ok");
     assert_eq!(snapshot(&state), before);
+}
+
+// Re-review R1: a merge that absorbed a hold leaves `keep` a draft.
+
+fn hold_absorbed() -> LedgerState {
+    let mut ops = base();
+    ops.extend([
+        ("keep", create(manual("!", "50.00", json!({})))),
+        ("hold", create(email("55.00", "h", "auth_hold"))),
+        (
+            "m1",
+            json!({"op": "merge", "keep": "keep", "absorb": "hold", "auto": true}),
+        ),
+    ]);
+    state(&ops)
+}
+
+fn unmerge_error(state: &mut LedgerState, merge_op: &str) -> OpError {
+    let body = op(unmerge(merge_op));
+    let error = state.commit("u", body).unwrap_err();
+    assert_eq!(error.code, ErrorCode::Invariant, "{error}");
+    error
+}
+
+#[test]
+fn amending_a_hold_absorbing_keep_disables_undo() {
+    let mut state = hold_absorbed();
+    let mut entry = serde_json::to_value(state.entry("keep").unwrap()).unwrap();
+    entry["narration"] = json!("Dinner");
+    let amend = json!({"op": "amend", "target": "keep", "entry": entry});
+    state.commit("categorize", op(amend)).unwrap();
+    assert!(!state.merges()[0].undoable);
+    let error = unmerge_error(&mut state, "m1");
+    assert!(error.message.contains("it was amended"), "{error}");
+}
+
+#[test]
+fn voiding_a_merge_keep_requires_unmerge_first() {
+    let mut state = hold_absorbed();
+    let before = snapshot(&state);
+    let error = state
+        .clone()
+        .commit("v", op(json!({"op": "void", "target": "keep"})))
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Invariant);
+    assert!(
+        error.message.contains("keep of merge m1; unmerge first"),
+        "{error}"
+    );
+    assert_eq!(snapshot(&state), before);
+
+    assert_eq!(outcome(&mut state, "undo", unmerge("m1")), "ok");
+    let voided = state
+        .commit("v", op(json!({"op": "void", "target": "keep"})))
+        .unwrap();
+    assert_eq!(
+        voided.status_changes,
+        [("keep".to_string(), Status::Voided)]
+    );
+    // The hold came back with the unmerge and stays.
+    assert_eq!(state.status("hold"), Some(Status::Active));
+}
+
+#[test]
+fn an_absorbed_keep_blocks_undo_until_the_later_merge_is_undone() {
+    let mut state = hold_absorbed();
+    let card = op(create(manual("*", "55.00", json!({}))));
+    state.commit("card", card).unwrap();
+    let chain = json!({"op": "merge", "keep": "card", "absorb": "keep"});
+    assert_eq!(outcome(&mut state, "m2", chain), "ok");
+    let error = unmerge_error(&mut state, "m1");
+    assert!(
+        error.message.contains("absorbed by a later merge"),
+        "{error}"
+    );
+    assert_eq!(outcome(&mut state, "u2", unmerge("m2")), "ok");
+    assert_eq!(outcome(&mut state, "u1", unmerge("m1")), "ok");
 }
