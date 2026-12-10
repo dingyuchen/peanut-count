@@ -115,7 +115,8 @@ pub struct PayeeHistory {
     pub account: String,
 }
 
-fn lookup_key(s: &str) -> String {
+/// Whitespace-collapsed lowercase text: how merchant aliases and category rules are looked up.
+pub(crate) fn lookup_key(s: &str) -> String {
     s.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
