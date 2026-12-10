@@ -77,6 +77,10 @@ final class Flow: XCTestCase {
         // An empty field reports its placeholder; Find is enabled only once both fields hold
         // text, so a value equal to the placeholder with Find enabled is a prefilled default.
         if let old = field.value as? String, old != placeholder || (app.buttons["Find transactions"].exists && app.buttons["Find transactions"].isEnabled) {
+            // The tap can leave the cursor inside the value: tap the trailing edge of the
+            // focused field so the deletes remove all of it.
+            field.coordinate(withNormalizedOffset: CGVector(dx: 0.96, dy: 0.5)).tap()
+            pause(0.3)
             field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: old.count))
         }
         for (index, key) in text.enumerated() {
