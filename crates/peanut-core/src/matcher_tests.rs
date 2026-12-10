@@ -164,9 +164,11 @@ fn merchant_similarity_uses_tokens_and_trigrams() {
         ("Blue Bottle", "BLUE BOTTLE COFFEE", 0.6, 0.99),
         ("STARBUCKS STORE 12345", "Starbucks", 0.6, 0.99),
         ("McDonald's", "MCDONALDS 0042 SG", 1.0, 1.0),
-        // A generic word or a bare brand is not enough for an automatic merge.
-        ("Coffee", "BLUE BOTTLE COFFEE", 0.0, 0.59),
-        ("Uber", "UBER *TRIP", 0.0, 0.59),
+        // A name contained in the other counts as a match (review finding 6).
+        ("Coffee", "BLUE BOTTLE COFFEE", 0.8, 0.8),
+        ("Uber", "UBER *TRIP", 0.8, 0.8),
+        // Shared words alone are not.
+        ("Blue Bottle Coffee", "BLUE BOTTLE ROASTERS", 0.0, 0.59),
         ("Fictional Mart", "Blue Bottle", 0.0, 0.1),
         ("", "Blue Bottle", 0.0, 0.0),
     ] {
@@ -528,10 +530,10 @@ fn copies_of_one_alert_are_hinted_and_never_merged() {
             hint(&["e1"]),
         ),
         (
-            "a copy dated one day later",
+            "copies carry one date, so a day later is another purchase",
             vec![("e1", alert())],
             email("SQ *BLUE BOTTLE", "4.50", 1, "purchase"),
-            hint(&["e1"]),
+            Outcome::Create,
         ),
         (
             "a copy of an alert already merged and confirmed",
@@ -1027,4 +1029,363 @@ fn the_match_serializes_with_its_outcome_inline() {
         .unwrap(),
         json!({ "outcome": "create", "candidates": [] })
     );
+}
+
+// Regression tests for the M5 review (REVIEW-m5-matcher.md). Each failed before its fix.
+
+fn card(mut entry: Value, last4: &str) -> Value {
+    entry["meta"]["card_last4"] = json!(last4);
+    entry
+}
+
+/// Learned aliases as the Durable Object reads them from `merchant_aliases`.
+fn learned(state: &LedgerState) -> Vec<MerchantAlias> {
+    state
+        .learned_aliases()
+        .into_values()
+        .map(|alias| MerchantAlias {
+            pattern: alias.pattern,
+            payee: alias.payee,
+            account: alias.account,
+        })
+        .collect()
+}
+
+#[test]
+fn review_2_a_shared_alias_payee_never_settles_a_hold_at_another_merchant() {
+    // The user once filed both merchants under one payee, so both emails carry it.
+    let aliases = [
+        alias("KOPITIAM 22", "Lunch"),
+        alias("MCDONALDS 0451", "Lunch"),
+    ];
+    let hold = with(
+        email("KOPITIAM 22", "10.00", 0, "auth_hold"),
+        "payee",
+        json!("Lunch"),
+    );
+    let settled = with(
+        email("MCDONALDS 0451", "12.00", 0, "purchase"),
+        "payee",
+        json!("Lunch"),
+    );
+    let state = ledger(&[("h", hold)]);
+    let matched = run_with(
+        &state,
+        settled.clone(),
+        Source::Email,
+        &Settings::default(),
+        &aliases,
+    );
+    // Linked only through the alias table: worth a look, never merged on its own.
+    assert_eq!(matched.outcome, hint(&["h"]), "{matched:#?}");
+    assert!(!matched.candidates[0].auto);
+
+    // Same amount and day: the two lunches are not copies of one alert either.
+    let state = ledger(&[(
+        "k",
+        with(
+            email("KOPITIAM 22", "12.00", 0, "purchase"),
+            "payee",
+            json!("Lunch"),
+        ),
+    )]);
+    let matched = run_with(
+        &state,
+        settled,
+        Source::Email,
+        &Settings::default(),
+        &aliases,
+    );
+    assert_eq!(matched.outcome, Outcome::Create, "{matched:#?}");
+}
+
+#[test]
+fn review_3_an_automatic_settle_leaves_the_hold_a_draft() {
+    // An automatic merge, made on merchant similarity alone, learns an alias.
+    let mut state = ledger(&[("m", manual("*", "Shell Station", "80.00", 0))]);
+    let request = Request {
+        source: Source::Email,
+        settings: Settings::default(),
+        aliases: &[],
+        merge_op_id: Some("auto-1"),
+    };
+    let incoming = op(create(email("SHELL STATION 1234", "80.00", 0, "purchase")));
+    let committed = matcher::commit(&mut state, "e1", incoming, &request).unwrap();
+    let (_, merged) = committed.merge.expect("an automatic merge");
+    assert!(
+        !merged.alias_changes.is_empty(),
+        "auto merges learn aliases"
+    );
+    let aliases = learned(&state);
+
+    // A week later, a pre-authorization and its settlement: two emails nobody reviewed.
+    let hold = with(
+        email("SHELL STATION 1234", "100.00", 7, "auth_hold"),
+        "payee",
+        json!("Shell Station"),
+    );
+    let settled = with(
+        email("SHELL STATION 1234", "76.00", 7, "purchase"),
+        "payee",
+        json!("Shell Station"),
+    );
+    let mut state = ledger(&[("h", hold)]);
+    let request = Request {
+        source: Source::Email,
+        settings: Settings::default(),
+        aliases: &aliases,
+        merge_op_id: Some("auto-2"),
+    };
+    let committed = matcher::commit(&mut state, "s", op(create(settled)), &request).unwrap();
+    assert_eq!(committed.matched.outcome, merge("h", "s"));
+    let Some(Entry::Transaction {
+        flag,
+        postings,
+        meta,
+        ..
+    }) = state.entry("h")
+    else {
+        panic!("hold entry");
+    };
+    // The settled amount replaces the hold amount, but the entry stays a draft for the user.
+    assert_eq!(*flag, Flag::Draft);
+    assert_eq!(postings[0].units.number.to_string(), "-76.00");
+    assert_eq!(meta["auto_merged"], "true");
+}
+
+#[test]
+fn review_4_alerts_for_different_cards_never_match() {
+    let aliases = [alias("UBER *TRIP", "Uber")];
+    let uber = |amount: &str, kind: &str, last4: &str| {
+        card(
+            with(email("UBER *TRIP", amount, 0, kind), "payee", json!("Uber")),
+            last4,
+        )
+    };
+    let alert = |last4: &str| card(email("SQ *BLUE BOTTLE", "4.50", 0, "purchase"), last4);
+    let merged = |last4: &str| {
+        vec![
+            ("m", manual("*", "Blue Bottle", "4.50", 0)),
+            ("e", alert(last4)),
+            (
+                "x",
+                json!({ "op": "merge", "keep": "m", "absorb": "e", "auto": true }),
+            ),
+        ]
+    };
+    for (name, ops, incoming, expected) in [
+        (
+            "a hold on one card settled on another",
+            vec![("h", uber("50.00", "auth_hold", "1111"))],
+            uber("55.00", "purchase", "2222"),
+            Outcome::Create,
+        ),
+        (
+            "the same hold and card settles",
+            vec![("h", uber("50.00", "auth_hold", "1111"))],
+            uber("55.00", "purchase", "1111"),
+            merge("h", "new"),
+        ),
+        (
+            "two same-day alerts on two cards are not copies",
+            vec![("a", alert("1111"))],
+            alert("2222"),
+            Outcome::Create,
+        ),
+        (
+            "two same-day alerts on one card may be copies",
+            vec![("a", alert("1111"))],
+            alert("1111"),
+            hint(&["a"]),
+        ),
+        (
+            "a manual entry that absorbed another card's alert",
+            merged("1111"),
+            alert("2222"),
+            Outcome::Create,
+        ),
+        (
+            "an alert without a card number is not gated",
+            vec![("a", alert("1111"))],
+            email("SQ *BLUE BOTTLE", "4.50", 0, "purchase"),
+            hint(&["a"]),
+        ),
+    ] {
+        let state = ledger(&ops);
+        let matched = run_with(
+            &state,
+            incoming,
+            Source::Email,
+            &Settings::default(),
+            &aliases,
+        );
+        assert_eq!(matched.outcome, expected, "{name}: {matched:#?}");
+    }
+    // A manual entry never carries a card number, so it still absorbs a card alert.
+    let state = ledger(&[("e", alert("1111"))]);
+    let matched = run(
+        &state,
+        manual("*", "Blue Bottle", "4.50", 0),
+        Source::Device,
+    );
+    assert_eq!(matched.outcome, merge("new", "e"));
+}
+
+#[test]
+fn review_6_common_alert_forms_contain_the_manual_name() {
+    for (a, b) in [
+        ("Starbucks", "STARBUCKS COFFEE"),
+        ("Starbucks", "STARBUCKS COFFEE (1234)"),
+        ("Uber", "UBER *TRIP"),
+        ("Uber", "UBER *EATS"),
+        ("Grab", "GRAB*FOOD"),
+        ("McDonald's", "MCDONALD'S RESTAURANT"),
+        ("FairPrice", "NTUC FAIRPRICE XTRA"),
+        ("Cold Storage", "COLD STORAGE JELITA"),
+        ("The Coffee Bean", "Coffee Bean"),
+    ] {
+        let value = similarity(a, b);
+        assert!(value >= 0.8, "{a:?} / {b:?}: {value}");
+        assert_eq!(value, similarity(b, a), "{a:?} / {b:?} is symmetric");
+    }
+    for (a, b, why) in [
+        (
+            "UBER *TRIP",
+            "UBER *EATS",
+            "neither name contains the other",
+        ),
+        ("KFC", "KFC HOLDINGS", "a name under four letters"),
+        (
+            "Amazon",
+            "AMZN Mktp US",
+            "abbreviations need a learned alias",
+        ),
+    ] {
+        let value = similarity(a, b);
+        assert!(value < 0.6, "{a:?} / {b:?} ({why}): {value}");
+    }
+    // The common case now merges instead of turning a confirmed entry into a draft.
+    let state = ledger(&[("e", email("STARBUCKS COFFEE (1234)", "6.80", 0, "purchase"))]);
+    let matched = run(&state, manual("*", "Starbucks", "6.80", 0), Source::Device);
+    assert_eq!(matched.outcome, merge("new", "e"), "{matched:#?}");
+}
+
+#[test]
+fn review_7_a_next_day_repeat_purchase_still_merges() {
+    // Yesterday's coffee merged with its own alert; today's entry waits for today's alert.
+    let state = ledger(&[
+        ("m1", manual("*", "Blue Bottle", "4.50", 0)),
+        ("e1", email("SQ *BLUE BOTTLE", "4.50", 0, "purchase")),
+        (
+            "x",
+            json!({ "op": "merge", "keep": "m1", "absorb": "e1", "auto": true }),
+        ),
+        ("m2", manual("*", "Blue Bottle", "4.50", 1)),
+    ]);
+    let matched = run(
+        &state,
+        email("SQ *BLUE BOTTLE", "4.50", 1, "purchase"),
+        Source::Email,
+    );
+    assert_eq!(matched.outcome, merge("m2", "new"), "{matched:#?}");
+
+    // Copies come from one template: an alert read by another template is another purchase.
+    let state = ledger(&[("a", email("SQ *BLUE BOTTLE", "4.50", 0, "purchase"))]);
+    let mut other = email("SQ *BLUE BOTTLE", "4.50", 0, "purchase");
+    other["meta"]["extractor_id"] = json!("template:other-bank:v1");
+    let mut copy = other.clone();
+    copy["meta"]["extractor_id"] = json!("template:example-bank:v1");
+    let state_with_template = ledger(&[("a", copy)]);
+    assert_eq!(
+        run(&state_with_template, other.clone(), Source::Email).outcome,
+        Outcome::Create
+    );
+    assert_eq!(run(&state, other, Source::Email).outcome, hint(&["a"]));
+}
+
+#[test]
+fn review_8_different_reference_numbers_are_different_merchants() {
+    for (a, b, low, high) in [
+        ("Hotel 1888", "HOTEL 1929", 0.0, 0.5),
+        ("Gate 8888", "Gate 1234", 0.0, 0.5),
+        ("SHELL STATION 1234", "SHELL STATION 5678", 0.0, 0.5),
+        ("SHELL STATION 1234", "Shell Station 1234", 1.0, 1.0),
+        // A reference on one side only says nothing.
+        ("Shell Station", "SHELL STATION 1234", 1.0, 1.0),
+    ] {
+        let value = similarity(a, b);
+        assert!(
+            (low..=high).contains(&value),
+            "{a:?} / {b:?}: {value} not in {low}..={high}"
+        );
+    }
+    let state = ledger(&[("m", manual("*", "Hotel 1888", "200.00", 0))]);
+    let matched = run(
+        &state,
+        email("HOTEL 1929", "200.00", 0, "purchase"),
+        Source::Email,
+    );
+    assert_eq!(matched.outcome, hint(&["m"]), "{matched:#?}");
+}
+
+#[test]
+fn every_arrival_order_of_two_identical_coffees_keeps_both() {
+    // Two manual coffees and their two alerts, committed in each of the 24 orders.
+    let items = [
+        ("m1", Source::Device, manual("*", "Blue Bottle", "4.50", 0)),
+        ("m2", Source::Device, manual("*", "Blue Bottle", "4.50", 0)),
+        (
+            "e1",
+            Source::Email,
+            with(
+                email("SQ *BLUE BOTTLE", "4.50", 0, "purchase"),
+                "links",
+                json!(["email-a"]),
+            ),
+        ),
+        (
+            "e2",
+            Source::Email,
+            with(
+                email("SQ *BLUE BOTTLE", "4.50", 0, "purchase"),
+                "links",
+                json!(["email-b"]),
+            ),
+        ),
+    ];
+    let mut orders = Vec::new();
+    for n in 0..256_usize {
+        let order = [n % 4, n / 4 % 4, n / 16 % 4, n / 64];
+        if (0..4).all(|i| order.contains(&i)) {
+            orders.push(order);
+        }
+    }
+    assert_eq!(orders.len(), 24);
+    for order in orders {
+        let mut state = ledger(&[]);
+        let mut merges = 0;
+        for (n, &i) in order.iter().enumerate() {
+            let (id, source, entry) = &items[i];
+            let merge_op_id = format!("merge-{n}");
+            let request = Request {
+                source: *source,
+                settings: Settings::default(),
+                aliases: &[],
+                merge_op_id: Some(&merge_op_id),
+            };
+            let committed =
+                matcher::commit(&mut state, id, op(create(entry.clone())), &request).unwrap();
+            merges += usize::from(committed.merge.is_some());
+        }
+        let transactions = state
+            .directives()
+            .filter(|(_, entry, status)| {
+                *status == Status::Active && matches!(entry, Entry::Transaction { .. })
+            })
+            .count();
+        // Never merged while two candidates are open, and never both coffees in one.
+        assert!(merges <= 2, "{order:?}: {merges} merges");
+        assert_eq!(transactions, 4 - merges, "{order:?}");
+        assert!(transactions >= 2, "{order:?}: a coffee disappeared");
+    }
 }

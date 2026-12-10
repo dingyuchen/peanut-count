@@ -32,6 +32,14 @@ pub const AUTO_DAYS: u32 = 1;
 pub const MAX_HINTS: usize = 10;
 /// The counter-account the email pipeline falls back to.
 pub const UNCATEGORIZED: &str = "Expenses:Uncategorized";
+/// Similarity given to a merchant name whose tokens all appear in the other name.
+pub const CONTAINED: f64 = 0.8;
+/// The most similarity two names with different reference numbers can have.
+pub const DIFFERENT_REFERENCES: f64 = 0.5;
+/// The last four digits of the card an email alert names.
+const META_CARD_LAST4: &str = "card_last4";
+/// The template or model that read an email alert.
+const META_EXTRACTOR_ID: &str = "extractor_id";
 
 /// Where the incoming op came from.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -188,6 +196,13 @@ pub fn match_entry(
         if days_between(incoming.date, other.date) > MAX_DAYS {
             continue;
         }
+        // Alerts for different cards of one account are different purchases.
+        if let (Some(mine), Some(theirs)) =
+            (incoming.meta(META_CARD_LAST4), other.meta(META_CARD_LAST4))
+            && mine != theirs
+        {
+            continue;
+        }
         let (relation, email, manual) = match source {
             Source::Email => {
                 if reversed.contains(other_id) {
@@ -277,8 +292,11 @@ fn score(
     let (exact_amount, amount) = amount_score(&email_amount, &manual_amount, hold)?;
     let days = days_between(email.date, manual.date);
     let via_alias = via_alias(email, manual, aliases);
-    let merchant = if via_alias {
-        1.0
+    // Two email entries compare the bank's own texts. Their payees may both come from
+    // the alias table, which can file different merchants under one payee.
+    let both_emails = matches!(relation, Relation::Settle | Relation::Duplicate);
+    let direct = if both_emails {
+        similarity(merchant_text(email), merchant_text(manual))
     } else {
         let others = names(manual);
         names(email)
@@ -286,24 +304,32 @@ fn score(
             .flat_map(|a| others.iter().map(move |b| similarity(a, b)))
             .fold(0.0, f64::max)
     };
-    let merchant = round(merchant);
+    let direct = round(direct);
+    // A learned alias makes a pair worth a hint whatever the texts say.
+    let merchant = if via_alias { 1.0 } else { direct };
     let date = 1.0 - f64::from(days) / f64::from(MAX_DAYS + 1);
     let score = round(0.5 * amount + 0.3 * merchant + 0.2 * date);
-    let merchant_ok = via_alias || merchant >= settings.merchant_threshold;
+    let similar = direct >= settings.merchant_threshold;
     let near = days <= AUTO_DAYS;
     let other = candidate.0;
     // A candidate with an open review of its own is never merged automatically.
     let auto = !other.hinted()
         && near
         && match relation {
-            Relation::Keep | Relation::Absorb => exact_amount && merchant_ok,
-            // A confirmed hold's amount is final, so only a draft hold can take a new one.
-            Relation::Settle => via_alias && (exact_amount || other.flag == Flag::Draft),
+            Relation::Keep | Relation::Absorb => exact_amount && (via_alias || similar),
+            // A hold settles only at a merchant the user has named before (an alias for
+            // the settled alert's text) whose text matches the hold's directly. A
+            // confirmed hold's amount is final, so only a draft hold takes a new one.
+            Relation::Settle => {
+                known_merchant(incoming.0, aliases)
+                    && similar
+                    && (exact_amount || other.flag == Flag::Draft)
+            }
             Relation::Duplicate => false,
         };
     let included = match relation {
-        // Another copy of an alert: same account, amount, day (±1) and merchant.
-        Relation::Duplicate => near && merchant_ok,
+        // Another copy of an alert: the same card, amount, date, bank text and template.
+        Relation::Duplicate => days == 0 && similar && same_template(email, manual),
         _ => auto || score >= settings.hint_threshold,
     };
     included.then(|| Candidate {
@@ -316,6 +342,29 @@ fn score(
         via_alias,
         auto,
     })
+}
+
+/// The bank's merchant text of an email entry, or its payee (or narration) without one.
+fn merchant_text<'a>(side: &Side<'a>) -> &'a str {
+    side.bank_merchant().unwrap_or_else(|| names(side)[0])
+}
+
+/// True when a learned alias names this side's bank text.
+fn known_merchant(side: &Side, aliases: &[MerchantAlias]) -> bool {
+    side.bank_merchant().is_some_and(|text| {
+        let key = lookup_key(text);
+        aliases
+            .iter()
+            .any(|alias| lookup_key(&alias.pattern) == key)
+    })
+}
+
+/// Copies of one alert were read by one template. Unknown on either side passes.
+fn same_template(a: &Side, b: &Side) -> bool {
+    match (a.meta(META_EXTRACTOR_ID), b.meta(META_EXTRACTOR_ID)) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
 }
 
 /// The source-account amounts of the pair: the email side's first posting (the email
@@ -446,6 +495,12 @@ const NOISE_TOKENS: &[&str] = &[
 ///    numbers) and noise tokens (`NOISE_TOKENS`). If that drops every token, keep them all.
 /// 6. Join the tokens with single spaces.
 pub fn normalize_merchant(text: &str) -> String {
+    tokens(text).0.join(" ")
+}
+
+/// The normalized tokens of merchant text (`normalize_merchant`), and the reference
+/// tokens that step 5 found.
+fn tokens(text: &str) -> (Vec<String>, BTreeSet<String>) {
     let lower = text.to_lowercase();
     let mut rest = lower.trim_start();
     for prefix in PROCESSOR_PREFIXES {
@@ -461,41 +516,79 @@ pub fn normalize_merchant(text: &str) -> String {
         .filter(|c| !matches!(c, '\'' | '’'))
         .map(|c| if c.is_alphanumeric() { c } else { ' ' })
         .collect();
-    let tokens: Vec<&str> = cleaned.split_whitespace().collect();
-    let kept: Vec<&str> = tokens
+    let all: Vec<&str> = cleaned.split_whitespace().collect();
+    let reference =
+        |token: &str| token.chars().count() >= 4 && token.chars().any(|c| c.is_ascii_digit());
+    let references = all
+        .iter()
+        .filter(|token| reference(token))
+        .map(|token| (*token).to_owned())
+        .collect();
+    let kept: Vec<&str> = all
         .iter()
         .copied()
-        .filter(|token| {
-            let reference = token.chars().count() >= 4 && token.chars().any(|c| c.is_ascii_digit());
-            !reference && !NOISE_TOKENS.contains(token)
-        })
+        .filter(|token| !reference(token) && !NOISE_TOKENS.contains(token))
         .collect();
-    if kept.is_empty() { tokens } else { kept }.join(" ")
+    let kept = if kept.is_empty() { all } else { kept };
+    (kept.into_iter().map(str::to_owned).collect(), references)
 }
 
-/// Similarity of two merchant texts in `[0, 1]`: the larger of the token Jaccard index
-/// and the trigram Jaccard index of the normalized texts. Trigrams are taken per token,
-/// padded with two spaces before and one after, as PostgreSQL's `pg_trgm` does.
+/// Similarity of two merchant texts in `[0, 1]`, over their normalized tokens:
+///
+/// - 1 when the normalized texts are equal.
+/// - Otherwise the largest of the token Jaccard index, the trigram Jaccard index (taken
+///   per token, padded with two spaces before and one after, as PostgreSQL's `pg_trgm`
+///   does) and `CONTAINED` (0.8) when every token of the name with fewer tokens is a
+///   token of the other and those tokens hold at least four letters: `Starbucks` and
+///   `STARBUCKS COFFEE`, `Uber` and `UBER *TRIP`.
+/// - At most `DIFFERENT_REFERENCES` (0.5) when both texts carry reference numbers and
+///   share none: `HOTEL 1888` and `HOTEL 1929` are different hotels.
 pub fn similarity(a: &str, b: &str) -> f64 {
-    let (a, b) = (normalize_merchant(a), normalize_merchant(b));
+    let ((a, a_references), (b, b_references)) = (tokens(a), tokens(b));
     if a.is_empty() || b.is_empty() {
         return 0.0;
     }
-    if a == b {
-        return 1.0;
-    }
-    let tokens = |text: &str| -> BTreeSet<String> { text.split(' ').map(str::to_owned).collect() };
-    let trigrams = |text: &str| -> BTreeSet<[char; 3]> {
-        let mut grams = BTreeSet::new();
-        for token in text.split(' ') {
-            let padded: Vec<char> = "  ".chars().chain(token.chars()).chain([' ']).collect();
-            for window in padded.windows(3) {
-                grams.insert([window[0], window[1], window[2]]);
+    let value = if a == b {
+        1.0
+    } else {
+        let set = |tokens: &[String]| -> BTreeSet<String> { tokens.iter().cloned().collect() };
+        let trigrams = |tokens: &[String]| -> BTreeSet<[char; 3]> {
+            let mut grams = BTreeSet::new();
+            for token in tokens {
+                let padded: Vec<char> = "  ".chars().chain(token.chars()).chain([' ']).collect();
+                for window in padded.windows(3) {
+                    grams.insert([window[0], window[1], window[2]]);
+                }
             }
-        }
-        grams
+            grams
+        };
+        let (a_set, b_set) = (set(&a), set(&b));
+        let (fewer, more) = if a_set.len() <= b_set.len() {
+            (&a_set, &b_set)
+        } else {
+            (&b_set, &a_set)
+        };
+        let letters: usize = fewer
+            .iter()
+            .map(|token| token.chars().filter(|c| c.is_alphabetic()).count())
+            .sum();
+        let contained = if letters >= 4 && fewer.is_subset(more) {
+            CONTAINED
+        } else {
+            0.0
+        };
+        jaccard(&a_set, &b_set)
+            .max(jaccard(&trigrams(&a), &trigrams(&b)))
+            .max(contained)
     };
-    jaccard(&tokens(&a), &tokens(&b)).max(jaccard(&trigrams(&a), &trigrams(&b)))
+    if !a_references.is_empty()
+        && !b_references.is_empty()
+        && a_references.is_disjoint(&b_references)
+    {
+        value.min(DIFFERENT_REFERENCES)
+    } else {
+        value
+    }
 }
 
 fn jaccard<T: Ord>(a: &BTreeSet<T>, b: &BTreeSet<T>) -> f64 {

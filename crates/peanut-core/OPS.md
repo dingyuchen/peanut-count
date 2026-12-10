@@ -195,6 +195,13 @@ merges. Effects:
    the merge learns the alias `bank_merchant → { payee, account }`. `account` is
    `keep`'s single posting account other than `absorb`'s first posting account (the
    email's source account), or `null` when there is no single such account.
+   Automatic merges learn aliases too. Such an alias is provisional: it lasts while the
+   merge is in effect, an `unmerge` forgets it (restoring any alias it shadowed), and it
+   becomes permanent once the user confirms or edits `keep`, which ends the merge's
+   undo, or simply leaves the merge in place. Because an automatic merge never confirms
+   `keep` (step 2) and a hold settles automatically only when the bank texts match
+   directly (see "Matcher"), a provisional alias can never confirm an entry or join
+   two different merchants on its own.
 
 Example. Before the merge, `manual-1` (a manual draft with a matcher hint) and
 `email-1` are created by:
@@ -352,7 +359,10 @@ unchanged.
    have the same currency, are nonzero and move money in the same direction.
 3. The amounts are equal. A hold (`kind: auth_hold`) on either side allows a
    difference of up to 25% of the hold amount instead.
-4. The candidate has one of the relations below. Reversed entries, and ids containing
+4. When both sides carry `meta.card_last4`, the values are equal. An account hint
+   with an empty `card_last4` maps every card of a bank to one account, and alerts for
+   different cards are different purchases.
+5. The candidate has one of the relations below. Reversed entries, and ids containing
    a comma (which a hint could not name), are never candidates.
 
 The relations:
@@ -370,11 +380,30 @@ The email's `!` entry is always `absorb`; the manual entry or the hold is `keep`
 three decimals. `amount` is 1 when exact, and otherwise `1 − 2 × |difference| / hold
 amount` within the hold tolerance. `merchant` is 1 when a learned alias links the two
 sides (the alias for one side's `bank_merchant` names the other side's payee, or both
-sides' aliases name one payee). Otherwise it is the best similarity between either
-side's payee (or narration, when there is no payee) and `bank_merchant`.
-`similarity(a, b)` is the larger of the token Jaccard index and the trigram Jaccard
-index of the normalized texts. Trigrams are taken per token with two spaces before and
-one after, as PostgreSQL's `pg_trgm` does.
+sides' aliases name one payee). Otherwise it is the direct similarity:
+
+- Between a manual entry and an email, the best similarity between either side's
+  payee (or narration, when there is no payee) and `bank_merchant`.
+- Between two email entries (`settle`, `duplicate`), the similarity of the two
+  `bank_merchant` texts alone. Both payees may come from the alias table, which can
+  file different merchants under one payee ("Lunch").
+
+An alias makes a pair worth a hint, but the automatic criteria below that ask for
+"similar merchants" need the direct similarity to be at least `merchant_threshold`
+(0.6).
+
+`similarity(a, b)` works on normalized tokens:
+
+- 1 when the normalized texts are equal.
+- Otherwise the largest of the token Jaccard index, the trigram Jaccard index (taken
+  per token with two spaces before and one after, as PostgreSQL's `pg_trgm` does), and
+  0.8 when every token of the name with fewer tokens is a token of the other and those
+  tokens hold at least four letters. `Starbucks` and `STARBUCKS COFFEE (1234)`, `Uber`
+  and `UBER *TRIP`, `FairPrice` and `NTUC FAIRPRICE XTRA` match this way; `KFC` (three
+  letters) and abbreviations such as `AMZN Mktp` do not, until the user's first merge
+  teaches an alias.
+- At most 0.5 when both texts carry reference tokens (step 5 of normalization) and
+  share none: `Hotel 1888` and `HOTEL 1929` are different hotels.
 
 **Merchant normalization** is deterministic and locale-independent:
 
@@ -394,15 +423,20 @@ one after, as PostgreSQL's `pg_trgm` does.
 its own, the dates are at most 1 day apart, and:
 
 - `keep` or `absorb`: the amounts are exact and the merchants match (through an alias,
-  or similarity ≥ `merchant_threshold`, 0.6).
-- `settle`: a learned alias links the merchants, and either the amounts are exact or the
-  hold is a draft. A confirmed hold's amount is final.
-- `duplicate`: never. Copies of an alert are not merged into each other, because the
-  merge would confirm an entry nobody has reviewed.
+  or direct similarity ≥ `merchant_threshold`, 0.6).
+- `settle`: the merchant is known (a learned alias names the settled alert's
+  `bank_merchant`), the two bank texts are directly similar (≥ 0.6), and either the
+  amounts are exact or the hold is a draft. A confirmed hold's amount is final. A pair
+  linked only through the alias table is a hint.
+- `duplicate`: never. Copies of an alert are not merged into each other.
+
+An automatic merge never confirms an entry: `keep` keeps its flag (see `merge`, step 2),
+so a settled hold stays a draft until the user reviews it.
 
 A non-automatic candidate is listed when its score is at least `hint_threshold` (0.6).
-A `duplicate` candidate is listed only when the dates are at most 1 day apart and the
-merchants match.
+A `duplicate` candidate is listed only when it looks like another copy of the same
+alert: the same date, directly similar bank texts and, when both record one, the same
+`extractor_id`. A repeat purchase on the next day is not a copy.
 
 **Outcome.**
 
