@@ -8107,6 +8107,1401 @@
    },
    "core": "invariant",
    "client": "invariant"
+  },
+  {
+   "name": "editing a draft kept by an automatic merge",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "mine",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "possible_duplicate_of": "draft"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "m-auto",
+     {
+      "op": "merge",
+      "keep": "mine",
+      "absorb": "draft",
+      "auto": true
+     }
+    ]
+   ],
+   "op": {
+    "op": "amend",
+    "target": "mine",
+    "entry": {
+     "type": "transaction",
+     "date": "2026-01-05",
+     "flag": "!",
+     "payee": "Blue Bottle",
+     "narration": "Coffee",
+     "meta": {
+      "auto_merged": "true",
+      "bank_merchant": "SQ *BLUE BOTTLE",
+      "kind": "purchase",
+      "source": "email"
+     },
+     "postings": [
+      {
+       "account": "Liabilities:Card",
+       "units": {
+        "number": "-4.50",
+        "currency": "SGD"
+       }
+      },
+      {
+       "account": "Expenses:Food",
+       "units": {
+        "number": "4.50",
+        "currency": "SGD"
+       }
+      }
+     ]
+    }
+   },
+   "core": "ok",
+   "client": "ok"
+  },
+  {
+   "name": "confirming a draft kept by an automatic merge",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "mine",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "possible_duplicate_of": "draft"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "m-auto",
+     {
+      "op": "merge",
+      "keep": "mine",
+      "absorb": "draft",
+      "auto": true
+     }
+    ]
+   ],
+   "op": {
+    "op": "amend",
+    "target": "mine",
+    "entry": {
+     "type": "transaction",
+     "date": "2026-01-05",
+     "payee": "Blue Bottle",
+     "narration": "Coffee",
+     "meta": {
+      "auto_merged": "true",
+      "bank_merchant": "SQ *BLUE BOTTLE",
+      "kind": "purchase",
+      "source": "email"
+     },
+     "postings": [
+      {
+       "account": "Liabilities:Card",
+       "units": {
+        "number": "-4.50",
+        "currency": "SGD"
+       }
+      },
+      {
+       "account": "Expenses:Coffee",
+       "units": {
+        "number": "4.50",
+        "currency": "SGD"
+       }
+      }
+     ]
+    }
+   },
+   "core": "ok",
+   "client": "ok"
+  },
+  {
+   "name": "editing a draft kept by a user's merge",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "mine",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "possible_duplicate_of": "draft"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "m-user",
+     {
+      "op": "merge",
+      "keep": "mine",
+      "absorb": "draft"
+     }
+    ]
+   ],
+   "op": {
+    "op": "amend",
+    "target": "mine",
+    "entry": {
+     "type": "transaction",
+     "date": "2026-01-05",
+     "flag": "!",
+     "payee": "Blue Bottle",
+     "narration": "Coffee",
+     "meta": {
+      "auto_merged": "true",
+      "bank_merchant": "SQ *BLUE BOTTLE",
+      "kind": "purchase",
+      "source": "email"
+     },
+     "postings": [
+      {
+       "account": "Liabilities:Card",
+       "units": {
+        "number": "-4.50",
+        "currency": "SGD"
+       }
+      },
+      {
+       "account": "Expenses:Food",
+       "units": {
+        "number": "4.50",
+        "currency": "SGD"
+       }
+      }
+     ]
+    }
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "editing a confirmed entry kept by an automatic merge",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "mine",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "m-auto",
+     {
+      "op": "merge",
+      "keep": "mine",
+      "absorb": "draft",
+      "auto": true
+     }
+    ]
+   ],
+   "op": {
+    "op": "amend",
+    "target": "mine",
+    "entry": {
+     "type": "transaction",
+     "date": "2026-01-05",
+     "flag": "!",
+     "payee": "Blue Bottle",
+     "narration": "Coffee",
+     "meta": {
+      "auto_merged": "true",
+      "bank_merchant": "SQ *BLUE BOTTLE",
+      "kind": "purchase",
+      "source": "email"
+     },
+     "postings": [
+      {
+       "account": "Liabilities:Card",
+       "units": {
+        "number": "-4.50",
+        "currency": "SGD"
+       }
+      },
+      {
+       "account": "Expenses:Food",
+       "units": {
+        "number": "4.50",
+        "currency": "SGD"
+       }
+      }
+     ]
+    }
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "undoing an automatic merge",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "mine",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "possible_duplicate_of": "draft"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "m-auto",
+     {
+      "op": "merge",
+      "keep": "mine",
+      "absorb": "draft",
+      "auto": true
+     }
+    ]
+   ],
+   "op": {
+    "op": "unmerge",
+    "merge_op": "m-auto"
+   },
+   "core": "ok",
+   "client": "ok"
+  },
+  {
+   "name": "undoing an automatic merge after an edit of keep",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "mine",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "possible_duplicate_of": "draft"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "m-auto",
+     {
+      "op": "merge",
+      "keep": "mine",
+      "absorb": "draft",
+      "auto": true
+     }
+    ],
+    [
+     "edit",
+     {
+      "op": "amend",
+      "target": "mine",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "auto_merged": "true",
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Food",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "unmerge",
+    "merge_op": "m-auto"
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "voiding a draft kept by an automatic merge",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "mine",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "possible_duplicate_of": "draft"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "m-auto",
+     {
+      "op": "merge",
+      "keep": "mine",
+      "absorb": "draft",
+      "auto": true
+     }
+    ]
+   ],
+   "op": {
+    "op": "void",
+    "target": "mine"
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "voiding it after an edit ends the automatic merge",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "mine",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "possible_duplicate_of": "draft"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "m-auto",
+     {
+      "op": "merge",
+      "keep": "mine",
+      "absorb": "draft",
+      "auto": true
+     }
+    ],
+    [
+     "edit",
+     {
+      "op": "amend",
+      "target": "mine",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "auto_merged": "true",
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Food",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "void",
+    "target": "mine"
+   },
+   "core": "ok",
+   "client": "ok"
+  },
+  {
+   "name": "undoing an automatic merge ended by a void",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "mine",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "possible_duplicate_of": "draft"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "m-auto",
+     {
+      "op": "merge",
+      "keep": "mine",
+      "absorb": "draft",
+      "auto": true
+     }
+    ],
+    [
+     "edit",
+     {
+      "op": "amend",
+      "target": "mine",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "auto_merged": "true",
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Food",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "gone",
+     {
+      "op": "void",
+      "target": "mine"
+     }
+    ]
+   ],
+   "op": {
+    "op": "unmerge",
+    "merge_op": "m-auto"
+   },
+   "core": "stale_target",
+   "client": "stale_target"
   }
  ]
 }

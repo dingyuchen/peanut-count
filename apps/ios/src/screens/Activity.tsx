@@ -37,13 +37,14 @@ export function ActivityScreen({ synced, state, merges, remote, remoteNote, more
       const merchant = absorbed?.type === 'transaction' ? absorbed.meta?.bank_merchant ?? absorbed.payee ?? 'an email' : 'an email';
       return <View key={record.opId} style={s.card}>
         <View style={{ gap: 2 }}>
-          <Text style={s.headline}>{record.undone ? 'Merge undone' : record.auto ? 'Merged automatically' : 'Merged'}</Text>
+          <Text style={s.headline}>{record.ended === 'voided' ? 'Merge ended' : record.undone ? 'Merge undone' : record.auto ? 'Merged automatically' : 'Merged'}</Text>
           <Text style={s.secondary}>{`${merchant} → ${title}`}{kept ? ` · ${shortDate(kept.date)}` : ''}</Text>
         </View>
         <View style={[s.row, { gap: 8 }]}>
           {record.auto && <Pill label="Auto" />}
           {synced && record.pending && <Pill tone="muted" label="Not synced" />}
         </View>
+        {record.ended === 'voided' && <Text style={s.footnote}>The entry was deleted, so the email is back in Review.</Text>}
         {!record.undone && (undoable
           ? <Button compact variant="secondary" label="Undo" disabled={busy}
             onPress={() => onUndoMerge(record)} />

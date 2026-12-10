@@ -33,8 +33,11 @@ export interface MergeRecord {
   keepVersionBefore: number;
   keepVersionAfter: number;
   absorbVersionBefore: number;
+  // No longer in effect: undone by an `unmerge`, or ended when a void of `keep` past Undo
+  // returned the absorbed entry to review (`ended` says which).
   undone: boolean;
-  // Op ids of the merge and of the unmerge that undid it, and whether each is still pending.
+  ended?: 'unmerged' | 'voided';
+  // Op ids of the merge and of the unmerge or void that ended it, and whether each is still pending.
   pending: boolean;
   undoneBy?: string;
 }
@@ -100,13 +103,18 @@ export class LedgerState {
       }
       case 'void': {
         const directive = this.editable(op.target, 'target');
-        // A draft hold that absorbed an email is still a draft. Voiding it would drop the
-        // absorbed entry with no way back, so the merge must go first.
+        // A draft keep (after an automatic merge, or one that absorbed a hold) is still a
+        // draft. While its merge can be undone exactly, Undo is the way back, so the void
+        // waits for it (OPS.md `void`).
         const keeping = this.mergeKeeping(op.target);
-        if (keeping) invariant(`target ${op.target} is the keep of merge ${keeping}; unmerge first`);
+        if (keeping && this.unmergeConflict(this.mergeRecords.get(keeping)!) === null) {
+          invariant(`target ${op.target} is the keep of merge ${keeping}; unmerge first`);
+        }
         directive.status = 'voided';
         this.touch(directive, pending);
-        effect = { changed: [], statusChanges: [[op.target, 'voided']] };
+        // Past Undo (keep was amended), the void ends its merges and returns each absorbed
+        // email to review rather than dropping it with keep.
+        effect = { changed: [], statusChanges: [[op.target, 'voided'], ...this.endMergesKeeping(opId, op.target, pending)] };
         break;
       }
       case 'merge': effect = this.merge(opId, op.keep, op.absorb, op.auto === true, pending); break;
@@ -326,6 +334,7 @@ export class LedgerState {
     if (kind !== 'merge') invariant(`op ${mergeOp} is a ${kind}, not a merge`);
     const record = this.mergeRecords.get(mergeOp);
     if (!record) invariant(`merge ${mergeOp} has no record`);
+    if (record.ended === 'voided') throw stale(`merge ${mergeOp} ended when its keep ${record.keep} was voided`);
     if (record.undone) throw stale(`merge ${mergeOp} was already undone`);
     const conflict = this.unmergeConflict(record);
     if (conflict) invariant(`cannot unmerge ${mergeOp}: ${conflict}`);
@@ -338,9 +347,27 @@ export class LedgerState {
     absorb.version = record.absorbVersionBefore;
     absorb.pending = pending;
     record.undone = true;
+    record.ended = 'unmerged';
     record.undoneBy = opId;
     record.pending = pending;
     return { changed: [record.keep], statusChanges: [[record.absorb, 'active']] };
+  }
+
+  // Ends every merge in effect whose keep is `id`, which is being voided. Each absorbed
+  // entry returns to active exactly as before its merge, version included.
+  private endMergesKeeping(opId: string, id: string, pending: boolean): [string, Status][] {
+    const changes: [string, Status][] = [];
+    for (const mergeOp of this.mergeOrder) {
+      const record = this.mergeRecords.get(mergeOp)!;
+      if (record.undone || record.keep !== id) continue;
+      Object.assign(record, { undone: true, ended: 'voided', undoneBy: opId, pending });
+      const absorb = this.entries.get(record.absorb)!;
+      absorb.status = 'active';
+      absorb.version = record.absorbVersionBefore;
+      absorb.pending = pending;
+      changes.push([record.absorb, 'active']);
+    }
+    return changes;
   }
 
   // The latest merge in effect whose keep is `id`.

@@ -157,6 +157,23 @@ test('only a user merge confirms keep: an automatic merge leaves its flag, as th
   assert.equal(code(() => state.apply('a', amendOp('manual', tx('*')), { check: true, pending: true })), 'ok');
 });
 
+test('voiding an edited draft past Undo ends its automatic merge and brings the email back', () => {
+  const state = ledger([['manual', createOp(tx('!', { possible_duplicate_of: 'mail' }))], ['mail', createOp(email())]]);
+  const emailRow = () => JSON.stringify(materialize(state, state.get('mail')!));
+  const before = emailRow();
+  state.apply('m1', mergeOp('manual', 'mail', true), { check: true, pending: false });
+  assert.equal(code(() => state.apply('v0', voidOp('manual'), { check: true, pending: true })), 'invariant', 'Undo is the way back');
+  const edited = { ...(state.get('manual')!.entry as TransactionEntry), narration: 'Flat white' };
+  state.apply('e1', amendOp('manual', edited), { check: true, pending: false });
+  assert.deepEqual(state.merges().map((merge) => state.undoable(merge)), [false]);
+  const effect = state.apply('v1', voidOp('manual'), { check: true, pending: true });
+  assert.deepEqual(effect.statusChanges, [['manual', 'voided'], ['mail', 'active']]);
+  assert.equal(state.get('mail')!.status, 'active');
+  assert.equal(emailRow().replace('"pending":1', '"pending":0'), before, 'the email is back exactly as it was');
+  assert.deepEqual(state.merges().map(({ undone, ended, undoneBy }) => [undone, ended, undoneBy]), [[true, 'voided', 'v1']]);
+  assert.equal(code(() => state.apply('u1', unmergeOp('m1'), { check: true, pending: true })), 'stale_target');
+});
+
 test('a confirming amend drops the duplicate hint, and a confirmed entry cannot be created with one', () => {
   const state = ledger([['d', createOp(tx('!', { possible_duplicate_of: 'x' }))]]);
   state.apply('a', amendOp('d', tx('*', { possible_duplicate_of: 'x' })), { check: true, pending: true });
