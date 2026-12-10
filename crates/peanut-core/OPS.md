@@ -1,0 +1,341 @@
+# Ledger ops (body format 2)
+
+The ledger is an append-only log of ops. Each op is stored as `{ "op_id", "body" }`
+and gets a `seq` when the server commits it. This file defines `body`. It is the
+contract between `peanut-core`, the edge `UserLedger` Durable Object, the iOS client
+and the CLI. The Rust types are in [src/ops.rs](src/ops.rs) and
+[src/ledger.rs](src/ledger.rs).
+
+- `op_id` is a nonempty string without control characters (UUIDv7 from clients) and is
+  unique in a ledger.
+- A `create` op adds one directive whose id is the op's `op_id`. Other ops refer to
+  directives by that id. `unmerge` refers to the `op_id` of a `merge` op.
+- Ops apply in `seq` order. Directive dates decide the ledger order: Beancount
+  semantics such as balance assertions follow dates, not `seq`.
+
+## Format versions
+
+`peanut_core::FORMAT` and the WASM `version` function report `2`. The CLI's libSQL
+`peanut_ledger.format` is `2`. A format 2 client upgrades a format 1 libSQL ledger in
+place, and format 1 clients then stop with an "unsupported remote ledger format" error.
+
+| Format | Body |
+| --- | --- |
+| 1 | A bare entry, e.g. `{"type": "open", ...}`. Every v1 body is a create. |
+| 2 | An op object with an `op` key, e.g. `{"op": "void", "target": "..."}`. |
+
+**Telling them apart:** a body that is a JSON object with an `op` key is format 2.
+Anything else is read as a format 1 entry, which means `{"op": "create", "entry": <body>}`.
+Entries never have an `op` field, so the rule is unambiguous. A body with both `op` and
+`type` keys is a `schema` error.
+
+Readers accept both formats everywhere, including in history. Writers always emit the
+canonical format 2 body that `ledger.apply` returns, so the Durable Object never stores
+format 1 bodies. A format 1 entry reads with format 2 defaults: `flag` `*` and no tags,
+links or metadata. Canonical JSON omits those defaults, so a format 1 entry keeps its
+exact bytes inside `create.entry`:
+
+```json
+{"type":"transaction","date":"2026-01-02","payee":"Café","narration":"Flat white","postings":[...]}
+```
+
+becomes
+
+```json
+{"op":"create","entry":{"type":"transaction","date":"2026-01-02","payee":"Café","narration":"Flat white","postings":[...]}}
+```
+
+## Entries
+
+Entry types and their fields are those of format 1 (`open`, `close`, `commodity`,
+`transaction`, `balance`, `price` and `reverse`; see the README), plus the following.
+
+### Transaction additions
+
+```json
+{
+  "type": "transaction",
+  "date": "2026-01-05",
+  "flag": "!",
+  "payee": "Blue Bottle",
+  "narration": "Coffee",
+  "tags": ["coffee"],
+  "links": ["email-8f3a1c"],
+  "meta": {"source": "email", "card_last4": "4242"},
+  "postings": [
+    {"account": "Liabilities:Card", "units": {"number": "-4.50", "currency": "SGD"}},
+    {"account": "Expenses:Coffee", "units": {"number": "4.50", "currency": "SGD"}}
+  ]
+}
+```
+
+| Field | Default | Rule |
+| --- | --- | --- |
+| `flag` | `"*"` | `"*"` (confirmed) or `"!"` (draft). Omitted from canonical JSON when `"*"`. |
+| `tags` | `[]` | Distinct, nonempty, characters `A-Z a-z 0-9 - _ / .` only (Beancount's tag grammar). |
+| `links` | `[]` | Same rule as tags. |
+| `meta` | `{}` | String to string. Keys match `[a-z][A-Za-z0-9_-]+` (at least two characters) and are not `filename` or `lineno`, which Beancount sets itself. Values follow the narration rule: at most 4096 bytes, no control characters. Keys are kept sorted. |
+
+Violations are `invariant` errors. Unknown fields are `schema` errors.
+
+### Budget
+
+```json
+{
+  "type": "budget", "date": "2026-01-01", "account": "Expenses:Coffee",
+  "period": "monthly", "amount": {"number": "80.00", "currency": "SGD"}
+}
+```
+
+`period` is one of `daily`, `weekly`, `monthly`, `quarterly`, `yearly`. The account
+must be open on `date` and allow the currency. The budget is valid until the account's
+next budget, as in Fava.
+
+## Ops
+
+### `create`
+
+```json
+{"op": "create", "entry": {"type": "transaction", "...": "..."}}
+{"op": "create", "entry": {"type": "budget", "date": "2026-01-01", "account": "Expenses:Coffee", "period": "monthly", "amount": {"number": "80", "currency": "SGD"}}}
+{"op": "create", "entry": {"type": "reverse", "date": "2026-01-09", "target": "<directive id>"}}
+```
+
+Adds a directive. A `reverse` entry's target must be an active confirmed (`*`)
+transaction that is not a reversal and has not been reversed. Drafts are voided or
+amended, not reversed. The canonical body holds the booked entry: sales name their lots.
+
+### `amend`
+
+```json
+{"op": "amend", "target": "<directive id>", "entry": {"type": "transaction", "flag": "*", "...": "..."}}
+```
+
+Replaces a draft (`!`) transaction with `entry`, which must be a transaction (otherwise
+`schema`). Everything may change: date, payee, narration, tags, links, metadata,
+postings and flag. `flag: "*"` confirms the entry, after which it is immutable. The
+canonical body holds the booked replacement.
+
+### `void`
+
+```json
+{"op": "void", "target": "<directive id>"}
+```
+
+Marks a draft (`!`) transaction `voided`. Voided directives stay in the log but leave
+balances, budgets, reports and export.
+
+### `merge`
+
+```json
+{"op": "merge", "keep": "<manual entry id>", "absorb": "<email entry id>"}
+{"op": "merge", "keep": "<manual entry id>", "absorb": "<email entry id>", "auto": true}
+```
+
+`absorb` must be an active draft (`!`) transaction with `meta.source = "email"`.
+`keep` must be a different active transaction with either flag. `auto` defaults to
+`false` and is omitted from canonical JSON when false. The matcher sets it on automatic
+merges. Effects:
+
+1. `absorb` becomes `merged` and leaves the ledger like a voided entry.
+2. `keep` becomes confirmed (`*`).
+3. `keep.meta` loses `possible_duplicate_of`, then takes every key of `absorb.meta`
+   except `possible_duplicate_of` and `auto_merged`. Absorbed values win on conflicts.
+   With `auto: true`, `keep.meta.auto_merged` is set to `"true"`.
+4. `absorb.links` not already on `keep` are appended to `keep.links`. Tags, payee,
+   narration and date stay as they are.
+5. **Hold→settled:** when `keep.meta.kind` is `"auth_hold"`, `keep` is the hold and
+   `absorb` the settled alert. `keep`'s postings keep their accounts and signs and take
+   the magnitude of `absorb`'s first posting. If `absorb` has no `kind`, `keep`'s
+   `kind` is removed. Both sides must have exactly two plain postings (no cost, price
+   or lot) in the same currency and share an account whose postings have the same
+   sign. A confirmed hold cannot change amount, so merging a different settled amount
+   into a `*` hold fails with `invariant`. Other merges never change `keep`'s postings.
+6. **Alias learning:** if `absorb.meta.bank_merchant` and `keep.payee` are nonempty,
+   the merge learns the alias `bank_merchant → { payee, account }`. `account` is
+   `keep`'s single posting account other than `absorb`'s first posting account (the
+   email's source account), or `null` when there is no single such account.
+
+Example. Before the merge, `manual-1` (a manual draft with a matcher hint) and
+`email-1` are created by:
+
+```json
+{"op": "create", "entry": {"type": "transaction", "date": "2026-01-05", "flag": "!", "payee": "Blue Bottle", "narration": "Coffee",
+  "meta": {"possible_duplicate_of": "email-1"}, "postings": ["<Liabilities:Card -4.50 SGD>", "<Expenses:Coffee 4.50 SGD>"]}}
+{"op": "create", "entry": {"type": "transaction", "date": "2026-01-05", "flag": "!", "payee": "SQ *BLUE BOTTLE", "narration": "Card purchase",
+  "links": ["email-8f3a1c"], "meta": {"source": "email", "bank_merchant": "SQ *BLUE BOTTLE", "kind": "purchase"},
+  "postings": ["<Liabilities:Card -4.50 SGD>", "<Expenses:Uncategorized 4.50 SGD>"]}}
+```
+
+After `{"op": "merge", "keep": "manual-1", "absorb": "email-1", "auto": true}`, the kept
+entry is:
+
+```json
+{"type": "transaction", "date": "2026-01-05", "payee": "Blue Bottle", "narration": "Coffee",
+ "links": ["email-8f3a1c"],
+ "meta": {"auto_merged": "true", "bank_merchant": "SQ *BLUE BOTTLE", "kind": "purchase", "source": "email"},
+ "postings": ["<Liabilities:Card -4.50 SGD>", "<Expenses:Coffee 4.50 SGD>"]}
+```
+
+The merge learns `"SQ *BLUE BOTTLE" → {"payee": "Blue Bottle", "account": "Expenses:Coffee"}`.
+
+### `unmerge`
+
+```json
+{"op": "unmerge", "merge_op": "<op_id of a merge op>"}
+```
+
+Undoes a merge exactly. `keep` returns to its pre-merge entry (flag, postings,
+metadata and links), `absorb` returns to `active` as the same draft, and the merge's
+alias is forgotten. The export and every materialized row are then byte-identical to
+those before the merge.
+
+Unmerge is rejected with `invariant` if `keep` changed after the merge, that is, if
+it was reversed or kept in a later merge. To undo stacked merges into one entry, undo
+the latest first. Ledger validation still applies. For example, a balance assertion
+that depends on a settled amount can block undoing a hold→settled merge.
+
+### `dismiss_duplicate`
+
+```json
+{"op": "dismiss_duplicate", "target": "<directive id>"}
+```
+
+Removes `possible_duplicate_of` from a draft (`!`) transaction that has it. Both
+entries stay, and the target stays a draft.
+
+## Target rules
+
+Checks run in this order: body shape (`schema`), `op_id` uniqueness, target existence
+(`stale_target`), target status (`merged`), then target kind and flag (`invariant`).
+`merge` checks `keep == absorb` first, then `keep`, then `absorb`. Ledger rules
+(balancing, open accounts, lots, balance assertions, Beancount export precision) run
+last on the resulting ledger and fail with `invariant`.
+
+| Target state | `amend` / `void` | `dismiss_duplicate` | `merge` keep | `merge` absorb | `reverse` |
+| --- | --- | --- | --- | --- | --- |
+| missing | `stale_target` | `stale_target` | `stale_target` | `stale_target` | `stale_target` |
+| voided or merged | `merged` | `merged` | `merged` | `merged` | `merged` |
+| `*` transaction | `invariant` | `invariant` | ok | `invariant` | ok, once |
+| `!` transaction | ok | ok with `possible_duplicate_of`, else `invariant` | ok | ok if `meta.source = "email"`, else `invariant` | `invariant` |
+| other directive (open, budget, reversal, ...) | `invariant` | `invariant` | `invariant` | `invariant` | `invariant` |
+
+| `unmerge` of | Result |
+| --- | --- |
+| an unknown op id | `stale_target` |
+| an op that is not a merge | `invariant` |
+| a merge already undone | `stale_target` |
+| a merge whose `keep` changed since | `invariant` |
+| a merge in effect | ok |
+
+## Error codes
+
+| Code | Meaning |
+| --- | --- |
+| `schema` | Malformed body or `op_id`. |
+| `stale_target` | The named directive or merge does not exist or is no longer in effect. |
+| `merged` | The named directive was voided or merged. This is how a merge or amend that races a void or merge is rejected. |
+| `invariant` | Any other op or ledger rule, including a duplicate `op_id` and a ledger that Beancount could not represent exactly. |
+
+An error in committed history (the `ops` input) means the stored ledger is invalid. It
+is reported as `invariant`, or `schema` for a malformed body, with the message prefixed
+`op <op_id>: `.
+
+## Reserved metadata keys
+
+The core gives these keys meaning. All values are strings.
+
+| Key | Set by | Meaning |
+| --- | --- | --- |
+| `source` | ingester | `"email"` marks an email-sourced entry, the only kind `merge` can absorb. Other values are free. |
+| `kind` | ingester | Email notification kind: `purchase`, `refund`, `transfer`, `auth_hold` or `reversal`. `auth_hold` on `keep` makes a merge hold→settled. |
+| `bank_merchant` | ingester | The bank's merchant text. It is the pattern of the alias a merge learns. |
+| `email_fingerprint`, `card_last4`, `extractor_id`, `confidence` | ingester | Email provenance, copied onto `keep` by a merge. |
+| `possible_duplicate_of` | matcher | On a draft: the directive id it may duplicate, or several ids separated by commas. Cleared by `dismiss_duplicate`. A merge removes it from `keep` and never copies it from `absorb`. |
+| `auto_merged` | core | `"true"` on `keep` after a merge with `auto: true`. |
+
+Email-sourced transactions are drafts (`!`), list the source (card or bank) posting
+first, and carry the link `email-<short fingerprint>`.
+
+Example matcher outputs:
+
+```json
+{"op": "create", "entry": {"type": "transaction", "flag": "!", "meta": {"possible_duplicate_of": "0190f1c2-...-a1,0190f1c2-...-b2", "source": "email", "...": "..."}, "...": "..."}}
+{"op": "merge", "keep": "0190f1c2-...-a1", "absorb": "0190f1c3-...-c3", "auto": true}
+{"op": "dismiss_duplicate", "target": "0190f1c3-...-c3"}
+```
+
+## WASM functions
+
+Inputs and outputs follow CONTRACTS C1. `ops` is the committed history in `seq` order.
+
+`ledger.apply` `{ ops, op }` commits `op` and returns:
+
+```json
+{
+  "body": {"op": "merge", "keep": "a", "absorb": "b", "auto": true},
+  "directives": [{"id": "a", "type": "transaction", "date": "2026-01-05", "flag": "*", "payee": "Blue Bottle",
+                  "narration": "Coffee", "meta": "{\"auto_merged\":\"true\",...}", "links": "[\"email-8f3a1c\"]",
+                  "tags": null, "status": "active"}],
+  "postings": [{"directive_id": "a", "idx": 0, "account": "Liabilities:Card", "units_num": "-4.50", "units_ccy": "SGD",
+                "cost_num": null, "cost_ccy": null, "price_num": null, "price_ccy": null}],
+  "status_changes": [{"id": "b", "status": "merged"}],
+  "alias_changes": [{"pattern": "SQ *BLUE BOTTLE", "alias": {"payee": "Blue Bottle", "account": "Expenses:Coffee"}}]
+}
+```
+
+- `body`: the canonical body to store in `ledger_ops.body`.
+- `directives`: full rows for directives that the op created or changed
+  (`create`, `amend`, `merge` and `unmerge` keep, `dismiss_duplicate`). Upsert them, and
+  replace all posting rows of each with the `postings` that carry its `directive_id`.
+  `void` returns no rows.
+- `status_changes`: `void` gives `voided`, `merge` gives the absorbed entry `merged`,
+  and `unmerge` gives it back `active`. Apply them as
+  `UPDATE directives SET status = ? WHERE id = ?`. Rows keep their last content.
+- `alias_changes`: patterns whose effective learned alias changed. Upsert
+  `merchant_aliases` when `alias` is an object and delete the pattern when it is `null`.
+  When merges in effect learned the same pattern, the latest wins, so an unmerge can
+  restore an earlier alias.
+
+`meta`, `links` and `tags` in directive rows are JSON strings, or `null` when empty.
+`flag` is `"*"` or `"!"` for transactions, `"*"` for reversals and `null` otherwise.
+
+`ledger.apply` rejects an op unless the resulting ledger passes the ledger rules and
+exports exactly to Beancount, so a committed ledger can always be exported.
+
+`ledger.check` `{ ops }` returns `{"ok": true}` if the history replays and builds a valid ledger.
+
+`ledger.export` `{ ops }` returns `{"beancount": "..."}` for the active directives.
+
+`ledger.state_summary` `{ ops }` returns derived state for rebuilding side tables:
+
+```json
+{
+  "format": 2,
+  "directives": {"active": 12, "voided": 1, "merged": 2},
+  "aliases": [{"pattern": "SQ *BLUE BOTTLE", "payee": "Blue Bottle", "account": "Expenses:Coffee", "merge_op": "m1"}],
+  "merges": [{"merge_op": "m1", "keep": "a", "absorb": "b", "auto": true, "undoable": true}]
+}
+```
+
+`merges` lists merges in effect in commit order. `undoable` is false when `keep`
+changed after the merge. Ledger rules can still reject an unmerge that is undoable by
+this flag.
+
+## Beancount export
+
+Transactions export as
+`DATE FLAG ["payee"] "narration" #tag... ^link...`, followed by one indented
+`key: "value"` line per metadata key in key order, then the postings. Strings escape
+`\` and `"`. Budgets export as Fava budgets:
+
+```beancount
+2026-01-01 custom "budget" Expenses:Coffee "monthly" 80.00 SGD
+2026-01-05 ! "Blue Bottle" "Coffee" #coffee ^email-8f3a1c
+  card_last4: "4242"
+  source: "email"
+  Liabilities:Card  -4.50 SGD
+  Expenses:Coffee  4.50 SGD
+```
+
+Voided and merged directives are not exported.
