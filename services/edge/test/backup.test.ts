@@ -2,7 +2,9 @@ import { runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test'
 import { env } from 'cloudflare:workers'
 import { afterEach, expect, it, vi } from 'vitest'
 import { utcDay } from '../src/beancount-export'
-import { dailySnapshots } from '../src/ledger-backups'
+import { dailySnapshots, writeLedgerBackup } from '../src/ledger-backups'
+import { ledgerClient } from '../src/ledger-client'
+import { UserLedger } from '../src/ledger-do'
 import { base, fetcher, ledgerFor, login, post, type Login } from './client'
 
 afterEach(() => { vi.restoreAllMocks() })
@@ -18,6 +20,10 @@ const exportFor = (a: Login, etag?: string) => fetcher(base + '/v1/export.beanco
   Authorization: 'Bearer ' + a.access_token, ...(etag ? { 'If-None-Match': etag } : {}),
 } })
 const objectKeys = async (prefix: string) => (await env.BACKUPS.list({ prefix })).objects.map(o => o.key).sort()
+const etagOf = async (bytes: ArrayBuffer) => {
+  const hash = await crypto.subtle.digest('SHA-256', bytes)
+  return '"' + Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('') + '"'
+}
 
 it('keeps backing up the op-log and returns a C2 error when the ledger cannot be exported', async () => {
   const a = await login()
@@ -50,7 +56,7 @@ it('keeps backing up the op-log and returns a C2 error when the ledger cannot be
   expect(await response.json()).toEqual({ error: { code: 'invariant', message: expect.stringContaining('precision') } })
 })
 
-it('downloads an authenticated export and revalidates by ledger head', async () => {
+it('downloads an authenticated export and revalidates by rendered bytes', async () => {
   const a = await login()
   const initial = await exportFor(a)
   const tag = initial.headers.get('ETag')!
@@ -58,8 +64,9 @@ it('downloads an authenticated export and revalidates by ledger head', async () 
   expect(initial.headers.get('Content-Type')).toBe('text/plain; charset=utf-8')
   expect(initial.headers.get('Content-Disposition')).toBe(`attachment; filename="peanut-count-${utcDay()}.beancount"`)
   expect(initial.headers.get('Cache-Control')).toBe('private, no-cache')
-  expect(await initial.text()).toContain('open Assets:Cash')
-  expect(tag).toMatch(/-2"$/)
+  const bytes = await initial.arrayBuffer()
+  expect(new TextDecoder().decode(bytes)).toContain('open Assets:Cash')
+  expect(tag).toBe(await etagOf(bytes))
   for (const condition of [tag, `"other,tag", W/${tag}`, '*']) {
     const unchanged = await exportFor(a, condition)
     expect(unchanged.status).toBe(304)
@@ -68,15 +75,32 @@ it('downloads an authenticated export and revalidates by ledger head', async () 
     expect(await unchanged.text()).toBe('')
   }
   expect((await fetcher(base + '/v1/export.beancount', { headers: { 'If-None-Match': tag } })).status).toBe(401)
-  expect((await exportFor(await login(), tag)).status).toBe(200)
   const pushed = await post('/v1/sync', { device_id: a.device_id, base_seq: 2, ops: [{
     op_id: crypto.randomUUID(), body: { type: 'open', date: '2026-01-01', account: 'Assets:New' },
   }] }, a.access_token)
   expect(await pushed.json()).toMatchObject({ head: 3, rejected: [] })
   const changed = await exportFor(a, tag)
   expect(changed.status).toBe(200)
-  expect(changed.headers.get('ETag')).toMatch(/-3"$/)
+  expect(changed.headers.get('ETag')).not.toBe(tag)
   expect(await changed.text()).toContain('open Assets:New')
+  expect((await exportFor(await login(), changed.headers.get('ETag')!)).status).toBe(200)
+})
+
+it('invalidates a cached export when a renderer change leaves the ledger head unchanged', async () => {
+  const user = await login()
+  const stub = ledgerClient(ledgerFor(user.user_id))
+  const original = await exportFor(user)
+  const tag = original.headers.get('ETag')!
+  const head = (await stub.pull(0, 1)).head
+  const rewritten = '; Exporté\n' + await original.text()
+  vi.spyOn(UserLedger.prototype, 'exportBeancount').mockReturnValueOnce({ beancount: rewritten })
+  const changed = await exportFor(user, tag)
+  expect(changed.status).toBe(200)
+  expect(changed.headers.get('ETag')).not.toBe(tag)
+  const bytes = await changed.arrayBuffer()
+  expect(changed.headers.get('ETag')).toBe(await etagOf(bytes))
+  expect(new TextDecoder().decode(bytes)).toBe(rewritten)
+  expect((await stub.pull(0, 1)).head).toBe(head)
 })
 
 // `ledger.apply` rejects an op after which `ledger.export` would fail (M3 review finding 1, part 2).
@@ -112,4 +136,55 @@ it('overwrites latest and keeps the last 30 UTC calendar days, including gaps', 
   expect(today.customMetadata).toEqual({ head: '4' })
   expect((await env.BACKUPS.get(prefix + 'latest.ndjson.gz'))!.customMetadata).toEqual({ head: '4' })
   expect(await (await env.BACKUPS.get(prefix + 'exports/latest.beancount'))!.text()).toBe(text)
+})
+
+it('preserves the newest daily Beancount export after a month without a successful render', async () => {
+  const user = await login()
+  const stub = ledgerFor(user.user_id)
+  const time = Date.now()
+  const prefix = `users/${user.user_id}/exports/daily/`
+  const newest = prefix + utcDay(time) + '.beancount'
+  const older = prefix + utcDay(time - 86_400_000) + '.beancount'
+  expect(await runDurableObjectAlarm(stub)).toBe(true)
+  const lastGood = await (await env.BACKUPS.get(newest))!.text()
+  await env.BACKUPS.put(older, lastGood)
+
+  vi.spyOn(Date, 'now').mockReturnValue(time + (dailySnapshots + 1) * 86_400_000)
+  vi.spyOn(UserLedger.prototype, 'exportBeancount').mockReturnValue({ error: { code: 'invariant', message: 'Render failed' } })
+  await runInDurableObject(stub, (_, ctx) => ctx.storage.setAlarm(Date.now() + 60_000))
+  expect(await runDurableObjectAlarm(stub)).toBe(true)
+  expect(await objectKeys(prefix)).toEqual([newest])
+  expect(await (await env.BACKUPS.get(newest))!.text()).toBe(lastGood)
+})
+
+it('preserves matching exports through op-log failures and removes stale text on publication failure', async () => {
+  const owner = crypto.randomUUID()
+  const day = utcDay()
+  const prefix = `users/${owner}/`
+  const latestLog = prefix + 'latest.ndjson.gz'
+  const dailyLog = prefix + 'daily/' + day + '.ndjson.gz'
+  const latestText = prefix + 'exports/latest.beancount'
+  const dailyText = prefix + 'exports/daily/' + day + '.beancount'
+  const failure = new Error('R2 put failed')
+  let failKey: string
+  const bucket: Parameters<typeof writeLedgerBackup>[0] = {
+    delete: env.BACKUPS.delete.bind(env.BACKUPS),
+    list: env.BACKUPS.list.bind(env.BACKUPS),
+    async put(key, value, options) {
+      if (key === failKey) throw failure
+      return env.BACKUPS.put(key, value, options)
+    },
+  }
+  await writeLedgerBackup(env.BACKUPS, owner, day, '1', '{}', { beancount: '; original' })
+
+  failKey = latestLog
+  await expect(writeLedgerBackup(bucket, owner, day, '2', '{}', { beancount: '; new' })).rejects.toThrow(failure)
+  for (const key of [latestLog, dailyLog, latestText, dailyText])
+    expect((await env.BACKUPS.head(key))?.customMetadata).toEqual({ head: '1' })
+
+  failKey = dailyText
+  await expect(writeLedgerBackup(bucket, owner, day, '2', '{}', { beancount: '; new' })).rejects.toThrow(failure)
+  for (const key of [latestLog, dailyLog, latestText])
+    expect((await env.BACKUPS.head(key))?.customMetadata).toEqual({ head: '2' })
+  expect(await env.BACKUPS.head(dailyText)).toBeNull()
 })

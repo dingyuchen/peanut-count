@@ -397,12 +397,12 @@ pub async fn export(path: &Path, out: &mut impl Write) -> Result<()> {
     let path = path
         .canonicalize()
         .context("locate the ledger used for login")?;
-    let _lock = lock(&path)?;
+    let credentials_lock = lock(&path)?;
     let mut client = AuthenticatedEdge::from_saved(&path, None)?;
     let response = client
         .send(Method::GET, "/v1/export.beancount", &[], None)
         .await?;
-    let mut response = checked(response).await.context("edge Beancount export")?;
+    let response = checked(response).await.context("edge Beancount export")?;
     ensure!(
         response
             .headers()
@@ -412,13 +412,12 @@ pub async fn export(path: &Path, out: &mut impl Write) -> Result<()> {
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/plain")),
         "edge Beancount export returned an unexpected content type"
     );
-    while let Some(chunk) = response
-        .chunk()
+    let body = response
+        .bytes()
         .await
-        .context("read edge Beancount export")?
-    {
-        out.write_all(&chunk)?;
-    }
+        .context("read edge Beancount export")?;
+    drop(credentials_lock);
+    out.write_all(&body)?;
     Ok(())
 }
 

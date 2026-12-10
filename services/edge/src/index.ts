@@ -97,8 +97,11 @@ export default {
     const jobs = ['account deletion sweep', 'daily export fan-out'] as const
     const results = await Promise.allSettled([sweepDeletions(env), queueDailyExports(env)])
     for (const [i, result] of results.entries()) {
-      if (result.status === 'rejected') console.error('Scheduled job failed', jobs[i])
+      if (result.status === 'rejected')
+        console.error('Scheduled job failed', jobs[i], result.reason instanceof Error ? result.reason.name : 'Unknown error')
     }
+    const failed = results.find(result => result.status === 'rejected')
+    if (failed) throw failed.reason
   },
   email(message) {
     // TODO(M4): verify the sender and pass the message to UserLedger.ingestEmail.

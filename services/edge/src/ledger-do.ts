@@ -152,11 +152,13 @@ export class UserLedger extends DurableObject<Bindings> {
     }
   }
 
-  conditionalExport(condition: string | null) {
-    // Read the head and render synchronously in this RPC so the tag describes this exact snapshot.
-    const etag = `"beancount-v1-${this.ctx.id.toString()}-${this.head()}"`
+  async conditionalExport(condition: string | null) {
+    // Render a snapshot before yielding to Web Crypto. A deploy can change its bytes at the same head.
     const exported = this.exportBeancount()
     if ('error' in exported) return exported
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(exported.beancount))
+    const hex = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+    const etag = `"${hex}"`
     return matchesExportTag(condition, etag) ? { etag } : { ...exported, etag }
   }
 
