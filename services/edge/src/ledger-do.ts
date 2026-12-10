@@ -1,11 +1,12 @@
 import { DurableObject } from 'cloudflare:workers'
 import type { Bindings } from './env'
-import type { AccountHint, Applied, CategoryRule, EmailLookups, EmailParse, GmailConfirmation, Json, Op, ParsedEmailFields } from './core'
+import type { AccountHint, Applied, CategoryRule, EmailLookups, EmailParse, GmailConfirmation, Json, Matched, MatchRequest,
+  MerchantAlias, Op, ParsedEmailFields } from './core'
 import { ledgerCore } from './core-wasm'
 import { attachedOriginal, emailInput, maxEmailBytes, parseMime, signedInput, type EmailDelivery, type EmailInput } from './email'
 import type { ReviewCorrection } from './inbox'
 import { authPolicyVersion } from './email-policy'
-import { schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6 } from './ledger-schema'
+import { schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7 } from './ledger-schema'
 import { errorCode, uuid } from './http'
 import { decryptRawEmail, encryptRawEmail, rawEmailKeys, rawEmailTtl } from './raw-email'
 import { readRawMessage } from './raw-message'
@@ -19,9 +20,21 @@ type Stored = { seq: number; op_id: string; body: string }
 const rejectable = ['schema', 'invariant', 'merged', 'stale_target', 'internal'] as const
 type RejectionCode = typeof rejectable[number]
 type Rejection = { op_id: string; code: RejectionCode; reason: string }
+// `auto_merge` is the merge the matcher committed right after this op (OPS.md "Matcher"). It is an additive field:
+// `annotated_body` stays the op as stored, so pull and push agree on it.
+type Accepted = { op_id: string; seq: number; annotated_body: Json; auto_merge?: { op_id: string; seq: number; body: Json } }
+type ActivityKind = 'auto_merge' | 'auto_categorize'
+type ActivityRow = { id: string; kind: ActivityKind; seq: number; directive_id: string; summary: string
+  undo: string | null; created_at: string }
+type MergeCount = 'auto_merges' | 'auto_unmerges' | 'unmerges'
+// Within one push, learned aliases are read once and again only after an op changed them.
+type AliasCache = { list?: MerchantAlias[] }
+type EmailEntry = { payee?: string | null; meta?: Record<string, string>
+  postings?: { account: string; units: { number: string; currency: string } }[] }
+const uncategorized = 'Expenses:Uncategorized'
 export type ExportResult = { beancount: string } | { error: { code: string; message: string } }
 const backupDelay = 10 * 60_000
-export const schemaVersion = 6
+export const schemaVersion = 7
 // Authenticated mail per inbound token and hour: the first 200 distinct messages are parsed, the next 800 are held
 // for review with their raw copy, and any beyond the 1,000 ceiling are held without it. Mail is never bounced.
 export const intakeParsed = 200
@@ -58,6 +71,7 @@ export function migrate(storage: DurableObjectStorage) {
     if (version < 4) storage.sql.exec(schemaV4)
     if (version < 5) storage.sql.exec(schemaV5)
     if (version < 6) storage.sql.exec(schemaV6)
+    if (version < 7) storage.sql.exec(schemaV7)
     storage.kv.put('user_version', schemaVersion)
     if (pragma !== null && pragma !== schemaVersion) storage.sql.exec(`PRAGMA user_version = ${schemaVersion}`)
     return version
@@ -131,19 +145,162 @@ export class UserLedger extends DurableObject<Bindings> {
     }
   }
 
-  // Run inside transactionSync. `history` is the committed op list; the accepted op is appended to it last,
-  // after every write that could throw, so a rolled-back op never reaches it.
-  private append(author: string, op: Op, history: Op[]) {
+  // Run inside transactionSync. `history` is the committed op list; accepted ops are appended to it last, after every
+  // write that could throw, so a rolled-back op never reaches it. With `aliases`, a create goes through the matcher.
+  private append(author: string, op: Op, history: Op[], aliases?: AliasCache): Accepted {
     const previous = this.sql.exec<Stored>('SELECT seq, body FROM ledger_ops WHERE op_id = ?', op.op_id).toArray()[0]
-    if (previous) return { op_id: op.op_id, seq: previous.seq, annotated_body: JSON.parse(previous.body) as Json }
+    if (previous) return { op_id: op.op_id, seq: previous.seq, annotated_body: JSON.parse(previous.body) as Json,
+      ...this.autoMergeAfter(op.op_id) }
     if (!uuid.test(op.op_id)) throw Object.assign(new Error('Invalid op_id'), { code: 'schema' })
-    const result = ledgerCore().apply(history, op)
-    const accepted = this.persistApplied(author, op.op_id, result)
-    history.push({ op_id: op.op_id, body: result.body })
+    this.refuseStaleUndo(op.body)
+    const result = ledgerCore().apply(history, op, aliases && this.matchRequest('device', aliases))
+    const { accepted, ops } = this.commitMatched(author, op.op_id, result)
+    if (aliases && (result.alias_changes.length || result.merge?.alias_changes.length)) aliases.list = undefined
+    history.push(...ops)
     return accepted
   }
 
-  private persistApplied(author: string, opId: string, result: Applied) {
+  private autoMerge() {
+    return this.ctx.storage.kv.get<boolean>('auto_merge') ?? true
+  }
+
+  private merchantAliases() {
+    return this.sql.exec<MerchantAlias>('SELECT pattern,payee,account FROM merchant_aliases ORDER BY pattern').toArray()
+  }
+
+  private matchRequest(source: MatchRequest['source'], aliases: AliasCache = {}): MatchRequest {
+    return { source, settings: { auto_merge: this.autoMerge() }, merchant_aliases: aliases.list ??= this.merchantAliases(),
+      merge_op_id: serverOpId(Date.now()) }
+  }
+
+  // Persists an applied op and, when the matcher merged it, the automatic merge right after it (author `system`),
+  // with its activity item. Returns the push acknowledgment and the ops to append to the in-memory history.
+  private commitMatched(author: string, opId: string, result: Matched) {
+    const accepted: Accepted = this.persistApplied(author, opId, result)
+    const ops: Op[] = [{ op_id: opId, body: result.body }]
+    const body = result.body as { op?: unknown; merge_op?: unknown }
+    if (body.op === 'unmerge' && typeof body.merge_op === 'string') this.countUnmerge(body.merge_op)
+    if (result.merge && result.match?.outcome === 'merge') {
+      const { op_id, seq, annotated_body } = this.persistApplied('system', result.merge.op_id, result.merge)
+      this.recordAutoMerge(op_id, seq, opId, result.match.keep, result.match.absorb)
+      accepted.auto_merge = { op_id, seq, body: annotated_body }
+      ops.push({ op_id, body: result.merge.body })
+    }
+    return { accepted, ops }
+  }
+
+  private autoMergeAfter(opId: string): Pick<Accepted, 'auto_merge'> {
+    const merge = this.sql.exec<Stored>(`SELECT o.seq, o.op_id, o.body FROM activity a JOIN ledger_ops o ON o.op_id=a.id
+      WHERE a.trigger_op=? AND a.kind='auto_merge'`, opId).toArray()[0]
+    return merge ? { auto_merge: { op_id: merge.op_id, seq: merge.seq, body: JSON.parse(merge.body) as Json } } : {}
+  }
+
+  private directiveRow(id: string) {
+    return this.sql.exec<{ date: string; payee: string | null; narration: string | null; meta: string | null }>(
+      'SELECT date,payee,narration,meta FROM directives WHERE id=?', id).toArray()[0]
+  }
+
+  private recordAutoMerge(mergeId: string, seq: number, trigger: string, keep: string, absorb: string) {
+    const kept = this.directiveRow(keep)
+    const absorbed = this.directiveRow(absorb)
+    const meta = JSON.parse(absorbed?.meta ?? '{}') as Record<string, string>
+    const amount = this.sql.exec<{ units_num: string; units_ccy: string }>(
+      'SELECT units_num,units_ccy FROM postings WHERE directive_id=? ORDER BY idx LIMIT 1', absorb).toArray()[0]
+    const merchant = meta.bank_merchant || absorbed?.payee || 'A card alert'
+    const summary = `${merchant}${amount ? ` ${amount.units_num.replace(/^-/, '')} ${amount.units_ccy}` : ''} merged into `
+      + `${kept?.payee || kept?.narration || 'an entry'} (${kept?.date ?? 'unknown date'})`
+    this.sql.exec(`INSERT INTO activity(id,kind,seq,trigger_op,directive_id,summary,undo,created_at)
+      VALUES(?,'auto_merge',?,?,?,?,?,?)`, mergeId, seq, trigger, keep, summary,
+    JSON.stringify({ op: 'unmerge', merge_op: mergeId }), new Date().toISOString())
+    this.countMerge(meta, absorbed?.payee ?? null, 'auto_merges')
+  }
+
+  // An email entry the pipeline categorized (anything but Expenses:Uncategorized) is listed with the amend that
+  // puts it back: the bank's merchant text as payee and Expenses:Uncategorized as counter-account.
+  private recordCategorization(opId: string, seq: number, body: Json) {
+    const entry = (body as { entry?: EmailEntry }).entry
+    const [source, counter] = entry?.postings ?? []
+    if (!entry || entry.postings?.length !== 2 || !counter || counter.account === uncategorized) return
+    const merchant = entry.meta?.bank_merchant || entry.payee || 'A card alert'
+    const undo = { op: 'amend', target: opId, entry: { ...entry, payee: entry.meta?.bank_merchant || entry.payee,
+      postings: [source, { ...counter, account: uncategorized }] } }
+    const summary = `${merchant} ${source.units.number.replace(/^-/, '')} ${source.units.currency} categorized as ${counter.account}`
+    this.sql.exec(`INSERT INTO activity(id,kind,seq,trigger_op,directive_id,summary,undo,created_at)
+      VALUES(?,'auto_categorize',?,NULL,?,?,?,?)`, opId, seq, opId, summary, JSON.stringify(undo), new Date().toISOString())
+  }
+
+  // Merge and unmerge counts per email template and bank merchant, to spot auto-merges users keep undoing (PLAN §12).
+  private countMerge(meta: Record<string, string>, payee: string | null, column: MergeCount) {
+    const template = meta.extractor_id ?? ''
+    const merchant = (meta.bank_merchant || payee || '').trim().split(/\s+/).join(' ').toLowerCase()
+    this.sql.exec(`INSERT INTO merge_stats(template,merchant,${column}) VALUES(?,?,1)
+      ON CONFLICT(template,merchant) DO UPDATE SET ${column}=${column}+1`, template, merchant)
+  }
+
+  private countUnmerge(mergeOp: string) {
+    const merge = this.sql.exec<{ body: string }>('SELECT body FROM ledger_ops WHERE op_id=?', mergeOp).toArray()[0]
+    const { absorb } = merge ? JSON.parse(merge.body) as { absorb?: unknown } : {}
+    const absorbed = typeof absorb === 'string' ? this.directiveRow(absorb) : undefined
+    if (!absorbed) return
+    const meta = JSON.parse(absorbed.meta ?? '{}') as Record<string, string>
+    this.countMerge(meta, absorbed.payee, 'unmerges')
+    if (this.sql.exec(`SELECT 1 FROM activity WHERE id=? AND kind='auto_merge'`, mergeOp).toArray().length)
+      this.countMerge(meta, absorbed.payee, 'auto_unmerges')
+  }
+
+  // C4 activity feed, newest first. Undo is offered while it would restore the entry exactly: an auto-merge the core
+  // still reports as undoable, or an auto-categorized draft that no later op has touched.
+  activity(limit: number, before: number | null) {
+    const rows = this.sql.exec<ActivityRow>(`SELECT id,kind,seq,directive_id,summary,undo,created_at FROM activity
+      WHERE seq < ? ORDER BY seq DESC LIMIT ?`, before ?? Number.MAX_SAFE_INTEGER, limit + 1).toArray()
+    const page = rows.slice(0, limit)
+    const undoable = this.undoable(page)
+    return {
+      items: page.map(row => ({ id: row.id, kind: row.kind, summary: row.summary, created_at: row.created_at,
+        ...(row.undo && undoable.has(row.id) ? { undo: JSON.parse(row.undo) as Json } : {}) })),
+      next_cursor: rows.length > limit ? encode(new TextEncoder().encode(String(page[limit - 1].seq))) : null,
+      unmerge_stats: this.sql.exec<Record<'template' | 'merchant', string> & Record<MergeCount, number>>(
+        `SELECT template,merchant,auto_merges,auto_unmerges,unmerges FROM merge_stats
+        ORDER BY auto_unmerges DESC,unmerges DESC,auto_merges DESC,template,merchant LIMIT 50`).toArray(),
+    }
+  }
+
+  // An auto-categorization undo is a full-entry amend built when the email arrived. Once another op touched the
+  // entry, replaying it would erase that change without a word, so it is refused like a stale unmerge. The same
+  // rule makes each undo single-use: the accepted undo is itself a later op on the entry.
+  private refuseStaleUndo(body: Json) {
+    const amend = body as { op?: unknown; target?: unknown }
+    if (amend.op !== 'amend' || typeof amend.target !== 'string') return
+    const row = this.sql.exec<ActivityRow>(`SELECT id,kind,seq,directive_id,summary,undo,created_at FROM activity
+      WHERE kind='auto_categorize' AND directive_id=?`, amend.target).toArray()[0]
+    if (!row?.undo || sortedJson(JSON.parse(row.undo)) !== sortedJson(body)) return
+    if (!this.undoable([row]).has(row.id)) throw Object.assign(
+      new Error('The entry changed after it was categorized, and this undo would erase that change'),
+      { code: 'stale_target' })
+  }
+
+  private undoable(rows: ActivityRow[]) {
+    const ids = new Set<string>()
+    if (rows.some(row => row.kind === 'auto_merge')) {
+      for (const merge of ledgerCore().stateSummary(this.history()).merges) if (merge.undoable) ids.add(merge.merge_op)
+    }
+    const drafts = rows.filter(row => row.kind === 'auto_categorize')
+    if (!drafts.length) return ids
+    const touched = new Set<SqlStorageValue>()
+    for (const row of this.sql.exec<Record<'target' | 'keep' | 'absorb' | 'reversed', SqlStorageValue>>(`SELECT
+        json_extract(body,'$.target') AS target, json_extract(body,'$.keep') AS keep,
+        json_extract(body,'$.absorb') AS absorb, json_extract(body,'$.entry.target') AS reversed
+      FROM ledger_ops WHERE seq > ?`, Math.min(...drafts.map(row => row.seq))))
+      for (const id of Object.values(row)) touched.add(id)
+    for (const row of drafts) {
+      const draft = this.sql.exec<{ flag: string | null; status: string }>('SELECT flag,status FROM directives WHERE id=?',
+        row.directive_id).toArray()[0]
+      if (draft?.flag === '!' && draft.status === 'active' && !touched.has(row.directive_id)) ids.add(row.id)
+    }
+    return ids
+  }
+
+  private persistApplied(author: string, opId: string, result: Applied): Accepted {
     const { seq } = this.sql.exec<{ seq: number }>(
       'INSERT INTO ledger_ops(op_id, author, body, created_at) VALUES(?, ?, ?, ?) RETURNING seq',
       opId, author, JSON.stringify(result.body), new Date().toISOString(),
@@ -158,11 +315,12 @@ export class UserLedger extends DurableObject<Bindings> {
     if (ops.length) await this.scheduleBackup()
     // No awaits below: the batch runs without interleaving, so one history read serves every op.
     const history = this.history()
-    const accepted = []
+    const aliases: AliasCache = {}
+    const accepted: Accepted[] = []
     const rejected: Rejection[] = []
     for (const op of ops) {
       try {
-        accepted.push(this.ctx.storage.transactionSync(() => this.append(deviceId, op, history)))
+        accepted.push(this.ctx.storage.transactionSync(() => this.append(deviceId, op, history, aliases)))
       } catch (err) {
         const code = errorCode(err) as RejectionCode | undefined
         if (!code || !rejectable.includes(code)) throw err
@@ -277,7 +435,7 @@ export class UserLedger extends DurableObject<Bindings> {
   }
 
   emailSettings() {
-    return { auto_merge: this.ctx.storage.kv.get<boolean>('auto_merge') ?? true,
+    return { auto_merge: this.autoMerge(),
       account_hints: this.accountHints(), category_rules: this.categoryRules() }
   }
 
@@ -310,9 +468,7 @@ export class UserLedger extends DurableObject<Bindings> {
     return {
       account_hints: this.accountHints(),
       category_rules: this.categoryRules(),
-      merchant_aliases: this.sql.exec<EmailLookups['merchant_aliases'][number]>(
-        'SELECT pattern,payee,account FROM merchant_aliases ORDER BY pattern',
-      ).toArray(),
+      merchant_aliases: this.merchantAliases(),
       payee_history: this.sql.exec<EmailLookups['payee_history'][number]>(`SELECT d.payee,
           source.account AS source_account, counter.account AS account
         FROM directives d
@@ -543,23 +699,19 @@ export class UserLedger extends DurableObject<Bindings> {
         parsed_fields: parsed.parsed_fields }
 
     const history = this.history()
-    let op: Op
-    let applied: Applied
+    const op: Op = { op_id: serverOpId(received), body: parsed.op_body }
+    let applied: Matched
     try {
-      op = this.matchEmail({ op_id: emailOpId(received), body: parsed.op_body })
-      applied = ledgerCore().apply(history, op)
+      // The matcher runs against this same transaction's ledger state (PLAN §6.2 step 6).
+      applied = ledgerCore().apply(history, op, this.matchRequest('email'))
     } catch (err) {
       return { status: 'needs_review', snippet: parsed.snippet, review_reason: errorCode(err) ?? 'internal',
         parsed_fields: parsed.parsed_fields }
     }
     // SQL errors escape transactionSync so the op, materialized rows and inbox row roll back together.
-    this.persistApplied('email', op.op_id, applied)
+    const { accepted } = this.commitMatched('email', op.op_id, applied)
+    if (applied.match?.outcome !== 'merge') this.recordCategorization(op.op_id, accepted.seq, applied.body)
     return { status: 'parsed', directive_id: op.op_id, parsed_fields: parsed.parsed_fields }
-  }
-
-  private matchEmail(op: Op) {
-    // TODO(M5): run the candidate matcher here against the same transaction's ledger state.
-    return op
   }
 }
 
@@ -611,7 +763,15 @@ function emailReview(email: EmailInput, reason: string): EmailOutcome {
   return { status: 'needs_review', snippet, review_reason: reason }
 }
 
-function emailOpId(timestamp: number) {
+// JSON with object keys sorted at every level, to compare op bodies whatever their key order.
+function sortedJson(value: unknown) {
+  return JSON.stringify(value, (_key, item: unknown) => item && typeof item === 'object' && !Array.isArray(item)
+    ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
+    : item)
+}
+
+// A UUIDv7 for ops the server writes: email entries and automatic merges.
+function serverOpId(timestamp: number) {
   const time = timestamp.toString(16).padStart(12, '0')
   return `${time.slice(0, 8)}-${time.slice(8)}-7${crypto.randomUUID().slice(15)}`
 }

@@ -1,4 +1,5 @@
 import { deleteAccount, sweepDeletions } from './account'
+import { activityFeed } from './activity'
 import { downloadBeancount } from './beancount-export'
 import { queueDailyExports } from './export-cron'
 import { ledgerClient } from './ledger-client'
@@ -70,7 +71,7 @@ async function route(request: Request, env: Bindings) {
   if (path === '/v1/settings' || path.startsWith('/v1/settings/'))
     return emailSettings(request, path, registry, user, ledger)
   if (path === '/v1/inbox' || path.startsWith('/v1/inbox/')) return emailInbox(request, url, ledger)
-  if (method === 'GET' && path === '/v1/activity') return json({ items: [], next_cursor: null })
+  if (path === '/v1/activity') return activityFeed(request, url, ledger)
   if (method === 'GET' && path === '/v1/export.beancount') return downloadBeancount(request, ledger)
   if (path === '/v1/sync' && method === 'GET') {
     const limit = cursor(url, 'limit', 500)

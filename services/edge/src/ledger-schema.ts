@@ -69,3 +69,23 @@ ALTER TABLE ingest_emails ADD COLUMN auth_message_id INTEGER NOT NULL DEFAULT 0;
 export const schemaV6 = `
 ALTER TABLE ingest_emails ADD COLUMN auth_date INTEGER NOT NULL DEFAULT 0;
 `;
+
+// Matcher activity (C4 GET /v1/activity) and per template/merchant merge counts (PLAN §12).
+export const schemaV7 = `
+CREATE TABLE activity (
+  id TEXT PRIMARY KEY,                     -- auto_merge: the merge op; auto_categorize: the email entry
+  kind TEXT NOT NULL,                      -- auto_merge | auto_categorize
+  seq INTEGER NOT NULL UNIQUE,             -- ledger_ops.seq of that op; orders the feed
+  trigger_op TEXT,                         -- auto_merge: the create the matcher merged
+  directive_id TEXT NOT NULL,              -- auto_merge: keep; auto_categorize: the entry
+  summary TEXT NOT NULL,
+  undo TEXT,                               -- the op body that undoes it
+  created_at TEXT NOT NULL
+) STRICT;
+CREATE INDEX activity_trigger ON activity(trigger_op) WHERE trigger_op IS NOT NULL;
+CREATE TABLE merge_stats (
+  template TEXT NOT NULL, merchant TEXT NOT NULL,
+  auto_merges INTEGER NOT NULL DEFAULT 0, auto_unmerges INTEGER NOT NULL DEFAULT 0, unmerges INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (template, merchant)
+) STRICT;
+`;

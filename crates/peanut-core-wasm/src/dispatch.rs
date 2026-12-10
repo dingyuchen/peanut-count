@@ -1,7 +1,8 @@
 use peanut_core::{
     FORMAT,
-    email::{self, EmailInput, Lookups},
-    ops::{LedgerState, Op, OpError, Status},
+    email::{self, EmailInput, Lookups, MerchantAlias},
+    matcher::{self, Request, Settings, Source},
+    ops::{Committed, LedgerState, Op, OpError, Status},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -25,6 +26,22 @@ struct History {
 struct Apply {
     ops: Vec<Submitted>,
     op: Submitted,
+    /// Runs the matcher on a `create` (OPS.md "Matcher").
+    #[serde(default, rename = "match")]
+    matching: Option<Matching>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Matching {
+    source: Source,
+    #[serde(default)]
+    settings: Settings,
+    #[serde(default)]
+    merchant_aliases: Vec<MerchantAlias>,
+    /// The op id for an automatic merge. Without one, a merge outcome becomes a hint.
+    #[serde(default)]
+    merge_op_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -86,34 +103,27 @@ fn dispatch(name: &[u8], input: &[u8]) -> Result<Value, CallError> {
             Ok(json!({ "core": peanut_core::VERSION, "format": FORMAT }))
         }
         "ledger.apply" => {
-            let Apply { ops, op } = decode(input)?;
+            let Apply { ops, op, matching } = decode(input)?;
             let mut state = replay(ops)?;
             let body = Op::from_body(op.body)?;
-            let committed = state.commit(&op.op_id, body)?;
-            let mut directives = Vec::new();
-            let mut postings = Vec::new();
-            for id in &committed.changed {
-                let (directive, rows) = committed.ledger.materialize(id)?;
-                directives.push(directive);
-                postings.extend(rows);
+            let Some(matching) = matching else {
+                return applied(&state.commit(&op.op_id, body)?);
+            };
+            let request = Request {
+                source: matching.source,
+                settings: matching.settings,
+                aliases: &matching.merchant_aliases,
+                merge_op_id: matching.merge_op_id.as_deref(),
+            };
+            let result = matcher::commit(&mut state, &op.op_id, body, &request)?;
+            let mut output = applied(&result.committed)?;
+            output["match"] = json!(result.matched);
+            if let Some((op_id, merge)) = result.merge {
+                let mut merge = applied(&merge)?;
+                merge["op_id"] = json!(op_id);
+                output["merge"] = merge;
             }
-            let status_changes: Vec<_> = committed
-                .status_changes
-                .iter()
-                .map(|(id, status)| json!({ "id": id, "status": status }))
-                .collect();
-            let alias_changes: Vec<_> = committed
-                .alias_changes
-                .iter()
-                .map(|(pattern, alias)| json!({ "pattern": pattern, "alias": alias }))
-                .collect();
-            Ok(json!({
-                "body": committed.op,
-                "directives": directives,
-                "postings": postings,
-                "status_changes": status_changes,
-                "alias_changes": alias_changes,
-            }))
+            Ok(output)
         }
         "ledger.check" => {
             let History { ops } = decode(input)?;
@@ -162,6 +172,34 @@ fn dispatch(name: &[u8], input: &[u8]) -> Result<Value, CallError> {
         }
         _ => Err(CallError::schema(format!("unknown core function {name:?}"))),
     }
+}
+
+/// The `ledger.apply` output for one committed op (OPS.md "WASM functions").
+fn applied(committed: &Committed) -> Result<Value, CallError> {
+    let mut directives = Vec::new();
+    let mut postings = Vec::new();
+    for id in &committed.changed {
+        let (directive, rows) = committed.ledger.materialize(id)?;
+        directives.push(directive);
+        postings.extend(rows);
+    }
+    let status_changes: Vec<_> = committed
+        .status_changes
+        .iter()
+        .map(|(id, status)| json!({ "id": id, "status": status }))
+        .collect();
+    let alias_changes: Vec<_> = committed
+        .alias_changes
+        .iter()
+        .map(|(pattern, alias)| json!({ "pattern": pattern, "alias": alias }))
+        .collect();
+    Ok(json!({
+        "body": committed.op,
+        "directives": directives,
+        "postings": postings,
+        "status_changes": status_changes,
+        "alias_changes": alias_changes,
+    }))
 }
 
 fn decode<T: DeserializeOwned>(input: &[u8]) -> Result<T, CallError> {

@@ -171,8 +171,9 @@ it('settles and unmerges two real intake drafts through the v2 ledger', async ()
     source: ctx.storage.sql.exec('SELECT account,units_num FROM postings WHERE directive_id=? AND idx=0', keep.op_id).one(),
     aliases: ctx.storage.sql.exec('SELECT * FROM merchant_aliases').toArray(),
   }))
+  // The automatic merge settles the hold but leaves it a draft for review.
   expect(await rows()).toEqual({
-    keep: { flag: '*', meta: expect.stringContaining('"kind":"purchase"') }, absorb: 'merged',
+    keep: { flag: '!', meta: expect.stringContaining('"kind":"purchase"') }, absorb: 'merged',
     source: { account: 'Assets:Cash', units_num: '-125.00' },
     aliases: [{ pattern: 'Fictional Mart', payee: 'Fictional Mart', account: 'Expenses:Uncategorized' }],
   })
@@ -457,7 +458,8 @@ it('replaces settings lists atomically, validates each item, and isolates users'
   }
   expect(await (await api(user, '/v1/settings')).json()).toEqual({ ...defaults, auto_merge: false })
   expect((await api(user, '/v1/settings/allowlist')).status).toBe(404)
-  expect(await (await api(user, '/v1/activity?cursor=placeholder')).json()).toEqual({ items: [], next_cursor: null })
+  expect(await (await api(user, '/v1/activity')).json()).toEqual({ items: [], next_cursor: null, unmerge_stats: [] })
+  expect((await api(user, '/v1/activity?cursor=placeholder')).status).toBe(400)
 })
 
 it('rejects legacy mailbox-provider allowlist rows but still accepts verified forwards', async () => {

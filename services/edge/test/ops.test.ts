@@ -58,7 +58,8 @@ it('stores canonical v2 bodies and applies merge, unmerge and void to the materi
   let state = await tables(a)
   expect(state.aliases).toEqual([{ pattern: 'SQ *BLUE BOTTLE', payee: 'Blue Bottle', account: 'Expenses:Coffee' }])
   expect(state.rows[absorb].status).toBe('merged')
-  expect(state.rows[keep]).toMatchObject({ flag: '*', status: 'active', links: '["email-8f3a1c"]' })
+  // An automatic merge leaves the manual draft a draft (OPS.md merge, step 2).
+  expect(state.rows[keep]).toMatchObject({ flag: '!', status: 'active', links: '["email-8f3a1c"]' })
   expect(JSON.parse(state.rows[keep].meta!)).toMatchObject({ auto_merged: 'true', source: 'email' })
   expect(state.summary.merges).toEqual([{ merge_op: merge, keep, absorb, auto: true, undoable: true }])
 

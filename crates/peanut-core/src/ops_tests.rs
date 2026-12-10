@@ -427,8 +427,9 @@ fn merge_then_unmerge_restores_the_exact_state() {
     );
     assert_eq!(
         serde_json::to_value(state.entry("manual").unwrap()).unwrap(),
+        // An automatic merge leaves the draft for the user to confirm.
         json!({
-            "type": "transaction", "date": "2026-01-05", "payee": "Blue Bottle",
+            "type": "transaction", "date": "2026-01-05", "flag": "!", "payee": "Blue Bottle",
             "narration": "Coffee", "tags": ["coffee"], "links": ["email-e1"],
             "meta": {
                 "auto_merged": "true", "bank_merchant": "SQ *BLUE BOTTLE", "card_last4": "4242",
@@ -439,7 +440,7 @@ fn merge_then_unmerge_restores_the_exact_state() {
     );
     let export = state.ledger().unwrap().export();
     assert!(!export.contains("\"BLUE BOTTLE\" \"Coffee\""), "{export}");
-    assert!(export.contains("* \"Blue Bottle\" \"Coffee\" #coffee ^email-e1\n"));
+    assert!(export.contains("! \"Blue Bottle\" \"Coffee\" #coffee ^email-e1\n"));
     assert_eq!(
         state.ledger().unwrap().report("balances", None).unwrap()[1],
         json!({"account": "Liabilities:Card", "currency": "SGD", "number": "-4.5"}),
@@ -523,7 +524,8 @@ fn hold_to_settled_merge_takes_the_settled_amount_and_unmerge_restores_the_hold(
     let mut state = state(&ops);
     let before = snapshot(&state);
 
-    let merge = json!({"op": "merge", "keep": "hold", "absorb": "settled", "auto": true});
+    // The user's merge confirms the hold; an automatic one would leave it a draft.
+    let merge = json!({"op": "merge", "keep": "hold", "absorb": "settled"});
     let merged = state.commit("merge", op(merge)).unwrap();
     let rows = merged.ledger.materialize("hold").unwrap();
     assert_eq!(rows.1[0].units_num, "-57.50");
@@ -1429,4 +1431,56 @@ fn voiding_a_keep_gives_back_a_chained_draft_hold_that_can_still_be_undone() {
     assert_eq!(snapshot_without(&state, "keep"), after_m0);
     assert_eq!(outcome(&mut state, "u0", unmerge("m0")), "ok");
     assert_eq!(snapshot_without(&state, "keep"), before_m0);
+}
+
+/// M5 review finding 3: only the user confirms an entry. An automatic merge leaves
+/// `keep`'s flag as it was, so a draft keep (a manual draft or an email hold) stays a
+/// draft with the absorbed email's details. A user's merge still confirms it.
+#[test]
+fn an_automatic_merge_never_confirms_keep() {
+    let flag_after = |keep: Value, absorb: Value, auto: bool| {
+        let mut ops = base();
+        ops.extend([("keep", create(keep)), ("absorb", create(absorb))]);
+        let mut state = state(&ops);
+        let merge = json!({"op": "merge", "keep": "keep", "absorb": "absorb", "auto": auto});
+        state.commit("merge", op(merge)).unwrap();
+        let Some(Entry::Transaction { flag, .. }) = state.entry("keep") else {
+            panic!("keep entry");
+        };
+        *flag
+    };
+    let hold = || {
+        spend(
+            "!",
+            "Blue Bottle",
+            "50.00",
+            "Expenses:Coffee",
+            json!({
+                "links": ["email-hold"],
+                "meta": {"source": "email", "bank_merchant": "SQ *BLUE BOTTLE", "kind": "auth_hold"},
+            }),
+        )
+    };
+    let draft = || manual("!", "4.50", json!({}));
+    assert_eq!(
+        flag_after(draft(), email("4.50", "e1", "purchase"), true),
+        Flag::Draft
+    );
+    assert_eq!(
+        flag_after(hold(), email("57.50", "e2", "purchase"), true),
+        Flag::Draft
+    );
+    assert_eq!(
+        flag_after(draft(), email("4.50", "e1", "purchase"), false),
+        Flag::Cleared
+    );
+    assert_eq!(
+        flag_after(hold(), email("57.50", "e2", "purchase"), false),
+        Flag::Cleared
+    );
+    let confirmed = manual("*", "4.50", json!({}));
+    assert_eq!(
+        flag_after(confirmed, email("4.50", "e1", "purchase"), true),
+        Flag::Cleared
+    );
 }

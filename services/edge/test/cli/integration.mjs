@@ -364,4 +364,44 @@ test('CLI syncs, downloads exports, migrates history and recovers from edge fail
   assert.ok(proxy.pushes[0].bytes + proxy.pushes[1].bytes > 2 * 1024 * 1024)
   assert.ok(proxy.pushes.every(push => push.bytes <= 2 * 1024 * 1024))
   assert.deepEqual(await status(legacy), { remote_sequence: migrated.remote_sequence + 3, pending: [] })
+
+  // The edge matcher (M5 review finding 1). A card alert is simulated as an email-sourced draft. A confirmed CLI
+  // entry that two alerts could match comes back as a hinted draft: an annotation, not an ID collision.
+  const alert = (link, date) => ({
+    type: 'transaction', date, flag: '!', payee: 'SQ *BLUE BOTTLE', narration: 'Card purchase', links: [link],
+    meta: { source: 'email', kind: 'purchase', bank_merchant: 'SQ *BLUE BOTTLE' },
+    postings: [
+      { account: 'Assets:Cash', units: { number: '-4.50', currency: 'USD' } },
+      { account: 'Expenses:Coffee', units: { number: '4.50', currency: 'USD' } },
+    ],
+  })
+  const coffee = date => ({
+    type: 'transaction', date, flag: '*', payee: 'Blue Bottle', narration: 'Coffee',
+    postings: [
+      { account: 'Expenses:Coffee', units: { number: '4.50', currency: 'USD' } },
+      { account: 'Assets:Cash', units: { number: '-4.50', currency: 'USD' } },
+    ],
+  })
+  for (const link of ['email-cli-a', 'email-cli-b']) await run(first, ['add'], { input: alert(link, '2026-02-03') })
+  await run(first, ['sync'])
+  await run(second, ['add'], { input: coffee('2026-02-03') })
+  await run(second, ['sync'])
+  assert.deepEqual((await status(second)).pending, [])
+  const hinted = (await run(second, ['export'])).stdout
+  assert.match(hinted, /2026-02-03 ! "Blue Bottle" "Coffee"\n {2}possible_duplicate_of: "[\w-]+,[\w-]+"\n/)
+  await run(second, ['sync'])
+  assert.deepEqual((await status(second)).pending, [])
+
+  // A single match merges automatically: the CLI accepts its push and pulls the system merge op.
+  await run(first, ['sync'])
+  await run(first, ['add'], { input: alert('email-cli-c', '2026-02-10') })
+  await run(first, ['sync'])
+  await run(second, ['add'], { input: coffee('2026-02-10') })
+  await run(second, ['sync'])
+  assert.deepEqual((await status(second)).pending, [])
+  await run(first, ['sync'])
+  const merged = (await run(first, ['export'])).stdout
+  assert.equal(merged.match(/^2026-02-10 /gm)?.length, 1, merged)
+  assert.match(merged, /2026-02-10 \* "Blue Bottle" "Coffee" \^email-cli-c\n(?: {2}.*\n)* {2}auto_merged: "true"\n/)
+  assert.equal((await run(second, ['export'])).stdout, merged)
 })
