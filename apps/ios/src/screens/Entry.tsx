@@ -2,7 +2,7 @@ import { useMemo, useRef, useState } from 'react';
 import { Keyboard, Modal, ScrollView, Text, View } from 'react-native';
 import { formProblems, type EntryForm } from '../entryForm';
 import { isSourceAccount } from '../present';
-import { Banner, Button, Chips, Field, NavBar, Segmented, useKeyboardOverlap, useTheme } from '../ui';
+import { Banner, Button, Chips, Field, NavBar, Segmented, useKeyboardInset, useTheme } from '../ui';
 import { BottomBar } from './Import';
 
 export function EntrySheet({ visible, title, initial, accounts, confirmLabel, draftLabel, error, onCancel, onSave }: {
@@ -49,16 +49,15 @@ export function EntrySheet({ visible, title, initial, accounts, confirmLabel, dr
       setSaving(null);
     }
   };
-  // The action bar stays above the keyboard, and the keyboard can always be put away:
-  // the decimal pad has no return key.
-  const body = useRef<View>(null);
-  const keyboard = useKeyboardOverlap(body);
+  // The action bar stays above the keyboard and its suggestion bar, and the keyboard can
+  // always be put away with Done: the decimal pad has no return key.
+  const keyboard = useKeyboardInset();
 
   return <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onCancel}>
     <View style={[s.screen, { paddingTop: 8 }]}>
       <NavBar left={<Button compact variant="plain" label="Cancel" onPress={onCancel} />} title={title}
         right={keyboard > 0 ? <Button compact variant="plain" label="Done" accessibilityLabel="Hide keyboard" onPress={() => Keyboard.dismiss()} /> : undefined} />
-      <View ref={body} style={{ flex: 1, paddingBottom: keyboard }}>
+      <View style={{ flex: 1, paddingBottom: keyboard }}>
         <ScrollView contentContainerStyle={[s.content, { paddingTop: 12 }]} keyboardShouldPersistTaps="handled" keyboardDismissMode="interactive">
           <Segmented value={form.kind} onChange={(kind) => update({ kind })}
             options={[{ value: 'expense', label: 'Money out' }, { value: 'income', label: 'Money in' }]} />

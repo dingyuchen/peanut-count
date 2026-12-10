@@ -130,6 +130,25 @@ final class Flow: XCTestCase {
         throw NSError(domain: "Picker did not open " + prefix, code: 3)
     }
 
+    // With the keyboard shown in the entry sheet, Save and Save for review are hittable
+    // (nothing covers them, the suggestion bar included) and above every key, and the
+    // keyboard can be hidden.
+    func saveButtonsAboveKeyboard() {
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        pause()
+        let keysTop = keyboard.keys.allElementsBoundByIndex.map(\.frame.minY).min() ?? keyboard.frame.minY
+        for label in ["Save", "Save for review"] {
+            let buttons = app.buttons.matching(NSPredicate(format: "label == %@", label)).allElementsBoundByIndex
+            let button = buttons.first(where: { $0.isHittable })
+            XCTAssertNotNil(button, "\(label) can be tapped: \(buttons.map(\.frame))")
+            if let button {
+                XCTAssertLessThanOrEqual(button.frame.maxY, keysTop, "\(label) \(button.frame) is above the keys (top \(keysTop))")
+            }
+        }
+        XCTAssertTrue(item("Hide keyboard").exists)
+    }
+
     var homeVisible: Bool { app.buttons["Previous month"].waitForExistence(timeout: 20) }
 
     func monthColumn(_ month: String) -> XCUIElement {
@@ -250,11 +269,17 @@ final class Flow: XCTestCase {
         capture("start-08-manual-entry")
         try tap("Add transaction")
         XCTAssertTrue(item("New transaction").waitForExistence(timeout: 8))
+        // The amount has focus, so the decimal pad is up: both save buttons stay above it.
         capture("24-entry-empty")
+        saveButtonsAboveKeyboard()
         type("4.50", into: "0.00")
         type("Blue Bottle", into: "Where the money went")
         type("Expenses:Coffee", into: "Expenses:Groceries")
         capture("25-entry-filled")
+        saveButtonsAboveKeyboard()
+        // The decimal pad has no return key: Done in the navigation bar hides the keyboard.
+        try tap("Hide keyboard")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
         try tap("Save")
         XCTAssertTrue(file("Blue Bottle").waitForExistence(timeout: 8))
         capture("26-home-manual-entry")

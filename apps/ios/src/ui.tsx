@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import {
-  ActivityIndicator, Keyboard, Pressable, StyleSheet, Text, TextInput, View, useColorScheme, type KeyboardEvent,
+  ActivityIndicator, Dimensions, Keyboard, Pressable, StyleSheet, Text, TextInput, View, useColorScheme, type KeyboardEvent,
   type StyleProp, type TextInputProps, type TextStyle, type ViewStyle,
 } from 'react-native';
 
@@ -152,31 +152,25 @@ export function Button({ label, onPress, variant = 'primary', disabled, loading,
   </Pressable>;
 }
 
-// How far the keyboard covers a view, measured in window coordinates. Unlike
-// KeyboardAvoidingView this is right inside a page sheet, which sits below the top of the
-// screen. Zero when the keyboard is hidden.
-export function useKeyboardOverlap(view: RefObject<View | null>): number {
-  const [overlap, setOverlap] = useState(0);
-  const keyboardTop = useRef<number | null>(null);
+// How much of the screen's bottom edge the keyboard covers, suggestion bar included, from
+// UIKit's keyboard frame. A view that reaches the bottom of the screen (a full screen, or
+// an iPhone page sheet, whose bottom is the screen's) pads itself by this much. Each event
+// sets it at once, so the latest frame always wins. KeyboardAvoidingView measures from the
+// sheet instead, and comes up short inside a page sheet.
+export function useKeyboardInset(): number {
+  const [inset, setInset] = useState(0);
   useEffect(() => {
-    const update = (event: KeyboardEvent | null) => {
-      keyboardTop.current = event ? event.endCoordinates.screenY : null;
-      if (keyboardTop.current === null || !view.current) {
-        setOverlap(0);
-        return;
-      }
-      const top = keyboardTop.current;
-      // Padding inside the view does not move its frame, so this is stable as it changes.
-      view.current.measureInWindow((_x, y, _width, height) => setOverlap(Math.max(0, Math.round(y + height - top))));
-    };
+    const update = (event: KeyboardEvent) => setInset(Math.max(0, Math.round(Dimensions.get('screen').height - event.endCoordinates.screenY)));
     const subscriptions = [
       Keyboard.addListener('keyboardWillShow', update),
       Keyboard.addListener('keyboardWillChangeFrame', update),
-      Keyboard.addListener('keyboardWillHide', () => update(null)),
+      Keyboard.addListener('keyboardDidShow', update),
+      Keyboard.addListener('keyboardDidChangeFrame', update),
+      Keyboard.addListener('keyboardWillHide', () => setInset(0)),
     ];
     return () => subscriptions.forEach((subscription) => subscription.remove());
-  }, [view]);
-  return overlap;
+  }, []);
+  return inset;
 }
 
 export function NavBar({ left, title, right }: { left?: ReactNode; title: string; right?: ReactNode }) {
