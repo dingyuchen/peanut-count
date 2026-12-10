@@ -128,7 +128,7 @@ test('merge then unmerge restores every row exactly', () => {
   const before = rows();
   state.apply('m1', mergeOp('manual', 'mail', true), { check: true, pending: true });
   const kept = state.get('manual')!.entry as TransactionEntry;
-  assert.equal(kept.flag, undefined);
+  assert.equal(kept.flag, '!', 'an automatic merge does not confirm the draft');
   assert.deepEqual(kept.meta, { auto_merged: 'true', bank_merchant: 'SQ *BLUE BOTTLE', kind: 'purchase', source: 'email' });
   assert.deepEqual(kept.links, ['email-8f3a1c']);
   assert.equal(state.get('mail')!.status, 'merged');
@@ -137,6 +137,24 @@ test('merge then unmerge restores every row exactly', () => {
   state.apply('u1', unmergeOp('m1'), { check: true, pending: false });
   assert.equal(rows(), before);
   assert.deepEqual(state.merges().map((merge) => [merge.undone, merge.undoneBy]), [[true, 'u1']]);
+});
+
+test('only a user merge confirms keep: an automatic merge leaves its flag, as the core does', () => {
+  const flagAfter = (keepFlag: '*' | '!', auto: boolean, absorbed = email()) => {
+    const state = ledger([['manual', createOp(tx(keepFlag))], ['mail', createOp(absorbed)]]);
+    state.apply('m', mergeOp('manual', 'mail', auto), { check: true, pending: true });
+    return (state.get('manual')!.entry as TransactionEntry).flag ?? '*';
+  };
+  assert.equal(flagAfter('!', true), '!', 'an auto-merged draft stays a draft for review');
+  assert.equal(flagAfter('*', true), '*');
+  assert.equal(flagAfter('!', false), '*', 'the user merging confirms it');
+  assert.equal(flagAfter('*', false), '*');
+  assert.equal(flagAfter('!', true, email({ kind: 'auth_hold' })), '!');
+  assert.equal(flagAfter('!', false, email({ kind: 'auth_hold' })), '!', 'an absorbed hold never confirms');
+  // The draft is still a draft: it can be amended, which a confirmed entry cannot.
+  const state = ledger([['manual', createOp(tx('!'))], ['mail', createOp(email())]]);
+  state.apply('m', mergeOp('manual', 'mail', true), { check: true, pending: true });
+  assert.equal(code(() => state.apply('a', amendOp('manual', tx('*')), { check: true, pending: true })), 'ok');
 });
 
 test('a confirming amend drops the duplicate hint, and a confirmed entry cannot be created with one', () => {

@@ -395,11 +395,13 @@ function mergedKeep(id: string, keep: TransactionEntry, absorb: TransactionEntry
   if (auto) meta[META.autoMerged] = 'true';
   const links = [...(keep.links ?? [])];
   for (const link of absorb.links ?? []) if (!links.includes(link)) links.push(link);
-  // An absorbed hold leaves the flag alone: a draft stays a draft hold until the settled
-  // alert is merged in and confirms the final amount. Otherwise `keep` is confirmed.
+  // Only the user confirms an entry (OPS.md merge step 2): an automatic merge leaves the
+  // flag alone, so a draft keep stays a draft for review. An absorbed hold leaves it alone
+  // too: a draft stays a draft hold until the settled alert is merged in and confirms the
+  // final amount. Otherwise, a user's merge confirms `keep`.
   const absorbedHold = absorb.meta?.[META.kind] === KIND_AUTH_HOLD;
   const { flag, ...rest } = withMeta({ ...keep, postings }, meta);
-  const result: TransactionEntry = absorbedHold && flag === '!' ? { ...rest, flag } : rest;
+  const result: TransactionEntry = (auto || absorbedHold) && flag === '!' ? { ...rest, flag } : rest;
   return links.length ? { ...result, links } : result;
 }
 
