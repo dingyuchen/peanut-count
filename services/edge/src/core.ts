@@ -20,6 +20,26 @@ export interface Applied {
   // `alias: null` means the pattern no longer has a learned alias.
   alias_changes: { pattern: string; alias: Alias | null }[]
 }
+export type MerchantAlias = { pattern: string; payee: string; account: string | null }
+// The matcher's inputs for `ledger.apply` (OPS.md "Matcher"). `merge_op_id` names the automatic merge, if any.
+export interface MatchRequest {
+  source: 'email' | 'device'
+  settings: { auto_merge: boolean }
+  merchant_aliases: MerchantAlias[]
+  merge_op_id: string
+}
+export interface MatchCandidate {
+  id: string; relation: 'keep' | 'absorb' | 'settle' | 'duplicate'; score: number; exact_amount: boolean
+  days: number; merchant: number; via_alias: boolean; auto: boolean
+}
+export type MatchResult = ({ outcome: 'create' } | { outcome: 'merge'; keep: string; absorb: string }
+  | { outcome: 'create_with_hint'; possible_duplicate_of: string[] })
+  & { candidates: MatchCandidate[]; merge_rejected?: string }
+// With a match request, `match` reports the outcome and `merge` is the automatic merge committed right after the op.
+export interface Matched extends Applied {
+  match?: MatchResult
+  merge?: Applied & { op_id: string }
+}
 export interface StateSummary {
   format: number
   directives: Record<Status, number>
@@ -31,7 +51,7 @@ export type CategoryRule = { id: string; priority: number; match: string; accoun
 export interface EmailLookups {
   account_hints: AccountHint[]
   category_rules: CategoryRule[]
-  merchant_aliases: { pattern: string; payee: string; account: string | null }[]
+  merchant_aliases: MerchantAlias[]
   payee_history: { payee: string; source_account: string; account: string }[]
 }
 export type GmailConfirmation = { code: string; link: string }
@@ -45,7 +65,7 @@ export type EmailParse = { fingerprint: string; snippet: string; parsed_fields?:
   | { status: 'gmail_confirmation'; gmail_confirmation: GmailConfirmation })
 export interface LedgerCore {
   version(): { core: string; format: number }
-  apply(ops: Op[], op: Op): Applied
+  apply(ops: Op[], op: Op, match?: MatchRequest): Matched
   check(ops: Op[]): { ok: true }
   export(ops: Op[]): { beancount: string }
   stateSummary(ops: Op[]): StateSummary

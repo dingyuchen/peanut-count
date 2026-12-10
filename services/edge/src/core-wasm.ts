@@ -18,7 +18,7 @@ export function wrapCore(core: { call<T>(fn: string, input: unknown): T }, onFau
   }
   return {
     version: () => call('version', null),
-    apply: (ops, op) => call('ledger.apply', { ops, op }),
+    apply: (ops, op, match) => call('ledger.apply', match ? { ops, op, match } : { ops, op }),
     check: ops => call('ledger.check', { ops }),
     export: ops => call('ledger.export', { ops }),
     stateSummary: ops => call('ledger.state_summary', { ops }),

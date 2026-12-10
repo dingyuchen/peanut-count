@@ -1,4 +1,5 @@
 import { deleteAccount, sweepDeletions } from './account'
+import { activityFeed } from './activity'
 import { ledgerClient } from './ledger-client'
 import type { Json } from './core'
 import { auth, authenticate } from './auth'
@@ -68,7 +69,7 @@ async function route(request: Request, env: Bindings) {
   if (path === '/v1/settings' || path.startsWith('/v1/settings/'))
     return emailSettings(request, path, registry, user, ledger)
   if (path === '/v1/inbox' || path.startsWith('/v1/inbox/')) return emailInbox(request, url, ledger)
-  if (method === 'GET' && path === '/v1/activity') return json({ items: [], next_cursor: null })
+  if (path === '/v1/activity') return activityFeed(request, url, ledger)
   if (method === 'GET' && path === '/v1/export.beancount') {
     const exported = await ledger.exportBeancount()
     if ('error' in exported) throw new HttpError(422, exported.error.code, exported.error.message)

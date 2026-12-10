@@ -386,7 +386,8 @@ it('replaces settings lists atomically, validates each item, and isolates users'
   }
   expect(await (await api(user, '/v1/settings')).json()).toEqual({ ...defaults, auto_merge: false })
   expect((await api(user, '/v1/settings/allowlist')).status).toBe(404)
-  expect(await (await api(user, '/v1/activity?cursor=placeholder')).json()).toEqual({ items: [], next_cursor: null })
+  expect(await (await api(user, '/v1/activity')).json()).toEqual({ items: [], next_cursor: null, unmerge_stats: [] })
+  expect((await api(user, '/v1/activity?cursor=placeholder')).status).toBe(400)
 })
 
 it('rejects legacy mailbox-provider allowlist rows but still accepts verified forwards', async () => {
