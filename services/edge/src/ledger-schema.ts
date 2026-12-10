@@ -46,3 +46,12 @@ ALTER TABLE ingest_emails ADD COLUMN raw_fingerprint TEXT;
 ALTER TABLE ingest_emails ADD COLUMN attached_original INTEGER NOT NULL DEFAULT 0;
 CREATE UNIQUE INDEX ingest_emails_exact_raw ON ingest_emails(raw_fingerprint) WHERE raw_fingerprint IS NOT NULL;
 `;
+
+export const schemaV4 = `
+ALTER TABLE ingest_emails ADD COLUMN corrected_fields TEXT;
+ALTER TABLE ingest_emails ADD COLUMN canonical_fingerprint TEXT;
+CREATE UNIQUE INDEX ingest_emails_recovered_fingerprint ON ingest_emails(canonical_fingerprint)
+  WHERE canonical_fingerprint IS NOT NULL;
+UPDATE ingest_emails SET status='gmail_confirmation'
+  WHERE status='ignored' AND (gmail_code IS NOT NULL OR gmail_link IS NOT NULL);
+`;

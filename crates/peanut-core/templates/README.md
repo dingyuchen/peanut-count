@@ -56,6 +56,7 @@ Both functions use the existing JSON ABI. Pass decoded MIME fields in
 
 `email` carries `from`, `to` (an address array), `subject`, `date`,
 `message_id`, `text`, `html`, and `headers` (an array of `{key, value}`).
+Set `forwarded: true` when those fields came from an attached original.
 Absent message IDs, dates and bodies can be omitted or passed as `null`.
 The fingerprint uses the original Message-ID and canonical body. For an inline
 forward whose original Message-ID is missing, it uses the original sender,

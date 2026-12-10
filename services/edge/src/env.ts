@@ -11,4 +11,5 @@ export interface Bindings {
   MAIL_FROM: string
   JWT_SECRET: string
   RAW_EMAIL_KEY?: string
+  RAW_EMAIL_PREVIOUS_KEYS?: string
 }
