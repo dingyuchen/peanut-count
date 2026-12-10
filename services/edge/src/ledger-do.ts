@@ -1,9 +1,9 @@
 import { DurableObject } from 'cloudflare:workers'
 import type { Bindings } from './env'
-import type { AccountHint, Applied, CategoryRule, EmailLookups, Json, Op } from './core'
+import type { AccountHint, Applied, CategoryRule, EmailLookups, EmailParse, GmailConfirmation, Json, Op, ParsedEmailFields } from './core'
 import { ledgerCore } from './core-wasm'
-import type { EmailInput } from './email'
-import { schemaV1, schemaV2 } from './ledger-schema'
+import type { EmailDelivery, EmailInput } from './email'
+import { schemaV1, schemaV2, schemaV3 } from './ledger-schema'
 import { errorCode, uuid } from './http'
 import { encryptRawEmail, rawEmailTtl } from './raw-email'
 import { Registry } from './registry'
@@ -16,7 +16,12 @@ type Rejection = { op_id: string; code: RejectionCode; reason: string }
 export type ExportResult = { beancount: string } | { error: { code: string; message: string } }
 const backupDelay = 10 * 60_000
 export const dailySnapshots = 30
-export const schemaVersion = 2
+export const schemaVersion = 3
+
+type EmailOutcome =
+  | { status: 'parsed'; directive_id: string; parsed_fields?: ParsedEmailFields }
+  | { status: 'ignored'; gmail_confirmation: GmailConfirmation }
+  | { status: 'needs_review'; snippet: string; review_reason: string; parsed_fields?: ParsedEmailFields }
 
 // workerd currently rejects PRAGMA user_version with SQLITE_AUTH, so the version is also kept in the
 // synchronous KV store (same SQLite transaction). Taking the max keeps both paths in step.
@@ -32,6 +37,7 @@ export function migrate(storage: DurableObjectStorage) {
     if (version > schemaVersion) throw new Error(`Unsupported ledger schema version ${version}`)
     if (version === 0) storage.sql.exec(schemaV1)
     if (version < 2) storage.sql.exec(schemaV2)
+    if (version < 3) storage.sql.exec(schemaV3)
     storage.kv.put('user_version', schemaVersion)
     if (pragma !== null && pragma !== schemaVersion) storage.sql.exec(`PRAGMA user_version = ${schemaVersion}`)
     return version
@@ -116,13 +122,18 @@ export class UserLedger extends DurableObject<Bindings> {
     if (previous) return { op_id: op.op_id, seq: previous.seq, annotated_body: JSON.parse(previous.body) as Json }
     if (!uuid.test(op.op_id)) throw Object.assign(new Error('Invalid op_id'), { code: 'schema' })
     const result = ledgerCore().apply(history, op)
+    const accepted = this.persistApplied(author, op.op_id, result)
+    history.push({ op_id: op.op_id, body: result.body })
+    return accepted
+  }
+
+  private persistApplied(author: string, opId: string, result: Applied) {
     const { seq } = this.sql.exec<{ seq: number }>(
       'INSERT INTO ledger_ops(op_id, author, body, created_at) VALUES(?, ?, ?, ?) RETURNING seq',
-      op.op_id, author, JSON.stringify(result.body), new Date().toISOString(),
+      opId, author, JSON.stringify(result.body), new Date().toISOString(),
     ).one()
     this.materialize(result)
-    history.push({ op_id: op.op_id, body: result.body })
-    return { op_id: op.op_id, seq, annotated_body: result.body }
+    return { op_id: opId, seq, annotated_body: result.body }
   }
 
   async push(deviceId: string, _baseSeq: number, ops: Op[]) {
@@ -281,8 +292,8 @@ export class UserLedger extends DurableObject<Bindings> {
   inbox(limit: number, before: { received_at: string; fingerprint: string } | null) {
     const rows = this.sql.exec<{
       fingerprint: string; received_at: string; sender: string; subject: string | null
-      snippet: string | null; gmail_code: string | null; gmail_link: string | null
-    }>(`SELECT fingerprint,received_at,sender,subject,snippet,gmail_code,gmail_link FROM ingest_emails
+      snippet: string | null; gmail_code: string | null; gmail_link: string | null; review_reason: string | null
+    }>(`SELECT fingerprint,received_at,sender,subject,snippet,gmail_code,gmail_link,review_reason FROM ingest_emails
         WHERE (status='needs_review' OR gmail_code IS NOT NULL)
           AND (received_at, fingerprint) < (?,?)
         ORDER BY received_at DESC,fingerprint DESC LIMIT ?`,
@@ -297,7 +308,7 @@ export class UserLedger extends DurableObject<Bindings> {
     }
   }
 
-  ingestEmail(email: EmailInput, raw: ArrayBuffer | null) {
+  ingestEmail({ email, raw, rawFingerprint, rateLimited }: EmailDelivery) {
     // Serialize the optional R2 write with alarm and destroy so deletion cannot leave a new object behind.
     return this.ctx.blockConcurrencyWhile(async () => {
       const owner = this.ctx.storage.kv.get<string>('owner')
@@ -305,33 +316,32 @@ export class UserLedger extends DurableObject<Bindings> {
       const { RAW_EMAIL_KEY: key } = this.env
       const received = Date.now()
       const result = this.ctx.storage.transactionSync(() => {
-        const core = ledgerCore()
-        const { fingerprint } = core.fingerprint(email)
-        const seen = this.sql.exec('SELECT 1 FROM ingest_emails WHERE fingerprint=?', fingerprint).toArray()
-        if (seen.length) return { status: 'duplicate' as const, fingerprint }
-        const parsed = core.parseEmail(email, this.emailLookups())
-        let status: 'parsed' | 'needs_review' | 'ignored' = 'needs_review'
-        let directive: string | null = null
-        if (parsed.status === 'parsed') {
-          const op = this.matchEmail({ op_id: emailOpId(received), body: parsed.op_body })
-          try {
-            this.append('email', op, this.history())
-            status = 'parsed'
-            directive = op.op_id
-          } catch (err) {
-            // Mapping may refer to a closed/unopened account. Keep it in the inbox so it can be corrected.
-            if (errorCode(err) !== 'invariant') throw err
-          }
+        let fingerprint = rawFingerprint
+        let reason = rateLimited ? 'rate_limited' : undefined
+        try {
+          fingerprint = ledgerCore().fingerprint(email).fingerprint
+        } catch (err) {
+          reason = errorCode(err) ?? 'internal'
         }
-        const gmail = parsed.status === 'gmail_confirmation' ? parsed.gmail_confirmation : null
-        if (gmail) status = 'ignored'
+        const seen = this.sql.exec(`SELECT 1 FROM ingest_emails WHERE fingerprint=? OR raw_fingerprint=?`,
+          fingerprint, rawFingerprint).toArray()
+        if (seen.length) return { status: 'duplicate' as const, fingerprint }
+        const outcome = reason ? emailReview(email, reason) : this.applyEmail(email, received)
+        const { status } = outcome
         const expires = raw && key ? received + rawEmailTtl : null
         const path = expires === null ? null : `users/${owner}/emails/${fingerprint}.mime.enc`
         const expiresAt = expires === null ? null : new Date(expires).toISOString()
         this.sql.exec(`INSERT INTO ingest_emails(fingerprint,received_at,sender,subject,status,directive_id,
-            raw_r2_key,expires_at,snippet,gmail_code,gmail_link) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+            raw_r2_key,expires_at,snippet,gmail_code,gmail_link,review_reason,parsed_fields,raw_fingerprint,attached_original)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         fingerprint, new Date(received).toISOString(), email.from, email.subject.slice(0, 512), status,
-        directive, path, expiresAt, status === 'needs_review' ? parsed.snippet : null, gmail?.code ?? null, gmail?.link ?? null)
+        status === 'parsed' ? outcome.directive_id : null, path, expiresAt,
+        status === 'needs_review' ? outcome.snippet : null,
+        status === 'ignored' ? outcome.gmail_confirmation.code : null,
+        status === 'ignored' ? outcome.gmail_confirmation.link : null,
+        status === 'needs_review' ? outcome.review_reason : null,
+        'parsed_fields' in outcome && outcome.parsed_fields ? JSON.stringify(outcome.parsed_fields) : null,
+        rawFingerprint, Number(email.forwarded))
         return { status, fingerprint, path, expires, expiresAt }
       })
       if (result.status === 'parsed') await this.scheduleBackup()
@@ -352,10 +362,45 @@ export class UserLedger extends DurableObject<Bindings> {
     })
   }
 
+  private applyEmail(email: EmailInput, received: number): EmailOutcome {
+    const lookups = this.emailLookups()
+    let parsed: EmailParse
+    try {
+      parsed = ledgerCore().parseEmail(email, lookups)
+    } catch (err) {
+      return emailReview(email, errorCode(err) ?? 'internal')
+    }
+    if (parsed.status === 'gmail_confirmation')
+      return { status: 'ignored', gmail_confirmation: parsed.gmail_confirmation }
+    if (parsed.status === 'needs_review')
+      return { status: 'needs_review', snippet: parsed.snippet, review_reason: parsed.review_reason ?? 'unmatched_template',
+        parsed_fields: parsed.parsed_fields }
+
+    const history = this.history()
+    let op: Op
+    let applied: Applied
+    try {
+      op = this.matchEmail({ op_id: emailOpId(received), body: parsed.op_body })
+      applied = ledgerCore().apply(history, op)
+    } catch (err) {
+      return { status: 'needs_review', snippet: parsed.snippet, review_reason: errorCode(err) ?? 'internal',
+        parsed_fields: parsed.parsed_fields }
+    }
+    // SQL errors escape transactionSync so the op, materialized rows and inbox row roll back together.
+    this.persistApplied('email', op.op_id, applied)
+    return { status: 'parsed', directive_id: op.op_id, parsed_fields: parsed.parsed_fields }
+  }
+
   private matchEmail(op: Op) {
     // TODO(M5): run the candidate matcher here against the same transaction's ledger state.
     return op
   }
+}
+
+function emailReview(email: EmailInput, reason: string): EmailOutcome {
+  const text = email.text?.trim() || email.subject
+  const snippet = Array.from(text.slice(0, 2048).replace(/\s+/gu, ' ').replace(/\p{Cc}/gu, '')).slice(0, 240).join('')
+  return { status: 'needs_review', snippet, review_reason: reason }
 }
 
 function emailOpId(timestamp: number) {

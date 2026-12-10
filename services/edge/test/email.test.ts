@@ -1,8 +1,10 @@
 import { runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test'
 import { env } from 'cloudflare:workers'
+import { CoreError } from '@peanut/core-wasm'
 import { expect, it, vi } from 'vitest'
 import worker from '../src/index'
-import { emailInput, maxEmailBytes, parseMime } from '../src/email'
+import * as core from '../src/core-wasm'
+import { emailInput, maxEmailBytes, parseMime, rawMimeFingerprint } from '../src/email'
 import { ledgerClient } from '../src/ledger-client'
 import { migrate, schemaVersion } from '../src/ledger-do'
 import { schemaV1 } from '../src/ledger-schema'
@@ -11,6 +13,7 @@ import { base, fetcher, ledgerFor, login, post, type Login } from './client'
 
 import purchase from '../../../crates/peanut-core/templates/fixtures/example-bank/purchase.eml?raw'
 import refund from '../../../crates/peanut-core/templates/fixtures/example-bank/refund.eml?raw'
+import attachedForward from './fixtures/attached-forward.eml?raw'
 
 const bankResult = 'Authentication-Results: mx.cloudflare.net; dkim=pass header.d=example-bank.test'
 const rawKey = 'MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY'
@@ -137,6 +140,55 @@ it('accepts authenticated manual forwards only from a verified address', async (
     postings: [{ account: 'Assets:Cash', units: { number: '25.05' } }, { units: { number: '-25.05' } }] } })
 })
 
+it('deduplicates one attached original from a verified user against a direct bank alert', async () => {
+  const user = await login()
+  const to = await inbound(user)
+  await configure(user)
+  const manualResult = `Authentication-Results: mx.cloudflare.net; dkim=pass header.d=${user.email!.split('@')[1]}`
+  const attached = attachedForward.replace('verified-forwarder@example.org', user.email!)
+  expect(await deliver(to, manualResult + '\n' + attached)).not.toHaveBeenCalled()
+  expect(await deliver(to, bankResult + '\n' + purchase)).not.toHaveBeenCalled()
+  const stub = ledgerFor(user.user_id)
+  expect((await ledgerClient(stub).pull(2, 10)).ops.map(op => op.body)).toEqual([
+    expect.objectContaining({ entry: expect.objectContaining({
+      payee: 'Fictional Mart', meta: expect.objectContaining({ source: 'email' }),
+    }) }),
+  ])
+  expect(await runInDurableObject(stub, (_, ctx) => ctx.storage.sql.exec(
+    'SELECT sender,attached_original FROM ingest_emails',
+  ).toArray())).toEqual([{ sender: 'alert@example-bank.test', attached_original: 1 }])
+})
+
+it.each([
+  ['fingerprint', 'internal'], ['parseEmail', 'schema'], ['apply', 'stale_target'],
+] as const)('records a review row when core %s throws %s', async (method, code) => {
+  const user = await login()
+  const to = await inbound(user)
+  const stub = ledgerFor(user.user_id)
+  await configure(user)
+  const raw = bankResult + '\n' + purchase
+  const real = core.ledgerCore()
+  const spy = vi.spyOn(core, 'ledgerCore').mockReturnValue({
+    ...real, [method]: () => { throw new CoreError(code, 'Injected core fault') },
+  })
+  try {
+    expect(await deliver(to, raw)).not.toHaveBeenCalled()
+  } finally {
+    spy.mockRestore()
+  }
+  // The exact raw retry is still deduped when the core recovers.
+  expect(await deliver(to, raw)).not.toHaveBeenCalled()
+  const fallback = await rawMimeFingerprint(new TextEncoder().encode(raw).buffer)
+  const rows = await runInDurableObject(stub, (_, ctx) => ctx.storage.sql.exec(
+    'SELECT fingerprint,status,review_reason,snippet,parsed_fields FROM ingest_emails',
+  ).toArray())
+  expect(rows).toEqual([{ fingerprint: method === 'fingerprint' ? fallback : expect.stringMatching(/^[a-f\d]{64}$/),
+    status: 'needs_review', review_reason: code, snippet: expect.stringContaining('Fictional Mart'),
+    parsed_fields: method === 'apply' ? expect.stringContaining('Fictional Mart') : null,
+  }])
+  expect((await ledgerClient(stub).pull(2, 10)).head).toBe(2)
+})
+
 it('stores unparsed mail and authenticated Gmail confirmations in the private paginated inbox', async () => {
   const user = await login()
   const to = await inbound(user)
@@ -246,17 +298,28 @@ it('isolates settings and supports updates and deletes', async () => {
   expect(await (await api(user, '/v1/settings/allowlist')).json()).toEqual({ domains: [] })
 })
 
-it('rate-limits by active token', async () => {
+it('isolates the rejected-mail budget and sends authenticated overflow to review', async () => {
   const user = await login()
   const to = await inbound(user)
   await configure(user)
-  const key = await hash('inbound:' + to.slice(3, to.indexOf('@')))
-  await env.REGISTRY.prepare('INSERT INTO rate_limits(key,count,expires_at) VALUES(?,59,?)')
+  const token = to.slice(3, to.indexOf('@'))
+  const key = await hash('inbound:authenticated:' + token)
+  const preauth = await hash('inbound:preauth:' + token)
+  await env.REGISTRY.prepare('INSERT INTO rate_limits(key,count,expires_at) VALUES(?,1000,?)')
+    .bind(preauth, Math.floor(Date.now() / 1000) + 3600).run()
+  expect(await deliver(to, purchase)).toHaveBeenCalledWith('Inbound rejection limit exceeded')
+  expect(await env.REGISTRY.prepare('SELECT count FROM rate_limits WHERE key=?').bind(key).first()).toBeNull()
+  await env.REGISTRY.prepare('INSERT INTO rate_limits(key,count,expires_at) VALUES(?,199,?)')
     .bind(key, Math.floor(Date.now() / 1000) + 3600).run()
   expect(await deliver(to, bankResult + '\n' + purchase)).not.toHaveBeenCalled()
-  expect(await deliver(to, bankResult + '\n' + purchase)).toHaveBeenCalledWith('Inbound rate limit exceeded')
+  const overflow = purchase.replace('<purchase-1@', '<purchase-2@')
+  expect(await deliver(to, bankResult + '\n' + overflow)).not.toHaveBeenCalled()
+  expect(await (await api(user, '/v1/inbox')).json()).toMatchObject({
+    items: [{ status: 'needs_review', review_reason: 'rate_limited' }],
+  })
   expect((await post('/v1/me/inbound/rotate', {}, user.access_token)).status).toBe(200)
-  expect(await deliver(await inbound(user), bankResult + '\n' + purchase)).not.toHaveBeenCalled()
+  expect(await deliver(await inbound(user), bankResult + '\n' + purchase.replace('<purchase-1@', '<purchase-3@'))).not.toHaveBeenCalled()
+  expect((await ledgerClient(ledgerFor(user.user_id)).pull(2, 10)).ops).toHaveLength(2)
 })
 
 it('migrates an existing v1 ledger and retains its seen fingerprints', async () => {

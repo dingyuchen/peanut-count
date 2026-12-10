@@ -35,9 +35,13 @@ export interface EmailLookups {
   payee_history: { payee: string; source_account: string; account: string }[]
 }
 export type GmailConfirmation = { code: string; link: string }
-export type EmailParse = { fingerprint: string; snippet: string } & (
+export type ParsedEmailFields = {
+  bank: string; date: string; amount: string; currency: string; merchant: string; card_last4?: string
+  kind: 'purchase' | 'refund' | 'transfer' | 'auth_hold' | 'reversal'; outflow: boolean
+}
+export type EmailParse = { fingerprint: string; snippet: string; parsed_fields?: ParsedEmailFields } & (
   { status: 'parsed'; op_body: Json }
-  | { status: 'needs_review' }
+  | { status: 'needs_review'; review_reason?: string }
   | { status: 'gmail_confirmation'; gmail_confirmation: GmailConfirmation })
 export interface LedgerCore {
   version(): { core: string; format: number }

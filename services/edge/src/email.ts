@@ -10,7 +10,7 @@ export function parseMime(raw: ArrayBuffer | Uint8Array | string) {
   return PostalMime.parse(raw, { forceRfc822Attachments: true, maxNestingDepth: 32, maxPartCount: 128, maxHeadersSize: 64 * 1024 })
 }
 
-export function emailInput(mail: Email) {
+export function emailInput(mail: Email, forwarded = false) {
   return {
     from: (mail.from?.address ?? '').toLowerCase(),
     to: (mail.to ?? []).flatMap(address => address.group
@@ -20,12 +20,36 @@ export function emailInput(mail: Email) {
     message_id: mail.messageId ?? null,
     text: mail.text ?? null,
     html: mail.html ?? null,
+    forwarded,
     // The core only needs the Message-ID fallback. Authentication was checked at the Worker boundary.
     headers: mail.headers.filter(header => header.key === 'message-id'),
   }
 }
 
 export type EmailInput = ReturnType<typeof emailInput>
+export type EmailDelivery = { email: EmailInput; raw: ArrayBuffer | null; rawFingerprint: string; rateLimited: boolean }
+
+function singleSender(mail: Email) {
+  const from = mail.headers.filter(header => header.key === 'from')
+  return from.length === 1 && addressParser(from[0].value).length === 1 && !!mail.from?.address
+}
+
+export async function attachedOriginal(mail: Email) {
+  const messages = mail.attachments.filter(attachment => attachment.mimeType === 'message/rfc822')
+  if (messages.length !== 1) return null
+  try {
+    const original = await parseMime(messages[0].content)
+    if (singleSender(original)) return emailInput(original, true)
+  } catch {
+    // The wrapper is still available for review when its attachment is malformed.
+  }
+  return null
+}
+
+export async function rawMimeFingerprint(raw: ArrayBuffer) {
+  return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', raw)),
+    byte => byte.toString(16).padStart(2, '0')).join('')
+}
 
 async function readMime(stream: ReadableStream<Uint8Array>) {
   // Cloudflare reports rawSize up front. Also bound the actual stream.
@@ -57,20 +81,27 @@ export async function receiveEmail(message: ForwardableEmailMessage, env: Bindin
   const registry = new Registry(env.REGISTRY)
   const user = await registry.inboundUser(token)
   if (!user) return message.setReject('Unknown recipient')
-  if (!await registry.allowInbound(token)) return message.setReject('Inbound rate limit exceeded')
+  const reject = async (reason: string) => {
+    const allowed = await registry.allowInbound(token, 'preauth')
+    message.setReject(allowed ? reason : 'Inbound rejection limit exceeded')
+  }
 
   const raw = await readMime(message.raw)
   if (!raw) return message.setReject('Message exceeds 512 KB')
   let mail: Email
-  try { mail = await parseMime(raw) } catch { return message.setReject('Invalid MIME message') }
+  try { mail = await parseMime(raw) } catch { return reject('Invalid MIME message') }
   const input = emailInput(mail)
   const fromDomain = senderDomain(input.from)
-  const fromFields = mail.headers.filter(header => header.key === 'from')
-  if (!fromDomain || fromFields.length !== 1 || addressParser(fromFields[0].value).length !== 1)
-    return message.setReject('Unauthorized sender')
+  if (!fromDomain || !singleSender(mail)) return reject('Unauthorized sender')
   const trust = input.from === gmailConfirmationSender ? { verified: 0, allowlisted: 0 }
     : await registry.inboundTrust(user, input.from, fromDomain)
-  if (!senderAllowed(mail.headers, input.from, message.from, !!trust.verified, !!trust.allowlisted))
-    return message.setReject('Unauthorized sender')
-  await ledgerClient(env.LEDGER.getByName(user)).ingestEmail(input, env.RAW_EMAIL_KEY ? raw : null)
+  if (!await senderAllowed(mail.headers, input.from, message.from, !!trust.verified, !!trust.allowlisted))
+    return reject('Unauthorized sender')
+
+  const rateLimited = !await registry.allowInbound(token, 'authenticated')
+  // The attached From describes the trusted user's original. It cannot authenticate the wrapper.
+  const email = (trust.verified ? await attachedOriginal(mail) : null) ?? input
+  await ledgerClient(env.LEDGER.getByName(user)).ingestEmail({
+    email, raw: env.RAW_EMAIL_KEY ? raw : null, rawFingerprint: await rawMimeFingerprint(raw), rateLimited,
+  })
 }
