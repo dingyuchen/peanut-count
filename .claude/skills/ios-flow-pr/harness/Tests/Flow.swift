@@ -41,6 +41,27 @@ final class Flow: XCTestCase {
         pause()
     }
 
+    // A tab in the tab bar. Its label can also be a screen's title, so take the last match,
+    // which is the tab bar's.
+    func tab(_ label: String) throws {
+        let matches = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", label))
+        guard matches.firstMatch.waitForExistence(timeout: 8),
+              let element = matches.allElementsBoundByIndex.last(where: \.isHittable) else {
+            print(app.debugDescription)
+            throw NSError(domain: "Missing tab " + label, code: 4)
+        }
+        element.tap()
+        pause()
+    }
+
+    // Taps a button that may sit below the keyboard, scrolling up until it can be reached.
+    func tapScrolling(_ label: String) throws {
+        let element = item(label)
+        XCTAssertTrue(element.waitForExistence(timeout: 8))
+        for _ in 0..<4 where !element.isHittable { drag(0.55, 0.3) }
+        try tap(label)
+    }
+
     func drag(_ from: Double = 0.82, _ to: Double = 0.18) {
         let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: from))
         let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: to))
@@ -55,7 +76,7 @@ final class Flow: XCTestCase {
         pause()
         // An empty field reports its placeholder; Find is enabled only once both fields hold
         // text, so a value equal to the placeholder with Find enabled is a prefilled default.
-        if let old = field.value as? String, old != placeholder || app.buttons["Find transactions"].isEnabled {
+        if let old = field.value as? String, old != placeholder || (app.buttons["Find transactions"].exists && app.buttons["Find transactions"].isEnabled) {
             field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: old.count))
         }
         for (index, key) in text.enumerated() {
@@ -118,12 +139,12 @@ final class Flow: XCTestCase {
         capture("01-empty-ledger")
         capture("stop")
 
-        capture("start-02-sync-sheet")
-        try tap("Sync")
-        capture("02-sync-top")
+        capture("start-02-settings")
+        try tab("Settings")
+        capture("02-settings-top")
         drag(0.77, 0.27)
-        capture("03-sync-bottom")
-        try tap("Done")
+        capture("03-settings-bottom")
+        try tab("Ledger")
         capture("stop")
 
         try clip03PickStatement()
@@ -214,17 +235,78 @@ final class Flow: XCTestCase {
         XCTAssertTrue(homeVisible)
         capture("23-home-after-second-import")
         capture("stop")
-        try clip08Dark()
+        try clip08ManualEntry()
     }
 
-    func clip08Dark() throws {
-        capture("start-08-dark-mode")
+    // Entries are dated today, so the home screen moves to the current month.
+    func clip08ManualEntry() throws {
+        capture("start-08-manual-entry")
+        try tap("Add transaction")
+        XCTAssertTrue(item("New transaction").waitForExistence(timeout: 8))
+        capture("24-entry-empty")
+        type("4.50", into: "0.00")
+        type("Blue Bottle", into: "Where the money went")
+        type("Expenses:Coffee", into: "Expenses:Groceries")
+        capture("25-entry-filled")
+        try tap("Save")
+        XCTAssertTrue(file("Blue Bottle").waitForExistence(timeout: 8))
+        capture("26-home-manual-entry")
+        capture("stop")
+        try clip09ReviewDraft()
+    }
+
+    func clip09ReviewDraft() throws {
+        capture("start-09-review-draft")
+        try tap("Add transaction")
+        type("18.20", into: "0.00")
+        type("Hawker Centre", into: "Where the money went")
+        type("Expenses:Food", into: "Expenses:Groceries")
+        try tap("Save for review")
+        XCTAssertTrue(item("1 item to review.").waitForExistence(timeout: 8))
+        capture("27-home-draft")
+        try tap("Open review")
+        XCTAssertTrue(item("Confirm").waitForExistence(timeout: 8))
+        capture("28-review-draft")
+        try tap("Confirm")
+        XCTAssertTrue(item("Confirmed.").waitForExistence(timeout: 8))
+        capture("29-review-empty")
+        capture("stop")
+        try clip10Budgets()
+    }
+
+    func clip10Budgets() throws {
+        capture("start-10-budgets")
+        try tab("Budgets")
+        capture("30-budgets-empty")
+        type("Expenses:Food", into: "Expenses:Groceries")
+        type("100", into: "300.00")
+        try tapScrolling("Add budget")
+        XCTAssertTrue(item("Budget added.").waitForExistence(timeout: 8))
+        drag(0.3, 0.8)
+        capture("31-budget-food")
+        capture("stop")
+        try clip11Activity()
+    }
+
+    func clip11Activity() throws {
+        capture("start-11-activity")
+        try tab("Activity")
+        XCTAssertTrue(item("No merges yet.").waitForExistence(timeout: 8))
+        capture("32-activity-empty")
+        try tab("Ledger")
+        XCTAssertTrue(homeVisible)
+        capture("stop")
+        try clip12Dark()
+    }
+
+    func clip12Dark() throws {
+        capture("start-12-dark-mode")
         capture("dark")
-        capture("24-dark-home")
+        capture("33-dark-home")
         try tap("Previous month")
-        capture("25-dark-previous-month")
+        capture("34-dark-previous-month")
         try tap("Previous month")
-        capture("26-dark-two-months-back")
+        capture("35-dark-two-months-back")
         capture("stop")
     }
 
@@ -251,5 +333,6 @@ final class Flow: XCTestCase {
     // Resume points for a run that failed partway (the ledger keeps earlier imports).
     func testResumeChart() throws { continueAfterFailure = false; app.launch(); XCTAssertTrue(homeVisible); try clip06Chart() }
     func testResumeAmbiguous() throws { continueAfterFailure = false; app.launch(); XCTAssertTrue(homeVisible); try clip07Ambiguous() }
-    func testResumeDark() throws { continueAfterFailure = false; app.launch(); XCTAssertTrue(homeVisible); try clip08Dark() }
+    func testResumeEntry() throws { continueAfterFailure = false; app.launch(); XCTAssertTrue(homeVisible); try clip08ManualEntry() }
+    func testResumeDark() throws { continueAfterFailure = false; app.launch(); XCTAssertTrue(homeVisible); try clip12Dark() }
 }

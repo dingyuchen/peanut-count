@@ -29,7 +29,7 @@ Output goes to `.flows/<branch>/`, which is gitignored.
    - It runs only on the dedicated simulator named `PeanutCount Flows` (set `FLOW_SIM` to use another), creating it if needed, and erases it on every full run.
    - Never boot, erase, install on or record any other simulator. The developer's own booted simulators are off limits.
    - `SKIP_BUILD=1` reuses the last Release build.
-   - If a run fails partway, read `.flows/.harness/<test>.log`, then resume with `record.sh "" testResumeChart` (or `testResumeAmbiguous` or `testResumeDark`). Clips recorded earlier in the run are kept.
+   - If a run fails partway, read `.flows/.harness/<test>.log`, then resume with `record.sh "" testResumeChart` (or `testResumeAmbiguous`, `testResumeEntry` or `testResumeDark`). Clips recorded earlier in the run are kept.
    - Right after an erase, the first document-picker sessions list files but don't open them. `record.sh` runs `testWarmUp` first, which keeps relaunching until the picker has opened each fixture once, imports nothing, and records nothing. Keep that step if you edit the script.
 
 4. **Verify.**
