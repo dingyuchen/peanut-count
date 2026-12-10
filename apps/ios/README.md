@@ -199,10 +199,13 @@ PEANUT_EDGE_URL=http://127.0.0.1:8787 npm test -- tests/edge.test.ts
 It reads the links from `services/edge/.wrangler/tmp/email/` (override with
 `PEANUT_EDGE_MAIL`).
 
-Email ingestion (the inbound address, matching and auto-merge) arrives with
-the M4 and M5 server work. Until then **Settings** says it isn't available,
-and the device ↔ email merge is covered by `tests/sync.test.ts` against a
-fake server. Once the server ingests email: forward a card alert for an
+The inbox, settings and activity screens use the edge's C4 API. A server
+without it answers 404, and the screens say email ingestion isn't available.
+A filled-in email is resolved on the server only after its entry has synced
+(the edge answers 409 until then), so the app keeps the resolution until the
+next sync that pushes the entry. Email ingestion (matching and auto-merge)
+arrives with the M4 and M5 server work. Until then, the device ↔ email merge
+is covered by `tests/sync.test.ts` against a fake server. Once the server ingests email: forward a card alert for an
 amount you also entered on the iPhone to the inbound address, sync, and the
 alert appears merged under **Activity**; **Undo** splits it back into a
 draft in **Review**.

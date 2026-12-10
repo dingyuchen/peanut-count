@@ -49,6 +49,7 @@ export function ActivityScreen({ state, merges, remote, remoteNote, banner, busy
     {remote.map((item) => <View key={item.id} style={s.card}>
       <Text style={s.headline}>{item.kind === 'auto_categorize' ? 'Categorized automatically' : 'Merged automatically'}</Text>
       <Text style={s.secondary}>{item.summary}</Text>
+      <Text style={s.footnote}>{shortDate(item.created_at.slice(0, 10))}</Text>
       {item.undo && <Button compact variant="secondary" label="Undo" disabled={busy} onPress={() => onUndoRemote(item)} />}
     </View>)}
     {remoteNote && <Banner text={remoteNote} />}

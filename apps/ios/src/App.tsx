@@ -11,14 +11,14 @@ import { periodBounds, type BudgetLine } from './budgets';
 import { DEFAULT_SERVER } from './config';
 import { OpLog, type OpRecord } from './db/oplog';
 import type { MergeRecord } from './ledger/state';
-import { NetworkError, type Fetch } from './net';
 import {
   amendOp, budgetEntry, createOp, dismissDuplicateOp, mergeOp, readOp, transaction, unmergeOp, voidOp, type Op,
 } from './ops';
 import { detectDateOrder, parseStatement, validAccount, type DateOrder } from './parser';
 import { passkeys } from './passkey';
 import { today } from './present';
-import { HttpTransport, Remote, unavailable, type ActivityItem, type UnparsedEmail } from './remote';
+import { HttpError, NetworkError, type Fetch } from './net';
+import { HttpTransport, Remote, ResolutionQueue, unavailable, type ActivityItem, type Settings, type UnparsedEmail } from './remote';
 import { BudgetsScreen, type BudgetForm } from './screens/Budgets';
 import { ActivityScreen } from './screens/Activity';
 import { blankForm, entryOf, formOf, type EntryForm } from './entryForm';
@@ -37,6 +37,12 @@ const pdf = requireNativeModule<{ read(uri: string): Promise<{ id: string; text:
 const account = new Account(expoFetch as unknown as Fetch, passkeys);
 const remote = new Remote(account);
 const preferences = new OpLog(withLedger);
+// Filled-in emails, resolved on the server once their entries have synced (C4).
+const resolutions = new ResolutionQueue({
+  get: () => preferences.preference('inbox.resolutions'),
+  set: (value) => preferences.setPreference('inbox.resolutions', value),
+}, remote);
+const isSynced = async (opId: string) => (await preferences.all()).some((op) => op.opId === opId && op.state === 'synced');
 // The account this device's ledger syncs with. Its ops never go to another account.
 const BOUND_USER = 'sync.user';
 const NOT_AVAILABLE = 'Email ingestion isn’t available on this server yet.';
@@ -147,6 +153,19 @@ function Ledger() {
     if (!next) engine?.setTransport(null);
   }), [engine]);
 
+  // After each sync that completes, resolve the emails whose entries are now on the server.
+  useEffect(() => {
+    if (!engine) return;
+    let last = engine.status.lastSyncedAt;
+    return engine.subscribe(() => {
+      const { phase, lastSyncedAt } = engine.status;
+      if (phase === 'idle' && lastSyncedAt !== last) {
+        last = lastSyncedAt;
+        resolutions.flush(isSynced).catch(() => {});
+      }
+    });
+  }, [engine]);
+
   // Sync when the app comes to the foreground.
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (state) => {
@@ -208,11 +227,17 @@ function Ledger() {
       confirmations: inbox.status === 'fulfilled' ? inbox.value.gmail_confirmations : [],
       note: note(settings),
     });
-    setEmails(inbox.status === 'fulfilled' ? inbox.value.emails : []);
+    const resolving = await resolutions.waiting().catch(() => ({}));
+    setEmails(inbox.status === 'fulfilled' ? inbox.value.emails.filter((email) => !(email.fingerprint in resolving)) : []);
     setEmailsNote(inbox.status === 'rejected' && !unavailable(inbox.reason) ? note(inbox) : null);
     setActivity(items.status === 'fulfilled' ? items.value : []);
     setActivityNote(items.status === 'rejected' && !unavailable(items.reason) ? note(items) : null);
   }, []);
+
+  // The server returns each list it stored; show that.
+  const updateSettings = (patch: Partial<Settings>) => setRemoteState((previous) => ({
+    ...previous, settings: previous.settings ? { ...previous.settings, ...patch } : previous.settings,
+  }));
 
   useEffect(() => {
     if (session && (tab === 'settings' || tab === 'review' || tab === 'activity')) loadRemote().catch(() => {});
@@ -244,10 +269,12 @@ function Ledger() {
           date: form.date, narration: email.subject ?? 'Email', meta: { email_fingerprint: email.fingerprint }, postings: [],
         })))])).slice(-1);
         setEmails((list) => list.filter((item) => item.fingerprint !== email.fingerprint));
-        remote.resolveEmail(email.fingerprint, {
+        await resolutions.add(email.fingerprint, {
           op_id: opId, date: form.date, amount: form.amount, currency: form.currency, merchant: form.payee,
           account: form.source, category: form.category,
-        }).catch(() => {});
+        });
+        // The server resolves the email only once the entry is there: push now if online.
+        if (engine.online) engine.sync().catch(syncFailed);
       }
       setSheet(null);
     } catch (error) {
@@ -431,6 +458,18 @@ function Ledger() {
         onIgnoreEmail={(email) => perform(async () => {
           await remote.dismissEmail(email.fingerprint);
           setEmails((list) => list.filter((item) => item.fingerprint !== email.fingerprint));
+        })}
+        onReparseEmail={(email) => perform(async () => {
+          try {
+            const { status } = await remote.reparseEmail(email.fingerprint);
+            setNotice(status === 'needs_review'
+              ? { tone: 'info', text: 'Read again, but it still needs you to fill it in.' }
+              : { tone: 'success', text: 'Read again with your current settings.' });
+          } catch (error) {
+            if (!(error instanceof HttpError && error.status === 404)) throw error;
+            setNotice({ tone: 'warning', text: 'The original email is no longer stored, so it can’t be read again.' });
+          }
+          await loadRemote();
         })} />;
       break;
     case 'budgets':
@@ -484,10 +523,19 @@ function Ledger() {
           }) },
         ])}
         onOpenLink={(url) => { Linking.openURL(url).catch(() => {}); }}
-        onAutoMerge={(enabled) => perform(async () => { await remote.setAutoMerge(enabled); await loadRemote(); })}
-        onSenders={(senders) => perform(async () => { await remote.setAllowedSenders(senders); await loadRemote(); })}
-        onHints={(hints) => perform(async () => { await remote.setAccountHints(hints); await loadRemote(); })}
-        onRules={(rules) => perform(async () => { await remote.setCategoryRules(rules); await loadRemote(); })} />;
+        onAutoMerge={(enabled) => perform(async () => {
+          await remote.setAutoMerge(enabled);
+          updateSettings({ auto_merge: enabled });
+        })}
+        onSenders={(senders) => perform(async () => updateSettings({ allowed_senders: await remote.setAllowedSenders(senders) }))}
+        onHints={(hints) => perform(async () => updateSettings({ account_hints: await remote.setAccountHints(hints) }))}
+        onRules={(rules) => perform(async () => updateSettings({ category_rules: await remote.setCategoryRules(rules) }))}
+        onConfirmationDone={(confirmation) => perform(async () => {
+          await remote.dismissEmail(confirmation.fingerprint);
+          setRemoteState((previous) => ({
+            ...previous, confirmations: previous.confirmations.filter((item) => item.fingerprint !== confirmation.fingerprint),
+          }));
+        })} />;
       break;
   }
 

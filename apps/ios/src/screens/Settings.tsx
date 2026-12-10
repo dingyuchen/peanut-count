@@ -107,6 +107,7 @@ export function SettingsScreen(props: {
   onSenders: (senders: string[]) => void;
   onHints: (hints: AccountHint[]) => void;
   onRules: (rules: CategoryRule[]) => void;
+  onConfirmationDone: (confirmation: GmailConfirmation) => void;
 }) {
   const { c, s } = useTheme();
   const { session, remote, busy } = props;
@@ -147,7 +148,7 @@ export function SettingsScreen(props: {
               <Button compact variant="plain" label="New address" disabled={busy} onPress={props.onRotate} />
             </View>
           </> : <Text style={s.secondary}>Loading the inbound address…</Text>}
-          {remote.confirmations.map((confirmation) => <View key={confirmation.received_at} style={{ gap: 8 }}>
+          {remote.confirmations.map((confirmation) => <View key={confirmation.fingerprint} style={{ gap: 8 }}>
             <View style={s.divider} />
             <Text style={s.headline}>Gmail forwarding confirmation</Text>
             {confirmation.code && <Text selectable style={[s.statValue, { fontSize: 20 }]}>{confirmation.code}</Text>}
@@ -156,6 +157,7 @@ export function SettingsScreen(props: {
               {confirmation.link && <Button compact variant="secondary" label="Open confirmation link" onPress={() => props.onOpenLink(confirmation.link!)} />}
             </View>
             <Text style={s.footnote}>Enter the code in Gmail’s forwarding settings, or open the link to allow forwarding.</Text>
+            <Button compact variant="plain" label="Done" disabled={busy} onPress={() => props.onConfirmationDone(confirmation)} />
           </View>)}
         </Section>
 

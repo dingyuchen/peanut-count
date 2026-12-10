@@ -29,7 +29,7 @@ function EntryLine({ entry, label }: { entry: Entry; label?: string }) {
 }
 
 export function ReviewScreen({ state, drafts, conflicts, emails, emailsNote, banner, busy, onConfirm, onEdit, onVoid, onMerge, onKeepBoth,
-  onUndoMerge, onRetry, onDiscard, onEditRejected, onFillEmail, onIgnoreEmail }: {
+  onUndoMerge, onRetry, onDiscard, onEditRejected, onFillEmail, onIgnoreEmail, onReparseEmail }: {
   state: LedgerState | null;
   drafts: Draft[];
   conflicts: OpRecord[];
@@ -48,6 +48,7 @@ export function ReviewScreen({ state, drafts, conflicts, emails, emailsNote, ban
   onEditRejected: (op: OpRecord) => void;
   onFillEmail: (email: UnparsedEmail) => void;
   onIgnoreEmail: (email: UnparsedEmail) => void;
+  onReparseEmail: (email: UnparsedEmail) => void;
 }) {
   const { s } = useTheme();
   const title = (id: string) => {
@@ -136,8 +137,10 @@ export function ReviewScreen({ state, drafts, conflicts, emails, emailsNote, ban
       <Text style={s.headline} numberOfLines={2}>{email.subject || '(no subject)'}</Text>
       <Text style={s.footnote}>{email.sender} · {shortDate(email.received_at.slice(0, 10))}</Text>
       <Text style={s.secondary} numberOfLines={4}>{email.snippet}</Text>
-      <View style={[s.row, { gap: 8 }]}>
+      {email.review_reason && <Text style={s.footnote}>{email.review_reason}</Text>}
+      <View style={[s.row, { gap: 8, flexWrap: 'wrap' }]}>
         <Button compact variant="secondary" label="Fill in" disabled={busy} onPress={() => onFillEmail(email)} />
+        <Button compact variant="plain" label="Read again" disabled={busy} onPress={() => onReparseEmail(email)} />
         <Button compact variant="plain" label="Ignore" disabled={busy} onPress={() => onIgnoreEmail(email)} />
       </View>
     </View>)}
