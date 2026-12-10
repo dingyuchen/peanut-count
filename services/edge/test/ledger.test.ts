@@ -29,7 +29,7 @@ it('migrates an empty ledger, initializes once and serializes concurrent writes'
   expect(latest.customMetadata).toEqual({ head: String(start + 2) })
   const log = await new Response(latest.body.pipeThrough(new DecompressionStream('gzip'))).text()
   expect(log.trim().split('\n').map(line => JSON.parse(line).seq)).toEqual(Array.from({ length: start + 2 }, (_, i) => i + 1))
-  expect({ beancount: await (await env.BACKUPS.get(prefix + 'latest.beancount'))!.text() }).toEqual(await stub.exportBeancount())
+  expect({ beancount: await (await env.BACKUPS.get(prefix + 'exports/latest.beancount'))!.text() }).toEqual(await stub.exportBeancount())
 })
 
 it('re-runs the migration on an already migrated ledger and refuses an unknown schema version', async () => {
