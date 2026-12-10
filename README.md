@@ -10,7 +10,7 @@ the shared history. Beancount text is generated on demand.
 | Directory | Component |
 | --- | --- |
 | [services/server](services/server) | Rust CLI, sync, and MCP server |
-| [crates/peanut-core](crates/peanut-core) | Ledger validation, booking, and Beancount export |
+| [crates/peanut-core](crates/peanut-core) | Ledger validation, booking, the op log ([OPS.md](crates/peanut-core/OPS.md)), and Beancount export |
 | [crates/peanut-core-wasm](crates/peanut-core-wasm) | WASM build and TypeScript loader for the ledger core |
 | [apps/ios](apps/ios) | React Native iOS client with PDF statement import |
 | [training/statement-parser](training/statement-parser) | Training and evaluation for statement-row classification |
@@ -120,8 +120,13 @@ Additional directives use the same `add` command.
 | `balance` | `account`, `amount` (checked at the start of the date, including descendants) |
 | `price` | `currency`, `amount` (quote for one unit of the commodity) |
 | `reverse` | `target` (original transaction UUID) |
+| `budget` | `account`, `period` (`daily`, `weekly`, `monthly`, `quarterly` or `yearly`), `amount` |
 
-Transactions can also include a `payee`. A reversal uses opposite postings
+Transactions can also include a `payee`, a `flag` (`*`, the default, or `!`
+for a draft), `tags`, `links`, and string `meta` values. Tags and links use
+letters, digits, `-`, `_`, `/` and `.`. Metadata keys start with a lowercase
+letter and have at least two characters. Budgets export as Fava
+`custom "budget"` directives. A reversal uses opposite postings
 and the same lots. Reversing a purchase requires enough units in that lot.
 The supported investment workflow covers long lots acquired at a positive
 cost and sold in the cost currency. Beancount plugins, lot transfers, short
@@ -164,6 +169,11 @@ peanut-count --db server.db sync
 peanut-count --db client.db sync
 peanut-count --db client.db status
 ```
+
+The shared ledger uses format 2, which allows flags, tags, links,
+metadata and budgets. The first format 2 client to sync upgrades a format 1
+ledger in place, and older clients then stop with an unsupported-format
+error, so upgrade every client.
 
 Each sync pulls the shared history and pushes compatible queued entries.
 The remote sequence orders accepted changes and ensures that concurrent
@@ -221,8 +231,8 @@ See the [iOS setup guide](apps/ios/README.md) for the share and import flow.
 
 ```sh
 cargo test --workspace --locked
-# With upstream bean-check on PATH.
-cargo test --locked -p peanut-core beancount_accepts_investment_export -- --ignored
+# With upstream bean-check on PATH (uv tool install --python 3.13 beancount==3.2.3).
+cargo test --locked -p peanut-core beancount_accepts -- --ignored
 npx turbo run test --filter=@peanut/core-wasm
 ```
 

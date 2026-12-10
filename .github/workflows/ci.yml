@@ -40,6 +40,14 @@ jobs:
       - name: Run Rust workspace tests
         run: cargo test --workspace --locked
 
+      - name: Install Beancount
+        run: |
+          uv tool install --python 3.13 beancount==3.2.3
+          uv tool dir --bin >> "$GITHUB_PATH"
+
+      - name: Check Beancount exports with bean-check
+        run: cargo test --locked -p peanut-core beancount_accepts -- --ignored
+
       - name: Build WASM and run other workspace tests
         run: npx turbo run test --filter='!peanut-count-rust' --filter='!peanut-count' --filter='!peanut-core' --filter='!peanut-core-wasm'
 
