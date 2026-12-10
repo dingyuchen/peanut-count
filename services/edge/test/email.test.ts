@@ -6,15 +6,15 @@ import worker from '../src/index'
 import * as core from '../src/core-wasm'
 import * as dkimModule from '../src/dkim'
 import { emailInput, maxEmailBytes, parseMime, rawMimeFingerprint } from '../src/email'
-import { TemporaryAuthError } from '../src/email-policy'
+import { TemporaryFailure } from '../src/email-policy'
 import { ledgerClient } from '../src/ledger-client'
 import { htmlSnippetText, migrate, schemaVersion } from '../src/ledger-do'
 import { schemaV1, schemaV2 } from '../src/ledger-schema'
 import { decryptRawEmail } from '../src/raw-email'
-import { Registry } from '../src/registry'
+import { inboundAttempts, inboundKeyLookups, Registry } from '../src/registry'
 import { hash } from '../src/tokens'
 import { base, fetcher, ledgerFor, login as loginFrom, post, type Login } from './client'
-import { rsaKey, serveKeysOverDoh, signMessage } from './dkim-signer'
+import { dohEndpoint, rsaKey, serveKeysOverDoh, signMessage, type SignOptions } from './dkim-signer'
 
 import purchase from '../../../crates/peanut-core/templates/fixtures/example-bank/purchase.eml?raw'
 import refund from '../../../crates/peanut-core/templates/fixtures/example-bank/refund.eml?raw'
@@ -25,14 +25,17 @@ const dkimKey = await rsaKey()
 const keys: Record<string, string> = {
   'bank._domainkey.example-bank.test': dkimKey.record, 'mail._domainkey.example.org': dkimKey.record,
   'mail._domainkey.example.test': dkimKey.record, 'google._domainkey.google.com': dkimKey.record,
-  'mail._domainkey.gmail.com': dkimKey.record,
-  'flaky._domainkey.example-bank.test': 'servfail',
+  'mail._domainkey.gmail.com': dkimKey.record, 'mail._domainkey.engineer.com': dkimKey.record,
+  'fresh._domainkey.example-bank.test': dkimKey.record, 'flaky._domainkey.example-bank.test': 'servfail',
 }
 const doh = serveKeysOverDoh(keys)
 afterAll(() => doh.mockRestore())
-const dkim = (mime: string, domain = 'example-bank.test', selector = 'bank') =>
-  signMessage(mime, { domain, selector, key: dkimKey })
+const dkim = (mime: string, domain = 'example-bank.test', selector = 'bank', options: Partial<SignOptions> = {}) =>
+  signMessage(mime, { domain, selector, key: dkimKey, ...options })
+// A bank alert books only when its signed To or Cc names one of the user's verified addresses. This one names nobody.
 const signedPurchase = await dkim(purchase)
+const forUser = (mime: string, user: Login) => mime.replace('synthetic-recipient@example.test', user.email!)
+const alertFor = (user: Login, mime = purchase) => dkim(forUser(mime, user))
 const rawKey = 'MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY'
 
 // Independent fixture accounts sign in from distinct clients.
@@ -48,14 +51,45 @@ async function inbound(user: Login) {
   return (await (await api(user, '/v1/me')).json<{ inbound_address: string }>()).inbound_address
 }
 
-async function deliver(to: string, mime: string, rawSize?: number, from = 'bounce@forwarder.test') {
+function send(to: string, mime: string, setReject = vi.fn(), rawSize?: number, from = 'bounce@forwarder.test') {
   const bytes = new TextEncoder().encode(mime)
-  const setReject = vi.fn()
-  await worker.email({
+  return worker.email({
     from, to, raw: new Blob([bytes]).stream(), rawSize: rawSize ?? bytes.byteLength, headers: new Headers(),
     setReject, forward: vi.fn(), reply: vi.fn(), canBeForwarded: true,
   }, env)
+}
+
+async function deliver(to: string, mime: string, rawSize?: number) {
+  const setReject = vi.fn()
+  await send(to, mime, setReject, rawSize)
   return setReject
+}
+
+const tokenOf = (to: string) => to.slice(3, to.indexOf('@'))
+const hour = () => Math.floor(Date.now() / 1000) + 3600
+
+async function rateCount(budget: string, to: string) {
+  const row = await env.REGISTRY.prepare('SELECT count FROM rate_limits WHERE key=?')
+    .bind(await hash(`inbound:${budget}:${tokenOf(to)}`)).first<{ count: number }>()
+  return row?.count ?? null
+}
+
+async function setRate(budget: string, to: string, count: number) {
+  await env.REGISTRY.prepare(`INSERT INTO rate_limits(key,count,expires_at) VALUES(?,?,?)
+    ON CONFLICT(key) DO UPDATE SET count=excluded.count, expires_at=excluded.expires_at`)
+    .bind(await hash(`inbound:${budget}:${tokenOf(to)}`), count, hour()).run()
+}
+
+// The booking budget lives in the ledger DO, per inbound token.
+function bookingCount(user: Login, to: string) {
+  return runInDurableObject(ledgerFor(user.user_id), (_, ctx) =>
+    ctx.storage.kv.get<{ count: number }>(`intake:${tokenOf(to)}`)?.count)
+}
+
+function spendBookingBudget(user: Login, to: string, count: number) {
+  return runInDurableObject(ledgerFor(user.user_id), (_, ctx) => {
+    ctx.storage.kv.put(`intake:${tokenOf(to)}`, { ends: Date.now() + 3_600_000, count })
+  })
 }
 
 const senderList = '/v1/settings/allowed_senders'
@@ -85,7 +119,7 @@ it('serializes pushes and concurrent replay and preserves provenance in sync, ro
   const user = await login()
   const to = await inbound(user)
   await configure(user)
-  const raw = signedPurchase
+  const raw = await alertFor(user)
   const ledger = ledgerClient(ledgerFor(user.user_id))
   const manual = { op_id: crypto.randomUUID(),
     body: { op: 'create', entry: { type: 'open', account: 'Expenses:Shopping', date: '2026-12-01' } } }
@@ -119,10 +153,10 @@ it('settles and unmerges two real intake drafts through the v2 ledger', async ()
   const user = await login()
   const to = await inbound(user)
   await configure(user)
-  const hold = await dkim(purchase.replace('<purchase-1@', '<hold-1@').replace('Kind: purchase', 'Kind: auth_hold')
+  const hold = await alertFor(user, purchase.replace('<purchase-1@', '<hold-1@').replace('Kind: purchase', 'Kind: auth_hold')
     .replace('1,234.50', '150.00'))
   expect(await deliver(to, hold)).not.toHaveBeenCalled()
-  expect(await deliver(to, await dkim(purchase.replace('1,234.50', '125.00')))).not.toHaveBeenCalled()
+  expect(await deliver(to, await alertFor(user, purchase.replace('1,234.50', '125.00')))).not.toHaveBeenCalled()
   const stub = ledgerFor(user.user_id)
   const ledger = ledgerClient(stub)
   const { ops: [keep, absorb], head } = await ledger.pull(2, 10)
@@ -171,20 +205,15 @@ it('tempfails mail whose DKIM key cannot be fetched, and accepts the retry', asy
   const user = await login()
   const to = await inbound(user)
   await configure(user)
-  const raw = await dkim(purchase, 'example-bank.test', 'flaky')
+  const raw = await dkim(forUser(purchase, user), 'example-bank.test', 'flaky')
   const setReject = vi.fn()
   // The handler throws, so Cloudflare answers 4xx and the sending server retries later.
-  await expect(worker.email({ from: 'bounce@forwarder.test', to, raw: new Blob([raw]).stream(), rawSize: raw.length,
-    headers: new Headers(), setReject, forward: vi.fn(), reply: vi.fn(), canBeForwarded: true }, env))
-    .rejects.toThrow(TemporaryAuthError)
+  await expect(send(to, raw, setReject)).rejects.toThrow(TemporaryFailure)
   expect(setReject).not.toHaveBeenCalled()
   expect((await ledgerClient(ledgerFor(user.user_id)).pull(2, 10)).head).toBe(2)
-  // Policy runs before either budget is charged, and a tempfail charges neither.
-  const token = to.slice(3, to.indexOf('@'))
-  for (const budget of ['authenticated', 'preauth']) {
-    expect(await env.REGISTRY.prepare('SELECT count FROM rate_limits WHERE key=?')
-      .bind(await hash(`inbound:${budget}:${token}`)).first()).toBeNull()
-  }
+  // The attempt and its key lookup are counted. Neither the rejection budget nor the booking budget is charged.
+  expect([await rateCount('attempt', to), await rateCount('lookup', to), await rateCount('preauth', to)]).toEqual([1, 1, null])
+  expect(await bookingCount(user, to)).toBeUndefined()
   keys['flaky._domainkey.example-bank.test'] = dkimKey.record
   try {
     expect(await deliver(to, raw)).not.toHaveBeenCalled()
@@ -213,7 +242,7 @@ it('deduplicates one attached original from a verified user against a direct ban
   await configure(user)
   const attached = await dkim(attachedForward.replace('verified-forwarder@example.org', user.email!), 'example.org', 'mail')
   expect(await deliver(to, attached)).not.toHaveBeenCalled()
-  expect(await deliver(to, signedPurchase)).not.toHaveBeenCalled()
+  expect(await deliver(to, await alertFor(user))).not.toHaveBeenCalled()
   const stub = ledgerFor(user.user_id)
   expect((await ledgerClient(stub).pull(2, 10)).ops.map(op => op.body)).toEqual([
     expect.objectContaining({ entry: expect.objectContaining({
@@ -232,7 +261,7 @@ it.each([
   const to = await inbound(user)
   const stub = ledgerFor(user.user_id)
   await configure(user)
-  const raw = signedPurchase
+  const raw = await alertFor(user)
   const real = core.ledgerCore()
   const spy = vi.spyOn(core, 'ledgerCore').mockReturnValue({
     ...real, [method]: () => { throw new CoreError(code, 'Injected core fault') },
@@ -259,7 +288,7 @@ it('stores unparsed mail and authenticated Gmail confirmations in the private pa
   const user = await login()
   const to = await inbound(user)
   await configure(user)
-  const unknown = await dkim(purchase.replace('Subject: Example Bank card alert', 'Subject: Unparsed notice'))
+  const unknown = await alertFor(user, purchase.replace('Subject: Example Bank card alert', 'Subject: Unparsed notice'))
   expect(await deliver(to, unknown)).not.toHaveBeenCalled()
   expect(await deliver(to, unknown)).not.toHaveBeenCalled()
 
@@ -307,7 +336,7 @@ it('drops attachments and keeps a mapping failure in review', async () => {
   const user = await login()
   const to = await inbound(user)
   await configure(user)
-  const first = await dkim(purchase.replace('Content-Type: text/plain; charset=UTF-8', `Content-Type: multipart/mixed; boundary=fixture
+  const first = await dkim(forUser(purchase, user).replace('Content-Type: text/plain; charset=UTF-8', `Content-Type: multipart/mixed; boundary=fixture
 
 --fixture
 Content-Type: text/plain
@@ -318,7 +347,7 @@ Content-Type: text/plain
 Content-Disposition: attachment; filename="alert.txt"`) + '\n--fixture--\n')
   expect(await deliver(to, first)).not.toHaveBeenCalled()
   expect((await api(user, hintList, 'PUT', { account_hints: [{ ...cashHint, account: 'Assets:Unopened' }] })).status).toBe(200)
-  expect(await deliver(to, signedPurchase)).not.toHaveBeenCalled()
+  expect(await deliver(to, await alertFor(user))).not.toHaveBeenCalled()
   const { emails } = await inbox(user)
   expect(emails.map(item => item.snippet)).toEqual(expect.arrayContaining([
     'Please see the attachment.', expect.stringContaining('Fictional Mart'),
@@ -370,7 +399,7 @@ it('moves a raw MIME expiry alarm earlier for a write backup and a daily export'
 
   // With only the allowlist configured, the notice goes to review and schedules raw expiry.
   expect((await api(user, senderList, 'PUT', { allowed_senders: ['example-bank.test'] })).status).toBe(200)
-  expect(await deliver(await inbound(user), signedPurchase)).not.toHaveBeenCalled()
+  expect(await deliver(await inbound(user), await alertFor(user))).not.toHaveBeenCalled()
   expect((await inbox(user)).emails).toHaveLength(1)
   const [raw] = (await env.BACKUPS.list({ prefix: prefix + 'emails/' })).objects
   expect(raw).toBeDefined()
@@ -411,7 +440,8 @@ it('replaces settings lists atomically, validates each item, and isolates users'
     { ...rules[0], priority: 20 }, { ...rules[0], id: 'another', account: 'Invalid' },
   ] })).json()).toMatchObject({ error: { code: 'schema' } })
   for (const domain of ['gmail.com', 'OUTLOOK.COM', 'mail.icloud.com', 'hotmail.co.uk', 'outlook.sg', 'live.com.sg',
-    'qq.com', '163.com', 'zoho.com', 'mail.com', 'yandex.ru', 'yandex.com.tr', 'duck.com']) {
+    'qq.com', '163.com', 'zoho.com', 'mail.com', 'yandex.ru', 'yandex.com.tr', 'duck.com', 'engineer.com', 'dr.com',
+    'Accountant.com', 'alerts.techie.com']) {
     expect((await api(user, senderList, 'PUT', { allowed_senders: ['example-bank.test', domain] })).status).toBe(400)
   }
   expect((await api(user, hintList, 'PUT', { account_hints: [cashHint, cashHint] })).status).toBe(400)
@@ -438,58 +468,67 @@ it('rejects legacy mailbox-provider allowlist rows but still accepts verified fo
   const gmail = (from: string) => dkim(refund.replace('tester@example.test', from), 'gmail.com', 'mail')
   expect(await deliver(to, await gmail('unknown@gmail.com'))).toHaveBeenCalledWith('Unauthorized sender')
   expect(await deliver(to, await gmail(user.email!))).not.toHaveBeenCalled()
+  // mail.com's alias domains are mailbox providers too, so a legacy row for one trusts nobody.
+  await env.REGISTRY.prepare('INSERT INTO allowed_senders(user_id,domain) VALUES(?,?)').bind(user.user_id, 'engineer.com').run()
+  const engineer = await dkim(forUser(purchase, user).replace('alert@example-bank.test', 'alerts@engineer.com'), 'engineer.com', 'mail')
+  expect(await deliver(to, engineer)).toHaveBeenCalledWith('Unauthorized sender')
 })
 
 it('isolates the rejected-mail budget and sends authenticated overflow to review', async () => {
   const user = await login()
   const to = await inbound(user)
   await configure(user)
-  const token = to.slice(3, to.indexOf('@'))
-  const key = await hash('inbound:authenticated:' + token)
-  const preauth = await hash('inbound:preauth:' + token)
-  await env.REGISTRY.prepare('INSERT INTO rate_limits(key,count,expires_at) VALUES(?,1000,?)')
-    .bind(preauth, Math.floor(Date.now() / 1000) + 3600).run()
+  await setRate('preauth', to, 1000)
   expect(await deliver(to, purchase)).toHaveBeenCalledWith('Inbound rejection limit exceeded')
-  expect(await env.REGISTRY.prepare('SELECT count FROM rate_limits WHERE key=?').bind(key).first()).toBeNull()
-  await env.REGISTRY.prepare('INSERT INTO rate_limits(key,count,expires_at) VALUES(?,199,?)')
-    .bind(key, Math.floor(Date.now() / 1000) + 3600).run()
-  expect(await deliver(to, signedPurchase)).not.toHaveBeenCalled()
+  expect(await bookingCount(user, to)).toBeUndefined()
+  await spendBookingBudget(user, to, 199)
+  expect(await deliver(to, await alertFor(user))).not.toHaveBeenCalled()
   const overflow = purchase.replace('<purchase-1@', '<purchase-2@')
-  expect(await deliver(to, await dkim(overflow))).not.toHaveBeenCalled()
+  expect(await deliver(to, await alertFor(user, overflow))).not.toHaveBeenCalled()
   expect(await (await api(user, '/v1/inbox')).json()).toMatchObject({
     emails: [{ status: 'needs_review', review_reason: 'rate_limited' }],
   })
+  // The budget is per token: a rotated address starts afresh.
   expect((await post('/v1/me/inbound/rotate', {}, user.access_token)).status).toBe(200)
-  expect(await deliver(await inbound(user), await dkim(purchase.replace('<purchase-1@', '<purchase-3@')))).not.toHaveBeenCalled()
+  expect(await deliver(await inbound(user), await alertFor(user, purchase.replace('<purchase-1@', '<purchase-3@'))))
+    .not.toHaveBeenCalled()
   expect((await ledgerClient(ledgerFor(user.user_id)).pull(2, 10)).ops).toHaveLength(2)
 })
 
-async function spendAuthenticatedBudget(to: string, count: number) {
-  const token = to.slice(3, to.indexOf('@'))
-  await env.REGISTRY.prepare('INSERT INTO rate_limits(key,count,expires_at) VALUES(?,?,?)')
-    .bind(await hash('inbound:authenticated:' + token), count, Math.floor(Date.now() / 1000) + 3600).run()
-}
+const alert = (user: Login, id: string) => alertFor(user, purchase.replace('<purchase-1@', `<${id}@`))
 
-const alert = (id: string) => dkim(purchase.replace('<purchase-1@', `<${id}@`)
-  .replace('Subject: Example Bank card alert', `Subject: ${id}`))
-
-it('keeps authenticated mail past the hourly ceiling without its raw copy, and never bounces it', async () => {
+it('debits the booking budget once per distinct message and keeps mail past the ceiling without its raw copy', async () => {
   const user = await login()
   const to = await inbound(user)
   const stub = ledgerFor(user.user_id)
   await configure(user)
-  await spendAuthenticatedBudget(to, 999)
-  // The 1,000th message is held for review with its raw copy; later ones are held without it.
-  for (const id of ['held', 'over', 'later']) expect(await deliver(to, await alert(id))).not.toHaveBeenCalled()
-  expect(await runInDurableObject(stub, (_, ctx) => ctx.storage.sql.exec(`SELECT subject,status,review_reason,
-      raw_r2_key IS NOT NULL AS raw FROM ingest_emails ORDER BY subject`).toArray())).toEqual([
-    { subject: 'held', status: 'needs_review', review_reason: 'rate_limited', raw: 1 },
-    { subject: 'later', status: 'needs_review', review_reason: 'rate_limited', raw: 0 },
-    { subject: 'over', status: 'needs_review', review_reason: 'rate_limited', raw: 0 },
+  await spendBookingBudget(user, to, 199)
+  // The 200th distinct message is parsed. Redeliveries are duplicates and cost nothing, so the next distinct
+  // message is the first held for review.
+  const first = await alert(user, 'first')
+  for (let i = 0; i < 3; i++) expect(await deliver(to, first)).not.toHaveBeenCalled()
+  expect(await bookingCount(user, to)).toBe(200)
+  expect(await deliver(to, await alert(user, 'second'))).not.toHaveBeenCalled()
+  expect(await bookingCount(user, to)).toBe(201)
+  // Likewise at the ceiling: the 1,000th keeps its raw copy, its replays are free, and later ones are held without it.
+  await spendBookingBudget(user, to, 999)
+  const held = await alert(user, 'held')
+  for (let i = 0; i < 3; i++) expect(await deliver(to, held)).not.toHaveBeenCalled()
+  expect(await bookingCount(user, to)).toBe(1000)
+  for (const id of ['over', 'later']) expect(await deliver(to, await alert(user, id))).not.toHaveBeenCalled()
+  expect(await bookingCount(user, to)).toBe(1001)
+  expect(await runInDurableObject(stub, (_, ctx) => ctx.storage.sql.exec(`SELECT status,review_reason,
+      raw_r2_key IS NOT NULL AS raw FROM ingest_emails ORDER BY rowid`).toArray())).toEqual([
+    { status: 'parsed', review_reason: null, raw: 1 },
+    { status: 'needs_review', review_reason: 'rate_limited', raw: 1 },
+    { status: 'needs_review', review_reason: 'rate_limited', raw: 1 },
+    { status: 'needs_review', review_reason: 'rate_limited', raw: 0 },
+    { status: 'needs_review', review_reason: 'rate_limited', raw: 0 },
   ])
-  expect((await env.BACKUPS.list({ prefix: `users/${user.user_id}/emails/` })).objects).toHaveLength(1)
-  expect((await ledgerClient(stub).pull(2, 10)).head).toBe(2)
-  // Unauthenticated mail is still rejected with its reason, from the separate budget.
+  expect((await env.BACKUPS.list({ prefix: `users/${user.user_id}/emails/` })).objects).toHaveLength(3)
+  expect((await ledgerClient(stub).pull(2, 10)).ops).toHaveLength(1)
+  // Every delivery counted against the separate attempt limit; unauthenticated mail is still rejected with its reason.
+  expect(await rateCount('attempt', to)).toBe(9)
   expect(await deliver(to, purchase)).toHaveBeenCalledWith('Unauthorized sender')
 })
 
@@ -497,9 +536,9 @@ it('builds the review snippet of HTML-only mail from its stripped HTML', async (
   const user = await login()
   const to = await inbound(user)
   await configure(user)
-  await spendAuthenticatedBudget(to, 200)
+  await spendBookingBudget(user, to, 200)
   const html = await dkim(`From: Example Bank <alert@example-bank.test>
-To: synthetic-recipient@example.test
+To: ${user.email}
 Message-ID: <html-only@example-bank.test>
 Date: Wed, 09 Dec 2026 09:30:00 +0800
 Subject: Example Bank card alert
@@ -617,7 +656,7 @@ it.each([false, true])('reparsing a fallback fingerprint dedupes refreshed deliv
   const to = await inbound(user)
   const stub = ledgerFor(user.user_id)
   await configure(user)
-  const raw = signedPurchase
+  const raw = await alertFor(user)
   const real = core.ledgerCore()
   const spy = vi.spyOn(core, 'ledgerCore').mockReturnValue({
     ...real, fingerprint: () => { throw new CoreError('internal', 'Injected core fault') },
@@ -647,4 +686,205 @@ it('migrates unresolved Gmail confirmations from a v2 ledger', async () => {
     expect(ctx.storage.sql.exec('SELECT status,gmail_code FROM ingest_emails').one())
       .toEqual({ status: 'gmail_confirmation', gmail_code: '123456789' })
   })
+})
+
+it('refuses ambiguous header blocks permanently, before DKIM, with no ledger writes', async () => {
+  const user = await login()
+  const to = await inbound(user)
+  const stub = ledgerFor(user.user_id)
+  await configure(user)
+  const signed = await alertFor(user)
+  const verify = vi.spyOn(dkimModule, 'verifyDkim')
+  try {
+    for (const ambiguous of [
+      // PostalMime keeps the space in this field name, so it would not read the field as From; DKIM trimmed it.
+      'From : Example Bank <alert@example-bank.test>\r\n' + signed,
+      // PostalMime ends the header block at a line that is not a field; DKIM read on to the empty line.
+      signed.replace('Subject:', 'not a header line\r\nSubject:'),
+      // A second From or Subject above the signed one: readers disagree on which one counts.
+      'From: Example Bank <alert@evil-example-bank.test>\r\n' + signed,
+      'Subject: Example Bank refund alert\r\n' + signed,
+    ]) expect(await deliver(to, ambiguous)).toHaveBeenCalledWith('Ambiguous message header')
+    expect(verify).not.toHaveBeenCalled()
+  } finally {
+    verify.mockRestore()
+  }
+  expect(await runInDurableObject(stub, (_, ctx) => ({
+    rows: ctx.storage.sql.exec('SELECT count(*) AS n FROM ingest_emails').one().n,
+    budgets: [...ctx.storage.kv.list({ prefix: 'intake:' })].length,
+  }))).toEqual({ rows: 0, budgets: 0 })
+  expect((await ledgerClient(stub).pull(2, 10)).head).toBe(2)
+  expect((await env.BACKUPS.list({ prefix: `users/${user.user_id}/emails/` })).objects).toHaveLength(0)
+  expect(await rateCount('preauth', to)).toBe(4)
+  // The same message as signed books.
+  expect(await deliver(to, signed)).not.toHaveBeenCalled()
+  expect((await ledgerClient(stub).pull(2, 10)).ops).toHaveLength(1)
+})
+
+it('holds mail whose signature leaves an interpreted field unsigned, also on reparse', async () => {
+  const user = await login()
+  const to = await inbound(user)
+  const stub = ledgerFor(user.user_id)
+  await configure(user)
+  // The bank's signature leaves Subject, which selects the template, unsigned.
+  const loose = await dkim(forUser(purchase, user), 'example-bank.test', 'bank',
+    { headers: ['from', 'to', 'date', 'message-id', 'content-type'] })
+  expect(await deliver(to, loose)).not.toHaveBeenCalled()
+  const [item] = (await inbox(user)).emails
+  expect(item).toMatchObject({ status: 'needs_review', review_reason: 'dkim_coverage' })
+  const row = () => runInDurableObject(stub, (_, ctx) => ctx.storage.sql.exec(`SELECT status,review_reason,
+    auth_version,auth_outcome,auth_message_id,parsed_fields FROM ingest_emails WHERE fingerprint=?`, item.fingerprint).one())
+  // Parsed for the review card, never booked.
+  expect(await row()).toEqual({ status: 'needs_review', review_reason: 'dkim_coverage', auth_version: 3,
+    auth_outcome: 'dkim_coverage', auth_message_id: 1, parsed_fields: expect.stringContaining('Fictional Mart') })
+  expect(await (await api(user, `/v1/inbox/${item.fingerprint}/reparse`, 'POST')).json()).toEqual({ status: 'needs_review' })
+  expect(await row()).toMatchObject({ status: 'needs_review', review_reason: 'dkim_coverage' })
+  expect((await ledgerClient(stub).pull(2, 10)).head).toBe(2)
+})
+
+it('keys deduplication on From, Date, Subject and body when the Message-ID is unsigned', async () => {
+  const user = await login()
+  const to = await inbound(user)
+  const stub = ledgerFor(user.user_id)
+  await configure(user)
+  const unsignedId = await dkim(forUser(purchase, user), 'example-bank.test', 'bank',
+    { headers: ['from', 'to', 'subject', 'date', 'content-type', 'content-transfer-encoding'] })
+  expect(await deliver(to, unsignedId)).not.toHaveBeenCalled()
+  // A relay that rewrites the unsigned Message-ID cannot turn one alert into two entries.
+  expect(await deliver(to, unsignedId.replace('<purchase-1@', '<rewritten@'))).not.toHaveBeenCalled()
+  expect(await runInDurableObject(stub, (_, ctx) => ctx.storage.sql.exec(
+    'SELECT status,auth_outcome,auth_message_id FROM ingest_emails').toArray())).toEqual([
+    { status: 'parsed', auth_outcome: 'bookable', auth_message_id: 0 }])
+  expect((await ledgerClient(stub).pull(2, 10)).ops).toHaveLength(1)
+})
+
+it('holds a bank alert that names none of the user\'s verified addresses, also on reparse', async () => {
+  const user = await login()
+  const to = await inbound(user)
+  const stub = ledgerFor(user.user_id)
+  await configure(user)
+  // A genuine alert for someone else, redirected to this user's token.
+  expect(await deliver(to, signedPurchase)).not.toHaveBeenCalled()
+  const [item] = (await inbox(user)).emails
+  expect(item).toMatchObject({ status: 'needs_review', review_reason: 'unverified_recipient' })
+  expect(await (await api(user, `/v1/inbox/${item.fingerprint}/reparse`, 'POST')).json()).toEqual({ status: 'needs_review' })
+  expect((await ledgerClient(stub).pull(2, 10)).head).toBe(2)
+  // A signed Cc naming the user's verified address binds it.
+  const copied = await dkim(purchase.replace('<purchase-1@', '<purchase-2@')
+    .replace('Subject:', `Cc: Customer <${user.email!.toUpperCase()}>\nSubject:`), 'example-bank.test', 'bank',
+  { headers: ['from', 'to', 'cc', 'subject', 'date', 'message-id', 'content-type', 'content-transfer-encoding'] })
+  expect(await deliver(to, copied)).not.toHaveBeenCalled()
+  expect((await ledgerClient(stub).pull(2, 10)).ops).toHaveLength(1)
+})
+
+it('bounds verification work per token before DKIM, and tempfails past the bounds', async () => {
+  const user = await login()
+  const to = await inbound(user)
+  await configure(user)
+  const dohQueries = () => doh.mock.calls.filter(([input]) => String(input).startsWith(dohEndpoint)).length
+  const raw = await dkim(forUser(purchase, user), 'example-bank.test', 'fresh')
+  // Past the hourly bound on key lookups that miss the cache, no DNS query is made.
+  await setRate('lookup', to, inboundKeyLookups)
+  dkimModule.defaultKeyResolver.clear()
+  const queries = dohQueries()
+  await expect(send(to, raw)).rejects.toThrow(TemporaryFailure)
+  expect(dohQueries()).toBe(queries)
+  // Past the attempt bound, nothing is parsed, verified or looked up, and nothing is counted as a rejection.
+  await setRate('attempt', to, inboundAttempts)
+  const verify = vi.spyOn(dkimModule, 'verifyDkim')
+  const trust = vi.spyOn(Registry.prototype, 'inboundTrust')
+  try {
+    await expect(send(to, raw)).rejects.toThrow(TemporaryFailure)
+    await expect(send(to, purchase)).rejects.toThrow(TemporaryFailure)
+    expect([verify.mock.calls.length, trust.mock.calls.length, dohQueries()]).toEqual([0, 0, queries])
+  } finally {
+    verify.mockRestore()
+    trust.mockRestore()
+  }
+  expect(await rateCount('preauth', to)).toBeNull()
+  expect(await bookingCount(user, to)).toBeUndefined()
+  expect((await ledgerClient(ledgerFor(user.user_id)).pull(2, 10)).head).toBe(2)
+})
+
+it('keeps a row admitted before the intake record in review on reparse', async () => {
+  const user = await login()
+  const to = await inbound(user)
+  const stub = ledgerFor(user.user_id)
+  expect((await api(user, senderList, 'PUT', { allowed_senders: ['example-bank.test'] })).status).toBe(200)
+  // Without an account hint the alert waits for review, with the intake decision stored.
+  expect(await deliver(to, await alertFor(user))).not.toHaveBeenCalled()
+  const [item] = (await inbox(user)).emails
+  const auth = (version: number | null, outcome: string | null) => runInDurableObject(stub, (_, ctx) => {
+    ctx.storage.sql.exec('UPDATE ingest_emails SET auth_version=?,auth_outcome=? WHERE fingerprint=?', version, outcome, item.fingerprint)
+  })
+  expect(await runInDurableObject(stub, (_, ctx) => ctx.storage.sql.exec(
+    'SELECT review_reason,auth_version,auth_outcome FROM ingest_emails').one())).toEqual({
+    review_reason: 'account_mapping', auth_version: 3, auth_outcome: 'bookable' })
+  expect((await api(user, hintList, 'PUT', { account_hints: [cashHint] })).status).toBe(200)
+  // A row without a policy version predates the record, and a v2 row was checked without the v3 field rules:
+  // reparse never books either.
+  const reparse = `/v1/inbox/${item.fingerprint}/reparse`
+  for (const version of [null, 2]) {
+    await auth(version, 'bookable')
+    expect(await (await api(user, reparse, 'POST')).json()).toEqual({ status: 'needs_review' })
+    expect((await inbox(user)).emails).toEqual([expect.objectContaining({ review_reason: 'legacy_intake' })])
+    expect((await ledgerClient(stub).pull(2, 10)).head).toBe(2)
+  }
+  // The stored decision of a current row is honoured.
+  await auth(3, 'bookable')
+  expect(await (await api(user, reparse, 'POST')).json()).toEqual({ status: 'parsed' })
+  expect((await ledgerClient(stub).pull(2, 10)).ops).toHaveLength(1)
+})
+
+it('books a quoted-printable alert once: a re-encoded replay fails DKIM or waits in review', async () => {
+  const user = await login()
+  const to = await inbound(user)
+  const stub = ledgerFor(user.user_id)
+  await configure(user)
+  const qp = forUser(purchase, user)
+    .replace('Content-Type: text/plain; charset=UTF-8', 'Content-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: quoted-printable')
+    .replace('Merchant: Fictional Mart', 'Merchant: Caf=C3=A9 Mart')
+  // A bank that signs its transfer encoding: the alert books, and the same bytes relabelled 8bit fail DKIM.
+  const covered = await dkim(qp)
+  expect(await deliver(to, covered)).not.toHaveBeenCalled()
+  expect(await deliver(to, covered.replace('quoted-printable', '8bit'))).toHaveBeenCalledWith('Unauthorized sender')
+  // A bank that leaves it unsigned: the alert and its 8bit replay both pass DKIM, and both wait in review.
+  const loose = await dkim(qp.replace('<purchase-1@', '<purchase-2@'), 'example-bank.test', 'bank',
+    { headers: ['from', 'to', 'subject', 'date', 'message-id', 'mime-version', 'content-type'] })
+  expect(await deliver(to, loose)).not.toHaveBeenCalled()
+  expect(await deliver(to, loose.replace('quoted-printable', '8bit'))).not.toHaveBeenCalled()
+  expect(await runInDurableObject(stub, (_, ctx) => ctx.storage.sql.exec(
+    'SELECT status,review_reason,auth_outcome FROM ingest_emails ORDER BY rowid').toArray())).toEqual([
+    { status: 'parsed', review_reason: null, auth_outcome: 'bookable' },
+    { status: 'needs_review', review_reason: 'dkim_coverage', auth_outcome: 'dkim_coverage' },
+    { status: 'needs_review', review_reason: 'dkim_coverage', auth_outcome: 'dkim_coverage' },
+  ])
+  const { ops } = await ledgerClient(stub).pull(2, 10)
+  expect(ops.map(op => op.body)).toEqual([expect.objectContaining({ entry: expect.objectContaining({ payee: 'Café Mart' }) })])
+})
+
+it('withholds an unsigned Date from the core when a signed Message-ID keys deduplication', async () => {
+  const user = await login()
+  const to = await inbound(user)
+  const stub = ledgerFor(user.user_id)
+  await configure(user)
+  const dateless = await dkim(forUser(purchase, user), 'example-bank.test', 'bank',
+    { headers: ['from', 'to', 'subject', 'message-id', 'content-type', 'content-transfer-encoding'] })
+  const real = core.ledgerCore()
+  const dates: (string | null)[] = []
+  const spy = vi.spyOn(core, 'ledgerCore').mockReturnValue({
+    ...real, fingerprint: email => { dates.push(email.date); return real.fingerprint(email) },
+  })
+  try {
+    expect(await deliver(to, dateless)).not.toHaveBeenCalled()
+    // A relay that rewrites the unsigned Date changes neither the fingerprint nor the entry.
+    expect(await deliver(to, dateless.replace('Date: Wed, 09 Dec 2026', 'Date: Thu, 10 Dec 2026'))).not.toHaveBeenCalled()
+  } finally {
+    spy.mockRestore()
+  }
+  expect(dates).toEqual([null, null])
+  expect(await runInDurableObject(stub, (_, ctx) => ctx.storage.sql.exec(
+    'SELECT status,auth_message_id,auth_date FROM ingest_emails').toArray())).toEqual([
+    { status: 'parsed', auth_message_id: 1, auth_date: 0 }])
+  expect((await ledgerClient(stub).pull(2, 10)).ops).toHaveLength(1)
 })

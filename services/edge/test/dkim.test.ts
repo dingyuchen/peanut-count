@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { CachingResolver, DohResolver, txtData, verifyDkim, type KeyResolver, type TxtLookup, type VerifyOptions } from '../src/dkim'
-import { b64, dohAnswer, dohEndpoint, ed25519Key, fakeResolver, rsaKey, signMessage, type SignOptions } from './dkim-signer'
+import { CachingResolver, DohResolver, txtData, verifyDkim, type DkimSignatureResult, type KeyResolver, type TxtLookup, type VerifyOptions } from '../src/dkim'
+import { b64, dohAnswer, dohEndpoint, ed25519Key, fakeResolver, rsaKey, signMessage, type DohEntry, type SignOptions } from './dkim-signer'
 import dkimpy from './fixtures/dkimpy.eml?raw'
 import rfc8463 from './fixtures/rfc8463.eml?raw'
 
@@ -25,7 +25,10 @@ const bankKey = 'bank._domainkey.example-bank.test'
 const resolver = fakeResolver({ [bankKey]: rsa.record, 'ed._domainkey.example-bank.test': ed.record })
 const sign = (text: string, options: Partial<SignOptions> = {}) =>
   signMessage(text, { domain: 'example-bank.test', selector: 'bank', key: rsa, ...options })
-const verify = (raw: string | Uint8Array, options: VerifyOptions = {}) => verifyDkim(raw, { resolver, now, ...options })
+// Coverage has its own tests; most tests compare verdicts only.
+const verdicts = (results: DkimSignatureResult[]) => results.map(({ covered: _, headers: __, ...verdict }) => verdict)
+const verify = async (raw: string | Uint8Array, options: VerifyOptions = {}) =>
+  verdicts(await verifyDkim(raw, { resolver, now, ...options }))
 const result = (outcome: string, reason: string, selector = 'bank', domain = 'example-bank.test') =>
   ({ domain, selector, result: outcome, reason })
 const passed = result('pass', 'signature verified')
@@ -40,7 +43,7 @@ describe('signature verification', () => {
         'DfzwQ/BC/e/8uBsCR+yz1Lxj+PL6lHvqMKrM3rG4hstT5QjvHO9PzoxZyVYLzBfO2EeC3' +
         'Ip3G+2kryOTIKT+l/K4w3QIDAQAB',
     })
-    expect(await verifyDkim(rfc8463, { resolver: keys, now: 1528637909 + 60 })).toEqual([
+    expect(verdicts(await verifyDkim(rfc8463, { resolver: keys, now: 1528637909 + 60 }))).toEqual([
       result('pass', 'signature verified', 'brisbane', 'football.example.com'),
       result('pass', 'signature verified', 'test', 'football.example.com'),
     ])
@@ -54,7 +57,7 @@ describe('signature verification', () => {
       '/qC1Omok9hoM4eNh2PeVw02s/FxFZ5wVRcDvfp1JhBFagn7ODPDoU72D+acmNe/GOJ722ZD0iUDrLLWM7bni+DShKl+s6Q+XMGjmMWHWfya/5brem' +
       'AdDGtaNDM/QIDAQAB'
     const keys = fakeResolver({ 'simple._domainkey.example-bank.test': record, 'relaxed._domainkey.example-bank.test': record })
-    const check = (raw: string) => verifyDkim(raw, { resolver: keys, now: 1796888419 })
+    const check = async (raw: string) => verdicts(await verifyDkim(raw, { resolver: keys, now: 1796888419 }))
     expect(await check(dkimpy)).toEqual([result('pass', 'signature verified', 'relaxed'), result('pass', 'signature verified', 'simple')])
     expect(await check(dkimpy.replace('Subject: Card  alert\r\n  folded', 'Subject: Card alert\r\n folded'))).toEqual([
       result('pass', 'signature verified', 'relaxed'), result('fail', 'signature does not verify', 'simple')])
@@ -99,6 +102,26 @@ describe('signature verification', () => {
     expect(await verify('X-Note: added in transit\r\n' + signed)).toEqual([passed])
   })
 
+  it('never selects the signature being verified as a signed DKIM-Signature instance (RFC 6376 §3.5)', async () => {
+    const first = await sign(message)
+    const defaults = ['from', 'to', 'subject', 'date', 'message-id', 'mime-version', 'content-type', 'content-transfer-encoding',
+      'from', 'subject']
+    // The second signer covers the first signature and over-signs DKIM-Signature against later additions.
+    const second = await sign(first, { headers: [...defaults, 'dkim-signature', 'dkim-signature'] })
+    expect(await verify(second)).toEqual([passed, passed])
+    // A later signature placed below the earlier one still covers the earlier one, not itself.
+    const once = await sign(first, { headers: [...defaults, 'dkim-signature'] })
+    const field = once.slice(0, once.length - first.length)
+    const split = first.indexOf('\r\n\r\n') + 2
+    expect(await verify(first.slice(0, split) + field + first.slice(split))).toEqual([passed, passed])
+    // Under simple header canonicalization, a change to the covered signature breaks the covering one, even a
+    // change the earlier (relaxed) signature itself tolerates.
+    const strict = await sign(first, { headers: [...defaults, 'dkim-signature'], canonicalization: 'simple/simple' })
+    expect(await verify(strict)).toEqual([passed, passed])
+    expect(await verify(strict.replace('c=relaxed/relaxed; d=', 'c=relaxed/relaxed;  d=')))
+      .toEqual([result('fail', 'signature does not verify'), passed])
+  })
+
   it('fails a signature whose l= does not cover the whole body', async () => {
     expect(await verify(await sign(message, { bodyLength: 10 }))).toEqual([result('fail', 'l= covers only part of the body')])
     // "Kind: purchase\r\nAmount: SGD 12.50\r\n" in relaxed form is 35 octets.
@@ -116,7 +139,11 @@ describe('signature verification', () => {
     expect(await verify(await sign(message, { timestamp: now + 7200 }))).toEqual([
       result('permerror', 'signature timestamp (t=) is in the future')])
     expect(await verify(await sign(message, { timestamp: now, expiration: now - 10 }))).toEqual([
-      result('permerror', 'x= is before t=')])
+      result('permerror', 'x= is not after t=')])
+    // RFC 6376 §3.5: x= MUST be greater than t=. Equal is the boundary.
+    expect(await verify(await sign(message, { timestamp: now, expiration: now }))).toEqual([
+      result('permerror', 'x= is not after t=')])
+    expect(await verify(await sign(message, { timestamp: now - 1, expiration: now }))).toEqual([passed])
   })
 
   it('maps key lookup outcomes', async () => {
@@ -143,6 +170,9 @@ describe('signature verification', () => {
       [`v=DKIM1; k=ed25519; ${p}`, result('permerror', 'key type does not match a=')],
       [`v=DKIM1; s=other; ${p}`, result('permerror', 'key is not for email')],
       [`v=DKIM2; ${p}`, result('permerror', 'unsupported key record version')],
+      // RFC 6376 §3.6.1: v=, if present, MUST be the first tag.
+      [`k=rsa; v=DKIM1; ${p}`, result('permerror', 'v= is not the first key record tag')],
+      [`k=rsa; ${p}`, passed],
       [`v=DKIM1; t=y; ${p}`, result('neutral', 'signature verifies, but the key is in testing mode (t=y)')],
       ['v=DKIM1; k=rsa', result('permerror', 'key record has no p= tag')],
       ['v=DKIM1; p=!!!', result('permerror', 'malformed p= tag')],
@@ -175,10 +205,16 @@ describe('signature verification', () => {
     expect(await edit('v=1', 'v=2')).toEqual([result('permerror', 'unsupported version')])
     expect(await edit('v=1;', 'v=1; v=1;')).toEqual([result('permerror', 'malformed tag list', '', '')])
     expect(await edit('c=relaxed/relaxed', 'c=relaxed/fancy')).toEqual([result('permerror', 'unsupported canonicalization')])
-    expect(await edit('h=from:to:subject:date:message-id:mime-version:content-type:from:subject', 'h=to:subject'))
+    expect(await edit('h=from:to:subject:date:message-id:mime-version:content-type:content-transfer-encoding:from:subject', 'h=to:subject'))
       .toEqual([result('permerror', 'h= does not sign From')])
     expect(await edit('h=from:', 'q=dns/other; h=from:')).toEqual([result('permerror', 'unsupported q= query method')])
     expect(await edit('h=from:', 'i=alerts@evil.test; h=from:')).toEqual([result('permerror', 'i= is not within d=')])
+    // AUID grammar (RFC 6376 §3.5): [Local-part] "@" domain-name, the local part dkim-quoted-printable.
+    for (const identity of ['@example-bank.test', 'card.alerts@example-bank.test', 'a=40b@mail.example-bank.test'])
+      expect(await verify(await sign(message, { identity })), identity).toEqual([passed])
+    for (const identity of ['alerts@x@example-bank.test', 'alerts.@example-bank.test', 'al erts@example-bank.test',
+      'alerts@example-bank.test.', 'alerts@-bad.example-bank.test', 'example-bank.test'])
+      expect(await verify(await sign(message, { identity })), identity).toEqual([result('permerror', 'malformed i= tag')])
     expect(await edit('bh=', 'bh=AAAA')).toEqual([result('permerror', 'malformed bh= tag')])
     expect(await edit('d=example-bank.test', 'd=bad_domain.test')).toEqual([
       result('permerror', 'malformed d= tag', 'bank', 'bad_domain.test')])
@@ -201,9 +237,13 @@ describe('signature verification', () => {
   })
 
   it('stays fast on adversarial whitespace', async () => {
+    // The header stays under the 64 KiB header cap; the body has no cap below the 512 KiB message limit.
     const spaces = ' \t'.repeat(100_000)
-    const hostile = message.replace('Subject: Card alert', `Subject: Card${spaces}alert`) + `x${spaces}y${spaces}\n${spaces}`
+    const hostile = message.replace('Subject: Card alert', `Subject: Card${spaces.slice(0, 60_000)}alert`) +
+      `x${spaces}y${spaces}\n${spaces}`
     expect(await verify(await sign(hostile))).toEqual([passed])
+    // Over the cap, the header block is not read at all, so no signature is found.
+    expect(await verify(await sign(message.replace('Subject: Card alert', `Subject: Card${spaces}alert`)))).toEqual([])
   })
 })
 
@@ -231,12 +271,87 @@ describe('DNS-over-HTTPS key lookup', () => {
     expect(await answer({}, 503)).toEqual({ status: 'error', reason: 'DNS query returned HTTP 503' })
     expect(await new DohResolver(async () => new Response('<html>')).txt(bankKey)).toEqual({
       status: 'error', reason: 'DNS answer is not JSON' })
-    expect(await answer({ Status: 0, Answer: [] })).toEqual({ status: 'missing', ttl: 60 })
-    expect(await answer({ Status: 0, Answer: [
-      { type: 5, TTL: 900, data: 'cname.example.' }, { type: 16, TTL: 30, data: '"v=DKIM1; " "p=AB"' },
-    ] })).toEqual({ status: 'found', records: ['v=DKIM1; p=AB'], ttl: 30 })
-    expect(await answer({ Status: 0, Answer: [{ type: 16, TTL: 30, data: '"unterminated' }] })).toEqual({
+    const question = [{ name: `${bankKey}.`, type: 16 }]
+    const txt = (data: string, name = bankKey, TTL = 30) => ({ name: `${name}.`, type: 16, TTL, data })
+    const soa = (minimum: number, TTL = 3600) =>
+      ({ name: 'example-bank.test.', type: 6, TTL, data: `ns.test. host.test. 1 7200 3600 1209600 ${minimum}` })
+    expect(await answer({ Status: 0, Question: question, Answer: [txt('"v=DKIM1; " "p=AB"')] })).toEqual({
+      status: 'found', records: ['v=DKIM1; p=AB'], ttl: 30 })
+    expect(await answer({ Status: 0, Question: question, Answer: [txt('"unterminated')] })).toEqual({
       status: 'error', reason: 'DNS answer has malformed TXT data' })
+    // NODATA and NXDOMAIN are cached for the SOA minimum (at most five minutes), or not at all without an SOA.
+    expect(await answer({ Status: 0, Question: question, Answer: [], Authority: [soa(45)] })).toEqual({ status: 'missing', ttl: 45 })
+    expect(await answer({ Status: 3, Question: question, Authority: [soa(900, 20)] })).toEqual({ status: 'missing', ttl: 20 })
+    expect(await answer({ Status: 3, Question: question, Authority: [soa(86_400, 86_400)] })).toEqual({ status: 'missing', ttl: 300 })
+    expect(await answer({ Status: 0, Question: question })).toEqual({ status: 'missing', ttl: 0 })
+    // Truncated, malformed or off-question answers are errors (temperror), never a missing key.
+    const errors: [unknown, string][] = [
+      [{ Status: 0, TC: true, Question: question, Answer: [txt('"p=AB"')] }, 'DNS answer is truncated'],
+      [{ Status: 2, Question: question }, 'DNS status 2'],
+      [{ Status: 5, Question: question }, 'DNS status 5'],
+      [{ Question: question, Answer: [txt('"p=AB"')] }, 'DNS answer is malformed'],
+      [{ Status: 0, Answer: [txt('"p=AB"')] }, 'DNS answer is for another question'],
+      [{ Status: 0, Question: [{ name: 'other._domainkey.example-bank.test.', type: 16 }], Answer: [txt('"p=AB"')] },
+        'DNS answer is for another question'],
+      [{ Status: 0, Question: [{ name: `${bankKey}.`, type: 1 }], Answer: [txt('"p=AB"')] }, 'DNS answer is for another question'],
+      [{ Status: 0, Question: question, Answer: [{ name: `${bankKey}.`, type: 16, data: '"p=AB"' }] }, 'DNS answer is malformed'],
+      [{ Status: 0, Question: question, Answer: [txt('"p=AB"')], Authority: 'none' }, 'DNS answer is malformed'],
+      [{ Status: 3, Question: question, Answer: [txt('"p=AB"')], Authority: [soa(60)] }, 'DNS answer is malformed'],
+      [{ Status: 0, Question: question, Answer: [], Authority: [{ ...soa(60), data: 'ns.test. host.test.' }] },
+        'DNS answer has a malformed SOA record'],
+    ]
+    for (const [body, reason] of errors) expect(await answer(body), reason).toEqual({ status: 'error', reason })
+  })
+
+  it('follows the CNAME chain and uses only the records at its end', async () => {
+    const answer = (body: unknown) => new DohResolver(async () => Response.json(body)).txt(bankKey)
+    const question = [{ name: bankKey.toUpperCase(), type: 16 }]
+    const alias = (name: string, target: string, TTL = 900) => ({ name: `${name}.`, type: 5, TTL, data: `${target}.` })
+    const txt = (name: string, data: string, TTL = 600) => ({ name: `${name}.`, type: 16, TTL, data })
+    // The TTL is the lowest along the chain.
+    expect(await answer({ Status: 0, Question: question, Answer: [
+      alias(bankKey, 'k1.keys.test', 60), alias('k1.keys.test', 'k2.keys.test'), txt('k2.keys.test', '"p=AB"'),
+    ] })).toEqual({ status: 'found', records: ['p=AB'], ttl: 60 })
+    // Records off the chain are ignored: a TXT record at another owner is not the key.
+    expect(await answer({ Status: 0, Question: question, Answer: [
+      alias(bankKey, 'k1.keys.test'), txt('attacker.test', '"p=AB"'),
+    ], Authority: [{ name: 'keys.test.', type: 6, TTL: 300, data: 'ns.test. h.test. 1 2 3 4 30' }] })).toEqual({ status: 'missing', ttl: 30 })
+    expect(await answer({ Status: 0, Question: question, Answer: [txt('attacker.test', '"p=AB"')] })).toEqual({ status: 'missing', ttl: 0 })
+    // A chain that stops without an answer, loops, forks or runs too long is an error.
+    const broken: [unknown[], string][] = [
+      [[alias(bankKey, 'k1.keys.test')], 'DNS answer ends the CNAME chain without an answer'],
+      [[alias(bankKey, 'k1.keys.test'), alias('k1.keys.test', bankKey)], 'DNS answer has a malformed CNAME chain'],
+      [[alias(bankKey, 'k1.keys.test'), alias(bankKey, 'k2.keys.test'), txt('k1.keys.test', '"p=AB"')],
+        'DNS answer has a malformed CNAME chain'],
+      [[...Array.from({ length: 9 }, (_, i) => alias(i ? `k${i}.test` : bankKey, `k${i + 1}.test`)), txt('k9.test', '"p=AB"')],
+        'DNS answer has a malformed CNAME chain'],
+    ]
+    for (const [records, reason] of broken)
+      expect(await answer({ Status: 0, Question: question, Answer: records }), reason).toEqual({ status: 'error', reason })
+  })
+
+  it('picks up a rotated key once the alias TTL runs out, even when the old key TTL has not', async () => {
+    let clock = 0
+    const [v1, v2] = [await rsaKey(), await rsaKey()]
+    const keys: Record<string, DohEntry> = {
+      [bankKey]: { cname: 'bank-v1.keys.provider.test', ttl: 60 },
+      'bank-v1.keys.provider.test': { txt: v1.record, ttl: 3600 },
+      'bank-v2.keys.provider.test': { txt: v2.record, ttl: 3600 },
+    }
+    const queries: string[] = []
+    const resolver = new CachingResolver(new DohResolver(async url => {
+      const name = new URL(url).searchParams.get('name')!
+      queries.push(name)
+      return dohAnswer(keys, name)
+    }), { now: () => clock })
+    const [before, after] = [await sign(message, { key: v1 }), await sign(message, { key: v2 })]
+    expect(await verify(before, { resolver })).toEqual([passed])
+    keys[bankKey] = { cname: 'bank-v2.keys.provider.test', ttl: 60 }
+    clock = 59_999
+    expect(await verify(after, { resolver })).toEqual([result('fail', 'signature does not verify')])
+    clock = 60_000
+    expect(await verify(after, { resolver })).toEqual([passed])
+    expect(queries).toEqual([bankKey, bankKey])
   })
 
   it('decodes TXT presentation escapes', () => {

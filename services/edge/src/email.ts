@@ -1,14 +1,15 @@
-import PostalMime, { addressParser, type Email } from 'postal-mime'
+import { addressParser, type Email } from 'postal-mime'
+import { defaultKeyResolver } from './dkim'
 import type { Bindings } from './env'
-import { gmailConfirmationSender, senderAllowed, senderDomain } from './email-policy'
+import { BoundedResolver, gmailConfirmationSender, senderDomain, senderPolicy, TemporaryFailure,
+  type IntakeAuth, type Sender } from './email-policy'
 import { ledgerClient } from './ledger-client'
+import { fieldValue, parseMime, readRawMessage, type RawMessage } from './raw-message'
 import { Registry } from './registry'
 
 export const maxEmailBytes = 512 * 1024
 
-export function parseMime(raw: ArrayBuffer | Uint8Array | string) {
-  return PostalMime.parse(raw, { forceRfc822Attachments: true, maxNestingDepth: 32, maxPartCount: 128, maxHeadersSize: 64 * 1024 })
-}
+export { parseMime }
 
 export function emailInput(mail: Email, forwarded = false) {
   return {
@@ -27,7 +28,36 @@ export function emailInput(mail: Email, forwarded = false) {
 }
 
 export type EmailInput = ReturnType<typeof emailInput>
-export type EmailDelivery = { email: EmailInput; raw: ArrayBuffer | null; rawFingerprint: string; rateLimited: boolean }
+/** `token` keys the hourly booking budget; `auth` is the intake decision, stored with the row. */
+export type EmailDelivery = { email: EmailInput; raw: ArrayBuffer | null; rawFingerprint: string; token: string; auth: IntakeAuth }
+
+/**
+ * The email the core sees. A wrapper's Message-ID or Date that the qualifying signature does not sign is withheld.
+ * Without a signed Message-ID the core keys deduplication on From, Date, Subject and body, and the policy then
+ * requires a signed Date. An attached original's fields are part of the signed body and are kept.
+ */
+export function signedInput(email: EmailInput, signed: Pick<IntakeAuth, 'messageIdSigned' | 'dateSigned'>): EmailInput {
+  if (email.forwarded) return email
+  return {
+    ...email,
+    ...signed.messageIdSigned ? {} : { message_id: null, headers: [] },
+    ...signed.dateSigned ? {} : { date: null },
+  }
+}
+
+/**
+ * The sender, read from the one raw From field that DKIM covers. PostalMime parses the same bytes and must
+ * read the same single mailbox, or there is no sender.
+ */
+export function rawSender(message: RawMessage, mail: Email): Sender | undefined {
+  const [field, ...others] = message.byName.get('from') ?? []
+  if (field === undefined || others.length) return
+  const mailboxes = addressParser(fieldValue(message.fields[field]))
+  const address = mailboxes.length === 1 ? mailboxes[0].address?.toLowerCase() : undefined
+  const domain = address && senderDomain(address)
+  if (!domain || address !== mail.from?.address?.toLowerCase() || !singleSender(mail)) return
+  return { field, address, domain }
+}
 
 function singleSender(mail: Email) {
   const from = mail.headers.filter(header => header.key === 'from')
@@ -81,6 +111,8 @@ export async function receiveEmail(message: ForwardableEmailMessage, env: Bindin
   const registry = new Registry(env.REGISTRY)
   const user = await registry.inboundUser(token)
   if (!user) return message.setReject('Unknown recipient')
+  // Resource protection before any parsing: every attempt counts, and past the limit the sender retries later.
+  if (!await registry.inboundAttempt(token)) throw new TemporaryFailure('Inbound attempt limit reached')
   const reject = async (reason: string) => {
     const allowed = await registry.allowInbound(token)
     message.setReject(allowed ? reason : 'Inbound rejection limit exceeded')
@@ -88,27 +120,30 @@ export async function receiveEmail(message: ForwardableEmailMessage, env: Bindin
 
   const raw = await readMime(message.raw)
   if (!raw) return message.setReject('Message exceeds 512 KB')
+  // One reading of the header block and body serves DKIM and PostalMime alike. A header block that readers
+  // could split differently is refused outright, never held for review.
+  const rawMessage = readRawMessage(raw)
+  if (rawMessage.ambiguity) {
+    console.log(JSON.stringify({ event: 'email_ambiguous_header', user, ambiguity: rawMessage.ambiguity }))
+    return reject('Ambiguous message header')
+  }
   let mail: Email
-  try { mail = await parseMime(raw) } catch { return reject('Invalid MIME message') }
-  const input = emailInput(mail)
-  const fromDomain = senderDomain(input.from)
-  if (!fromDomain || !singleSender(mail)) return reject('Unauthorized sender')
-  const trust = input.from === gmailConfirmationSender ? { verified: 0, allowlisted: 0 }
-    : await registry.inboundTrust(user, input.from, fromDomain)
-  // DKIM is verified over the raw bytes before the authenticated budget is touched (finding 6). A failed key
-  // lookup throws TemporaryAuthError: Cloudflare then answers 4xx and the sender retries. Such mail is neither
-  // admitted nor bounced, and counts against neither budget.
-  if (!await senderAllowed(mail.headers, input.from, message.from, !!trust.verified, !!trust.allowlisted, raw))
-    return reject('Unauthorized sender')
+  try { mail = await parseMime(rawMessage.bytes) } catch { return reject('Invalid MIME message') }
+  const sender = rawSender(rawMessage, mail)
+  if (!sender) return reject('Unauthorized sender')
+  const trust = sender.address === gmailConfirmationSender ? { verified: false, allowlisted: false, addresses: [] }
+    : await registry.inboundTrust(user, sender.address, sender.domain)
+  // DKIM is verified before the booking budget is touched. Key lookups that miss the cache are bounded per token.
+  // A failed or refused lookup throws TemporaryFailure: Cloudflare then answers 4xx and the sender retries.
+  const resolver = new BoundedResolver(defaultKeyResolver, token, () => registry.inboundKeyLookup(token))
+  const auth = await senderPolicy(rawMessage, sender, message.from, trust, { resolver })
+  if (!auth) return reject('Unauthorized sender')
 
-  // Authenticated mail is stored even over budget, never bounced: past 200 an hour it waits for review, and past the
-  // 1,000 ceiling its encrypted raw copy is not kept either, which bounds R2 writes to 1,000 a token-hour.
-  const budget = await registry.authenticatedInbound(token)
-  if (budget === 'ceiling') console.warn(JSON.stringify({ event: 'email_inbound_ceiling', user }))
   // The attached From describes the trusted user's original. It cannot authenticate the wrapper.
-  const email = (trust.verified ? await attachedOriginal(mail) : null) ?? input
+  const email = (trust.verified ? await attachedOriginal(mail) : null) ?? emailInput(mail)
+  // The ledger debits the booking budget once per distinct message, and decides whether to keep the raw copy.
   await ledgerClient(env.LEDGER.getByName(user)).ingestEmail({
-    email, raw: env.RAW_EMAIL_KEY && budget !== 'ceiling' ? raw : null, rawFingerprint: await rawMimeFingerprint(raw),
-    rateLimited: budget !== 'parse',
+    email: signedInput(email, auth), raw: env.RAW_EMAIL_KEY ? raw : null,
+    rawFingerprint: await rawMimeFingerprint(raw), token, auth,
   })
 }

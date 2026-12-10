@@ -3,8 +3,10 @@ import { HttpError, unauthorized } from './http'
 import { isMailboxProvider } from './mailbox-domains'
 import { decode, encode, hash, now, randomToken, type Identity } from './tokens'
 
-export const inboundParsed = 200
-export const inboundCeiling = 1000
+// Per token and hour. The authenticated (booking) budget lives in the ledger DO, where it is debited once per
+// distinct message; see UserLedger.ingestEmail.
+export const inboundAttempts = 3000
+export const inboundKeyLookups = 100
 const inboundRejections = 1000
 
 type Credential = { credential_id: string; user_id: string; public_key: string; sign_count: number; transports: string }
@@ -159,8 +161,8 @@ export class Registry {
     return this.query(`SELECT a.user_id FROM inbound_aliases a JOIN users u ON u.id=a.user_id
       WHERE a.token=? AND a.revoked_at IS NULL AND u.deleting=0`, token).first<string>('user_id')
   }
-  // Counts one message against a per-token hourly budget. The stored count saturates at cap + 1.
-  private async countInbound(token: string, budget: 'preauth' | 'authenticated', cap: number) {
+  // Counts one event against a per-token hourly budget. The stored count saturates at cap + 1.
+  private async countInbound(token: string, budget: 'attempt' | 'lookup' | 'preauth', cap: number) {
     const t = now()
     const key = await hash(`inbound:${budget}:${token}`)
     const [, result] = await this.db.batch<{ count: number }>([
@@ -175,19 +177,27 @@ export class Registry {
     return await this.countInbound(token, 'preauth', inboundRejections) <= inboundRejections
   }
   /**
-   * Authenticated (DKIM-verified) mail is never bounced. Per token and hour, the first 200 are parsed, the next
-   * 800 are held for review with their raw copy, and any beyond the 1,000 ceiling are held without it.
+   * Every delivery attempt to a token, before any parsing: resource protection, separate from the booking budget.
+   * Past the limit the handler tempfails, so senders retry later. Nothing is bounced.
    */
-  async authenticatedInbound(token: string): Promise<'parse' | 'review' | 'ceiling'> {
-    const count = await this.countInbound(token, 'authenticated', inboundCeiling)
-    return count <= inboundParsed ? 'parse' : count <= inboundCeiling ? 'review' : 'ceiling'
+  async inboundAttempt(token: string) {
+    return await this.countInbound(token, 'attempt', inboundAttempts) <= inboundAttempts
   }
+  /** One DKIM key lookup that missed the cache. Past the limit the message is tempfailed before any DNS query. */
+  async inboundKeyLookup(token: string) {
+    return await this.countInbound(token, 'lookup', inboundKeyLookups) <= inboundKeyLookups
+  }
+  /** Whether `email` is verified for `user`, whether `domain` is allowlisted, and the user's verified addresses. */
   async inboundTrust(user: string, email: string, domain: string) {
-    const trust = (await this.query(`SELECT
-      EXISTS(SELECT 1 FROM user_emails WHERE user_id=? AND email=? AND verified_at IS NOT NULL) AS verified,
-      EXISTS(SELECT 1 FROM allowed_senders WHERE user_id=? AND domain=?) AS allowlisted`,
-    user, email, user, domain).first<{ verified: number; allowlisted: number }>())!
-    return { verified: trust.verified, allowlisted: isMailboxProvider(domain) ? 0 : trust.allowlisted }
+    const [addresses, allowlisted] = await this.db.batch<{ email?: string; sender?: number }>([
+      this.query('SELECT email, email=? AS sender FROM user_emails WHERE user_id=? AND verified_at IS NOT NULL', email, user),
+      this.query('SELECT 1 FROM allowed_senders WHERE user_id=? AND domain=?', user, domain),
+    ])
+    return {
+      verified: addresses.results.some(row => row.sender),
+      allowlisted: allowlisted.results.length > 0 && !isMailboxProvider(domain),
+      addresses: addresses.results.map(row => row.email!.toLowerCase()),
+    }
   }
   async allowedSenders(user: string) {
     const rows = await this.query('SELECT domain FROM allowed_senders WHERE user_id=? ORDER BY domain', user)
