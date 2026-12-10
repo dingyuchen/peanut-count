@@ -1,5 +1,6 @@
+import { createCore } from '@peanut/core-wasm'
+import wasm from '@peanut/core-wasm/peanut_core.wasm'
 import type { LedgerCore } from './core'
-import { HttpError } from './http'
 
 export function wrapCore(core: { call<T>(fn: string, input: unknown): T }): LedgerCore {
   return {
@@ -10,13 +11,8 @@ export function wrapCore(core: { call<T>(fn: string, input: unknown): T }): Ledg
   }
 }
 
-// TODO(M1-merge): add `"@peanut/core-wasm": "0.1.0"` to dependencies, make the edge build/test/lint tasks
-// depend on `@peanut/core-wasm#build` in turbo.json, enable these imports, return `instance` below and drop
-// the HttpError import. Verified against m1-core: all edge tests pass with the real core.
-// import { createCore } from '@peanut/core-wasm'
-// import wasm from '@peanut/core-wasm/peanut_core.wasm'
-// const instance = wrapCore(createCore(wasm))
+// Instantiated on first use, so Worker requests that never touch a ledger skip the WASM start-up cost.
+let instance: LedgerCore | undefined
 export function ledgerCore(): LedgerCore {
-  // return instance
-  throw new HttpError(503, 'core_unavailable', 'The ledger core is unavailable')
+  return instance ??= wrapCore(createCore(wasm))
 }

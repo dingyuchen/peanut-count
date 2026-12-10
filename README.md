@@ -48,10 +48,11 @@ in the [iOS setup guide](apps/ios/README.md).
 
 ## Edge service
 
-The Cloudflare Worker authenticates devices, assigns a per-user sync sequence in a SQLite Durable Object and backs up the op-log and Beancount export to R2. From the repository root, install the workspaces and start the local Worker.
+The Cloudflare Worker authenticates devices, assigns a per-user sync sequence in a SQLite Durable Object and backs up the op-log and Beancount export to R2. From the repository root, install the workspaces, build the ledger core's WASM module and start the local Worker.
 
 ```sh
 npm ci
+npm run build -w @peanut/core-wasm
 cd services/edge
 umask 077
 echo "JWT_SECRET=$(openssl rand -hex 32)" > .dev.vars
@@ -61,7 +62,7 @@ npm run dev
 
 Preserve an existing `.dev.vars` when restarting. The compatibility date for deployment is in `wrangler.jsonc`. The test suite uses the workerd version bundled with the pinned Workers Vitest pool. From the repository root run `npx turbo run build lint test --filter=peanut-count-edge` to bundle the Worker and exercise the HTTP, D1, SQLite and R2 paths.
 
-**Core integration.** Until M1 is merged, production ledger initialization, writes and export require enabling the marked imports in `services/edge/src/core-wasm.ts`, adding the `@peanut/core-wasm` workspace dependency and building its WASM artifact. The tests inject a deterministic fixture core. Provisioning opens `Assets:Cash` and `Expenses:Uncategorized` as ordinary sync ops authored by `system`.
+**Ledger core.** The Durable Object validates and books every op with `@peanut/core-wasm`. Turbo builds the WASM module before the Worker's build, lint and test tasks. Rebuild it after changing `crates/peanut-core` when running `wrangler dev`. Signing in provisions the ledger, which opens `Assets:Cash` and `Expenses:Uncategorized` as ordinary sync ops authored by `system`. Locally, `wrangler dev` writes magic-link emails to `services/edge/.wrangler/tmp/email/` instead of sending them.
 
 **Cloud configuration.** Create the D1 database and R2 bucket named in `wrangler.jsonc`, replace the placeholder database ID, configure the app and ingest hostnames, Apple application identifier and a sender on an onboarded Email Sending domain. Set the production signing secret with `npx wrangler secret put JWT_SECRET` and apply `npx wrangler d1 migrations apply REGISTRY --remote` before deploying. Magic links use the `EMAIL` send binding. [Cloudflare Email Sending Workers API](https://developers.cloudflare.com/email-service/api/send-emails/workers-api/)
 

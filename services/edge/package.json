@@ -10,6 +10,7 @@
     "lint": "tsc --noEmit"
   },
   "dependencies": {
+    "@peanut/core-wasm": "0.1.0",
     "@simplewebauthn/server": "14.2.0"
   },
   "devDependencies": {
