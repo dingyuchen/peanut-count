@@ -362,3 +362,91 @@ fn invalid_history_is_reported_against_its_op() {
     let response = invoke("ledger.state_summary", json!({"ops": ops}));
     assert_eq!(response["err"]["code"], "schema");
 }
+
+#[test]
+fn apply_with_match_returns_the_outcome_and_the_automatic_merge() {
+    let mut ops = vec![
+        opened("Liabilities:Card"),
+        opened("Expenses:Coffee"),
+        opened("Expenses:Uncategorized"),
+    ];
+    let email = card(
+        "email-1",
+        "!",
+        "SQ *BLUE BOTTLE",
+        "4.50",
+        json!({"links": ["email-8f3a1c"], "meta": {"source": "email", "bank_merchant": "SQ *BLUE BOTTLE", "kind": "purchase"}}),
+    );
+    push(&mut ops, "email-1", email["body"].clone());
+    let manual = card("manual-1", "*", "Blue Bottle", "4.50", json!({}));
+    let matching = json!({"source": "device", "settings": {"auto_merge": true}, "merchant_aliases": [], "merge_op_id": "merge-1"});
+    let response = invoke(
+        "ledger.apply",
+        json!({"ops": ops, "op": manual, "match": matching}),
+    );
+    let ok = &response["ok"];
+    // The pushed create is stored as submitted (canonical: `*` is the default flag);
+    // the merge follows it.
+    let mut canonical = manual["body"].clone();
+    canonical["entry"].as_object_mut().unwrap().remove("flag");
+    assert_eq!(ok["body"], canonical, "{response}");
+    assert_eq!(ok["match"]["outcome"], "merge");
+    assert_eq!(ok["match"]["keep"], "manual-1");
+    assert_eq!(ok["match"]["absorb"], "email-1");
+    assert_eq!(ok["match"]["candidates"][0]["relation"], "absorb");
+    let merge = &ok["merge"];
+    assert_eq!(merge["op_id"], "merge-1");
+    assert_eq!(
+        merge["body"],
+        json!({"op": "merge", "keep": "manual-1", "absorb": "email-1", "auto": true})
+    );
+    assert_eq!(
+        merge["status_changes"],
+        json!([{"id": "email-1", "status": "merged"}])
+    );
+    assert_eq!(
+        merge["alias_changes"],
+        json!([{"pattern": "SQ *BLUE BOTTLE", "alias": {"payee": "Blue Bottle", "account": "Expenses:Coffee"}}])
+    );
+    assert_eq!(merge["directives"][0]["id"], "manual-1");
+    assert!(
+        merge["directives"][0]["meta"]
+            .as_str()
+            .unwrap()
+            .contains("\"auto_merged\":\"true\"")
+    );
+
+    // With auto-merge off, the create carries the hint instead and no merge follows.
+    let matching =
+        json!({"source": "device", "settings": {"auto_merge": false}, "merge_op_id": "merge-1"});
+    let response = invoke(
+        "ledger.apply",
+        json!({"ops": ops, "op": manual, "match": matching}),
+    );
+    let ok = &response["ok"];
+    assert_eq!(ok["match"]["outcome"], "create_with_hint");
+    assert_eq!(ok["match"]["possible_duplicate_of"], json!(["email-1"]));
+    assert_eq!(ok["body"]["entry"]["flag"], "!");
+    assert_eq!(
+        ok["body"]["entry"]["meta"],
+        json!({"possible_duplicate_of": "email-1"})
+    );
+    assert!(ok.get("merge").is_none());
+
+    // Without `match`, apply is unchanged.
+    let response = invoke("ledger.apply", json!({"ops": ops, "op": manual}));
+    assert!(response["ok"].get("match").is_none());
+    assert_eq!(response["ok"]["body"], canonical);
+
+    for matching in [
+        json!({"source": "fax"}),
+        json!({"source": "email", "settings": {"hint_threshold": 2}}),
+        json!({"source": "email", "unknown": true}),
+    ] {
+        let response = invoke(
+            "ledger.apply",
+            json!({"ops": ops, "op": manual, "match": matching}),
+        );
+        assert_eq!(response["err"]["code"], "schema", "{matching}: {response}");
+    }
+}
