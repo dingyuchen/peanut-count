@@ -213,9 +213,9 @@ accounts, `Assets:Cash` and `Expenses:Uncategorized`. Each sync pulls from its
 saved cursor, submits queued operations and pulls again. If two devices submit
 incompatible changes, the rejected operation stays in `status` with its
 code and reason. `sync` exits unsuccessfully while conflicts remain. Use
-`retry-pending UUID` to queue the same operation again after a temporary failure
-or after fixing a dependency. Use `discard-pending UUID` to withdraw a rejected
-operation and record a corrected one. If the edge already has a different
+`retry-pending UUID` to move the same operation to the end of the queue after a
+temporary failure or after fixing a dependency. Use `discard-pending UUID` to
+withdraw a rejected operation and record a corrected one. If the edge already has a different
 operation with the same ID, the replacement needs a new ID. Correct a
 confirmed transaction with a reversal.
 

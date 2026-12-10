@@ -7,10 +7,13 @@ use serde_json::{Value, json};
 
 use peanut_core::{
     ledger::{Entry, Ledger},
-    ops::{LedgerState, Op},
+    ops::{LedgerState, META_AUTO_MERGED, META_POSSIBLE_DUPLICATE_OF, Op},
 };
 
 const MAX_OP_BYTES: usize = 1_048_576 + 128;
+
+// PLAN §5 annotated_body may add these metadata keys to the submitted operation.
+const SERVER_ANNOTATIONS: [&str; 2] = [META_POSSIBLE_DUPLICATE_OF, META_AUTO_MERGED];
 
 const SCHEMA: &str = "
     CREATE TABLE entries (
@@ -117,7 +120,7 @@ impl Store {
                     while let Some(row) = rows.next()? {
                         let body: String = row.get(1)?;
                         let remote: String = row.get(2)?;
-                        if Op::from_json(&body)? != Op::from_json(&remote)? {
+                        if !same_submitted_op(Op::from_json(&body)?, Op::from_json(&remote)?) {
                             collisions.push(row.get::<_, String>(0)?);
                         }
                     }
@@ -312,7 +315,9 @@ impl Store {
 
     pub fn retry_pending(&self, id: &str) -> Result<()> {
         let changed = self.0.execute(
-            "UPDATE entries SET conflict_code = NULL, conflict_reason = NULL
+            "UPDATE entries
+             SET local_seq = (SELECT max(local_seq) + 1 FROM entries),
+                 conflict_code = NULL, conflict_reason = NULL
              WHERE id = ? AND remote_seq IS NULL AND discarded = 0
                AND conflict_code IS NOT NULL AND conflict_code != 'id_collision'",
             [id],
@@ -466,15 +471,31 @@ fn reconcile_remote(conn: &Connection, op: &RemoteOp) -> Result<()> {
         )
         .optional()?;
     if let Some(body) = local {
-        // Compare parsed bodies to accept legacy encodings of the same op. The
-        // current edge has no matcher annotations to strip before comparison.
-        if Op::from_json(&body)? == remote {
+        if same_submitted_op(Op::from_json(&body)?, remote) {
             mark_accepted(conn, op)?;
         } else {
             record_id_collision(conn, &op.op_id)?;
         }
     }
     Ok(())
+}
+
+fn same_submitted_op(mut local: Op, mut remote: Op) -> bool {
+    for op in [&mut local, &mut remote] {
+        if let Op::Create {
+            entry: Entry::Transaction { meta, .. },
+        }
+        | Op::Amend {
+            entry: Entry::Transaction { meta, .. },
+            ..
+        } = op
+        {
+            for key in SERVER_ANNOTATIONS {
+                meta.remove(key);
+            }
+        }
+    }
+    local == remote
 }
 
 fn record_id_collision(conn: &Connection, id: &str) -> Result<()> {
@@ -717,6 +738,71 @@ mod tests {
     }
 
     #[test]
+    fn annotated_acceptance_preserves_one_copy_with_the_edge_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&temp.path().join("ledger.db")).unwrap();
+        store
+            .apply_page(&[
+                RemoteOp {
+                    seq: 1,
+                    op_id: uuid::Uuid::now_v7().to_string(),
+                    body: open_body("Assets:Cash"),
+                },
+                RemoteOp {
+                    seq: 2,
+                    op_id: uuid::Uuid::now_v7().to_string(),
+                    body: open_body("Expenses:Food"),
+                },
+            ])
+            .unwrap();
+        let entry = json!({
+            "type": "transaction", "date": "2026-01-02", "flag": "!", "narration": "Lunch",
+            "meta": {"source": "manual", "possible_duplicate_of": "local-hint"},
+            "postings": [
+                {"account": "Assets:Cash", "units": {"number": "-5", "currency": "USD"}},
+                {"account": "Expenses:Food", "units": {"number": "5", "currency": "USD"}},
+            ],
+        });
+        let id = store
+            .add(serde_json::from_value(entry.clone()).unwrap(), None)
+            .unwrap();
+        let annotations = json!({
+            "source": "manual", "possible_duplicate_of": "remote-hint", "auto_merged": "true",
+        });
+        let mut annotated = entry;
+        annotated["meta"] = annotations.clone();
+        let accepted = RemoteOp {
+            seq: 3,
+            op_id: id,
+            body: json!({"op": "create", "entry": annotated}),
+        };
+        for _ in 0..2 {
+            store
+                .record_push(std::slice::from_ref(&accepted), &[])
+                .unwrap();
+        }
+        assert!(store.conflicts().unwrap().is_empty());
+        assert!(store.outbox().unwrap().is_empty());
+        let status = store.status().unwrap();
+        let pending = status["pending"].as_array().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["state"], "accepted");
+        assert_eq!(pending[0]["entry"]["meta"], annotations);
+
+        store.apply_page(&[accepted]).unwrap();
+        assert!(store.snapshot().unwrap().pending.is_empty());
+        let report = store
+            .snapshot()
+            .unwrap()
+            .ledger
+            .report("transactions", None)
+            .unwrap();
+        let rows = report.as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["meta"], annotations);
+    }
+
+    #[test]
     fn pulls_an_identical_operation_after_a_lost_push_response() {
         let temp = tempfile::tempdir().unwrap();
         let mut store = Store::open(&temp.path().join("ledger.db")).unwrap();
@@ -843,6 +929,45 @@ mod tests {
         assert!(store.conflicts().unwrap().is_empty());
         assert!(store.outbox().unwrap().is_empty());
         assert!(store.snapshot().unwrap().pending.is_empty());
+    }
+
+    #[test]
+    fn retry_pending_moves_the_rejected_op_behind_new_work() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&temp.path().join("ledger.db")).unwrap();
+        let rejected = store
+            .add(
+                serde_json::from_value(open_body("Assets:Retry")).unwrap(),
+                None,
+            )
+            .unwrap();
+        store
+            .record_push(
+                &[],
+                &[(
+                    rejected.clone(),
+                    Conflict {
+                        code: "internal".into(),
+                        reason: "core fault".into(),
+                    },
+                )],
+            )
+            .unwrap();
+        let later = store
+            .add(
+                serde_json::from_value(open_body("Assets:Later")).unwrap(),
+                None,
+            )
+            .unwrap();
+
+        store.retry_pending(&rejected).unwrap();
+        let outbox: Vec<_> = store
+            .outbox()
+            .unwrap()
+            .into_iter()
+            .map(|op| op.op_id)
+            .collect();
+        assert_eq!(outbox, [later, rejected]);
     }
 
     #[test]
