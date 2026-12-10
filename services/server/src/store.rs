@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use peanut_core::{
-    ledger::{Entry, Ledger},
+    ledger::{Entry, Flag, Ledger},
     ops::{LedgerState, META_AUTO_MERGED, META_POSSIBLE_DUPLICATE_OF, Op},
 };
 
@@ -481,18 +481,33 @@ fn reconcile_remote(conn: &Connection, op: &RemoteOp) -> Result<()> {
 }
 
 fn same_submitted_op(mut local: Op, mut remote: Op) -> bool {
+    // A confirmed transaction never carries `possible_duplicate_of`, so the edge matcher
+    // commits a hinted create as a draft (OPS.md "Matcher"). That demotion is part of the
+    // annotation, not a different operation.
+    let hinted = matches!(&remote, Op::Create {
+        entry: Entry::Transaction { flag: Flag::Draft, meta, .. },
+    } if meta.contains_key(META_POSSIBLE_DUPLICATE_OF));
     for op in [&mut local, &mut remote] {
-        if let Op::Create {
-            entry: Entry::Transaction { meta, .. },
-        }
-        | Op::Amend {
-            entry: Entry::Transaction { meta, .. },
-            ..
-        } = op
-        {
-            for key in SERVER_ANNOTATIONS {
-                meta.remove(key);
+        match op {
+            Op::Create {
+                entry: Entry::Transaction { meta, flag, .. },
+            } => {
+                for key in SERVER_ANNOTATIONS {
+                    meta.remove(key);
+                }
+                if hinted {
+                    *flag = Flag::Draft;
+                }
             }
+            Op::Amend {
+                entry: Entry::Transaction { meta, .. },
+                ..
+            } => {
+                for key in SERVER_ANNOTATIONS {
+                    meta.remove(key);
+                }
+            }
+            _ => {}
         }
     }
     local == remote
@@ -800,6 +815,92 @@ mod tests {
         let rows = report.as_array().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["meta"], annotations);
+    }
+
+    /// M5 review finding 1: the edge matcher commits a confirmed create it finds a
+    /// possible duplicate for as a draft with `possible_duplicate_of`. That is an
+    /// annotation of the submitted op, on push and on pull, and the local view adopts it.
+    #[test]
+    fn a_confirmed_create_demoted_to_a_hinted_draft_is_accepted() {
+        let temp = tempfile::tempdir().unwrap();
+        for push in [true, false] {
+            let mut store = Store::open(&temp.path().join(format!("{push}.db"))).unwrap();
+            store
+                .apply_page(&[
+                    RemoteOp {
+                        seq: 1,
+                        op_id: uuid::Uuid::now_v7().to_string(),
+                        body: open_body("Assets:Cash"),
+                    },
+                    RemoteOp {
+                        seq: 2,
+                        op_id: uuid::Uuid::now_v7().to_string(),
+                        body: open_body("Expenses:Food"),
+                    },
+                ])
+                .unwrap();
+            let entry = json!({
+                "type": "transaction", "date": "2026-01-02", "flag": "*", "narration": "Lunch",
+                "postings": [
+                    {"account": "Assets:Cash", "units": {"number": "-5", "currency": "USD"}},
+                    {"account": "Expenses:Food", "units": {"number": "5", "currency": "USD"}},
+                ],
+            });
+            let id = store
+                .add(serde_json::from_value(entry.clone()).unwrap(), None)
+                .unwrap();
+            let mut hinted = entry.clone();
+            hinted["flag"] = json!("!");
+            hinted["meta"] = json!({"possible_duplicate_of": "email-1,email-2"});
+            let accepted = RemoteOp {
+                seq: 3,
+                op_id: id.clone(),
+                body: json!({"op": "create", "entry": hinted}),
+            };
+            if push {
+                // Twice: the acknowledgment and an idempotent re-push.
+                for _ in 0..2 {
+                    store
+                        .record_push(std::slice::from_ref(&accepted), &[])
+                        .unwrap();
+                }
+                assert_eq!(store.status().unwrap()["pending"][0]["state"], "accepted");
+            }
+            store.apply_page(&[accepted]).unwrap();
+            assert!(store.conflicts().unwrap().is_empty(), "push: {push}");
+            assert!(store.outbox().unwrap().is_empty());
+            let snapshot = store.snapshot().unwrap();
+            assert!(snapshot.pending.is_empty());
+            let report = snapshot.ledger.report("transactions", None).unwrap();
+            assert_eq!(report[0]["flag"], "!");
+            assert_eq!(
+                report[0]["meta"]["possible_duplicate_of"],
+                "email-1,email-2"
+            );
+
+            // A demotion without the hint, or any other change, is still a collision.
+            let other = store
+                .add(serde_json::from_value(entry.clone()).unwrap(), None)
+                .unwrap();
+            let mut demoted = entry.clone();
+            demoted["flag"] = json!("!");
+            store
+                .record_push(
+                    &[RemoteOp {
+                        seq: 4,
+                        op_id: other.clone(),
+                        body: json!({"op": "create", "entry": demoted}),
+                    }],
+                    &[],
+                )
+                .unwrap();
+            let conflicts = store.conflicts().unwrap();
+            assert_eq!(conflicts.len(), 1);
+            assert_eq!(
+                (conflicts[0].0.as_str(), conflicts[0].1.code.as_str()),
+                (other.as_str(), "id_collision")
+            );
+        }
     }
 
     #[test]
