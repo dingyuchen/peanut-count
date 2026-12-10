@@ -1,0 +1,5 @@
+[tool.turbo]
+name = "peanut-count-python"
+
+[tool.uv.workspace]
+members = ["training/statement-parser"]

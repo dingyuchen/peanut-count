@@ -13,11 +13,37 @@ the shared history. Beancount text is generated on demand.
 | [apps/ios](apps/ios) | React Native iOS client with PDF statement import |
 | [training/statement-parser](training/statement-parser) | Training and evaluation for statement-row classification |
 
-The root Cargo workspace keeps builds and tests available from the repo root.
+## Monorepo / Turborepo
+
+Install Node.js 26 LTS, npm 11.21.3, rustup, and uv 0.13.13 or newer
+with access to Python 3.9 or newer. Rustup reads `rust-toolchain.toml`
+to select Rust 1.89.0 with Clippy and rustfmt. From the repo root:
+
+```sh
+npm ci
+npm run build
+npm run test
+npm run lint
+npm run check
+```
+
+Turborepo discovers the Cargo and uv workspaces through experimental
+integrations. The default build produces the Rust debug binary. Run
+`npm run build -- --release` to build with the same release profile as CI.
+Locally, Turbo can narrow Rust tests to affected crates. CI runs
+`cargo test --workspace --locked` on every build and uses Turbo to run other
+workspace tests, including the mobile app's `node --test` suite.
+The statement parser has no runtime dependencies and uses locked ty for
+`npm run check`.
+Run `uv lock` after changing Python workspace metadata or dependencies.
+Turbo caches the final Rust binary and task logs. Keep native iOS builds
+in the [iOS setup guide](apps/ios/README.md).
 
 ## Build and start a ledger
 
-Build with Rust 1.89 or newer and a C compiler for the bundled SQLite library.
+Build with the pinned Rust toolchain and a C compiler for the bundled SQLite
+library. To use a newer installed stable toolchain for a command, run
+`cargo +stable build --release --locked` or `cargo +stable test --workspace --locked`.
 
 ```sh
 cargo build --release --locked
@@ -193,6 +219,11 @@ See the [iOS setup guide](apps/ios/README.md) for the share and import flow.
 cargo test --locked
 # With upstream bean-check on PATH.
 cargo test --locked --bin peanut-count beancount_accepts_investment_export -- --ignored
-# Run against a disposable empty sqld database.
-PEANUT_TEST_LIBSQL_URL=http://127.0.0.1:8080 cargo test --locked --test sync_cli -- --ignored
+```
+
+Run the ignored sqld test directly with Cargo against a disposable empty database.
+
+```sh
+PEANUT_TEST_LIBSQL_URL=http://127.0.0.1:8080 \
+  cargo test --locked --test sync_cli -- --ignored
 ```
