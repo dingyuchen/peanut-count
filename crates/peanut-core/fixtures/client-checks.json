@@ -1,0 +1,1721 @@
+{
+ "description": "Ledger rules the iOS client checks locally (apps/ios/src/ledger/checks.ts and state.ts), run through both peanut-core (tests/client_checks.rs) and the client (apps/ios/tests/client-checks.test.ts). `history` entries are committed first, then `entry` is checked. `core` and `client` are the expected outcomes; they differ only in the listed gaps, where the server is the authority.",
+ "cases": [
+  {
+   "name": "balanced",
+   "history": [
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Cash"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Brokerage"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Coffee"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Food"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:7Eleven"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Income:Salary"
+    }
+   ],
+   "entry": {
+    "type": "transaction",
+    "date": "2026-01-05",
+    "narration": "Fixture",
+    "postings": [
+     {
+      "account": "Assets:Cash",
+      "units": {
+       "number": "-4.50",
+       "currency": "SGD"
+      }
+     },
+     {
+      "account": "Expenses:Coffee",
+      "units": {
+       "number": "4.50",
+       "currency": "SGD"
+      }
+     }
+    ]
+   },
+   "core": "ok",
+   "client": "ok"
+  },
+  {
+   "name": "trailing zeros compare equal",
+   "history": [
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Cash"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Brokerage"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Coffee"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Food"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:7Eleven"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Income:Salary"
+    }
+   ],
+   "entry": {
+    "type": "transaction",
+    "date": "2026-01-05",
+    "narration": "Fixture",
+    "postings": [
+     {
+      "account": "Assets:Cash",
+      "units": {
+       "number": "-4.50",
+       "currency": "SGD"
+      }
+     },
+     {
+      "account": "Expenses:Coffee",
+      "units": {
+       "number": "4.5",
+       "currency": "SGD"
+      }
+     }
+    ]
+   },
+   "core": "ok",
+   "client": "ok"
+  },
+  {
+   "name": "three postings",
+   "history": [
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Cash"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Brokerage"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Coffee"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Food"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:7Eleven"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Income:Salary"
+    }
+   ],
+   "entry": {
+    "type": "transaction",
+    "date": "2026-01-05",
+    "narration": "Fixture",
+    "postings": [
+     {
+      "account": "Assets:Cash",
+      "units": {
+       "number": "-10",
+       "currency": "SGD"
+      }
+     },
+     {
+      "account": "Expenses:Coffee",
+      "units": {
+       "number": "4.25",
+       "currency": "SGD"
+      }
+     },
+     {
+      "account": "Expenses:Food",
+      "units": {
+       "number": "5.75",
+       "currency": "SGD"
+      }
+     }
+    ]
+   },
+   "core": "ok",
+   "client": "ok"
+  },
+  {
+   "name": "unbalanced by one cent",
+   "history": [
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Cash"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Brokerage"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Coffee"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Food"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:7Eleven"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Income:Salary"
+    }
+   ],
+   "entry": {
+    "type": "transaction",
+    "date": "2026-01-05",
+    "narration": "Fixture",
+    "postings": [
+     {
+      "account": "Assets:Cash",
+      "units": {
+       "number": "-4.50",
+       "currency": "SGD"
+      }
+     },
+     {
+      "account": "Expenses:Coffee",
+      "units": {
+       "number": "4.51",
+       "currency": "SGD"
+      }
+     }
+    ]
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "each currency balances",
+   "history": [
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Cash"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Brokerage"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Coffee"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Food"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:7Eleven"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Income:Salary"
+    }
+   ],
+   "entry": {
+    "type": "transaction",
+    "date": "2026-01-05",
+    "narration": "Fixture",
+    "postings": [
+     {
+      "account": "Assets:Cash",
+      "units": {
+       "number": "-1",
+       "currency": "SGD"
+      }
+     },
+     {
+      "account": "Expenses:Coffee",
+      "units": {
+       "number": "1",
+       "currency": "SGD"
+      }
+     },
+     {
+      "account": "Assets:Cash",
+      "units": {
+       "number": "-2",
+       "currency": "USD"
+      }
+     },
+     {
+      "account": "Expenses:Food",
+      "units": {
+       "number": "2",
+       "currency": "USD"
+      }
+     }
+    ]
+   },
+   "core": "ok",
+   "client": "ok"
+  },
+  {
+   "name": "one currency of two unbalanced",
+   "history": [
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Cash"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Brokerage"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Coffee"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Food"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:7Eleven"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Income:Salary"
+    }
+   ],
+   "entry": {
+    "type": "transaction",
+    "date": "2026-01-05",
+    "narration": "Fixture",
+    "postings": [
+     {
+      "account": "Assets:Cash",
+      "units": {
+       "number": "-1",
+       "currency": "SGD"
+      }
+     },
+     {
+      "account": "Expenses:Coffee",
+      "units": {
+       "number": "1",
+       "currency": "SGD"
+      }
+     },
+     {
+      "account": "Assets:Cash",
+      "units": {
+       "number": "-2",
+       "currency": "USD"
+      }
+     },
+     {
+      "account": "Expenses:Food",
+      "units": {
+       "number": "3",
+       "currency": "USD"
+      }
+     }
+    ]
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "a price weighs in the price currency",
+   "history": [
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Cash"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Brokerage"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Coffee"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Food"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:7Eleven"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Income:Salary"
+    }
+   ],
+   "entry": {
+    "type": "transaction",
+    "date": "2026-01-05",
+    "narration": "Fixture",
+    "postings": [
+     {
+      "account": "Assets:Cash",
+      "units": {
+       "number": "-10.00",
+       "currency": "SGD"
+      }
+     },
+     {
+      "account": "Expenses:Coffee",
+      "units": {
+       "number": "8",
+       "currency": "USD"
+      },
+      "price": {
+       "number": "1.25",
+       "currency": "SGD"
+      }
+     }
+    ]
+   },
+   "core": "ok",
+   "client": "ok"
+  },
+  {
+   "name": "a price that does not balance",
+   "history": [
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Cash"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Brokerage"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Coffee"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Food"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:7Eleven"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Income:Salary"
+    }
+   ],
+   "entry": {
+    "type": "transaction",
+    "date": "2026-01-05",
+    "narration": "Fixture",
+    "postings": [
+     {
+      "account": "Assets:Cash",
+      "units": {
+       "number": "-10.00",
+       "currency": "SGD"
+      }
+     },
+     {
+      "account": "Expenses:Coffee",
+      "units": {
+       "number": "8",
+       "currency": "USD"
+      },
+      "price": {
+       "number": "1.26",
+       "currency": "SGD"
+      }
+     }
+    ]
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "an acquisition weighs at cost",
+   "history": [
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Cash"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Brokerage"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Coffee"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Food"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:7Eleven"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Income:Salary"
+    }
+   ],
+   "entry": {
+    "type": "transaction",
+    "date": "2026-01-05",
+    "narration": "Fixture",
+    "postings": [
+     {
+      "account": "Assets:Brokerage",
+      "units": {
+       "number": "2",
+       "currency": "ACME"
+      },
+      "cost": {
+       "number": "100",
+       "currency": "USD"
+      }
+     },
+     {
+      "account": "Assets:Cash",
+      "units": {
+       "number": "-200",
+       "currency": "USD"
+      }
+     }
+    ]
+   },
+   "core": "ok",
+   "client": "ok"
+  },
+  {
+   "name": "a single posting",
+   "history": [
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Cash"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Brokerage"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Coffee"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Food"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:7Eleven"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Income:Salary"
+    }
+   ],
+   "entry": {
+    "type": "transaction",
+    "date": "2026-01-05",
+    "narration": "Fixture",
+    "postings": [
+     {
+      "account": "Assets:Cash",
+      "units": {
+       "number": "0",
+       "currency": "SGD"
+      }
+     }
+    ]
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "lowercase account part",
+   "history": [
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Cash"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Brokerage"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Coffee"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Food"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:7Eleven"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Income:Salary"
+    }
+   ],
+   "entry": {
+    "type": "transaction",
+    "date": "2026-01-05",
+    "narration": "Fixture",
+    "postings": [
+     {
+      "account": "Assets:cash",
+      "units": {
+       "number": "-1",
+       "currency": "SGD"
+      }
+     },
+     {
+      "account": "Expenses:Coffee",
+      "units": {
+       "number": "1",
+       "currency": "SGD"
+      }
+     }
+    ]
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "unknown root",
+   "history": [
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Cash"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Brokerage"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Coffee"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Food"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:7Eleven"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Income:Salary"
+    }
+   ],
+   "entry": {
+    "type": "transaction",
+    "date": "2026-01-05",
+    "narration": "Fixture",
+    "postings": [
+     {
+      "account": "Asset:Cash",
+      "units": {
+       "number": "-1",
+       "currency": "SGD"
+      }
+     },
+     {
+      "account": "Expenses:Coffee",
+      "units": {
+       "number": "1",
+       "currency": "SGD"
+      }
+     }
+    ]
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "underscore in an account",
+   "history": [
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Cash"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Brokerage"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Coffee"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Food"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:7Eleven"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Income:Salary"
+    }
+   ],
+   "entry": {
+    "type": "transaction",
+    "date": "2026-01-05",
+    "narration": "Fixture",
+    "postings": [
+     {
+      "account": "Assets:Cash",
+      "units": {
+       "number": "-1",
+       "currency": "SGD"
+      }
+     },
+     {
+      "account": "Expenses:Food_Drink",
+      "units": {
+       "number": "1",
+       "currency": "SGD"
+      }
+     }
+    ]
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "an account part may start with a digit",
+   "history": [
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Cash"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Brokerage"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Coffee"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Food"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:7Eleven"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Income:Salary"
+    }
+   ],
+   "entry": {
+    "type": "transaction",
+    "date": "2026-01-05",
+    "narration": "Fixture",
+    "postings": [
+     {
+      "account": "Assets:Cash",
+      "units": {
+       "number": "-1",
+       "currency": "SGD"
+      }
+     },
+     {
+      "account": "Expenses:7Eleven",
+      "units": {
+       "number": "1",
+       "currency": "SGD"
+      }
+     }
+    ]
+   },
+   "core": "ok",
+   "client": "ok"
+  },
+  {
+   "name": "account not open",
+   "history": [
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Cash"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Brokerage"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Coffee"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Food"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:7Eleven"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Income:Salary"
+    }
+   ],
+   "entry": {
+    "type": "transaction",
+    "date": "2026-01-05",
+    "narration": "Fixture",
+    "postings": [
+     {
+      "account": "Assets:Cash",
+      "units": {
+       "number": "-1",
+       "currency": "SGD"
+      }
+     },
+     {
+      "account": "Expenses:Travel",
+      "units": {
+       "number": "1",
+       "currency": "SGD"
+      }
+     }
+    ]
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "account opened after the entry",
+   "history": [
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Cash"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Brokerage"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Coffee"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Food"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:7Eleven"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Income:Salary"
+    },
+    {
+     "type": "open",
+     "date": "2026-02-01",
+     "account": "Expenses:Travel"
+    }
+   ],
+   "entry": {
+    "type": "transaction",
+    "date": "2026-01-05",
+    "narration": "Fixture",
+    "postings": [
+     {
+      "account": "Assets:Cash",
+      "units": {
+       "number": "-1",
+       "currency": "SGD"
+      }
+     },
+     {
+      "account": "Expenses:Travel",
+      "units": {
+       "number": "1",
+       "currency": "SGD"
+      }
+     }
+    ]
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "account opened on the entry's date",
+   "history": [
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Cash"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Brokerage"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Coffee"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Food"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:7Eleven"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Income:Salary"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-05",
+     "account": "Expenses:Travel"
+    }
+   ],
+   "entry": {
+    "type": "transaction",
+    "date": "2026-01-05",
+    "narration": "Fixture",
+    "postings": [
+     {
+      "account": "Assets:Cash",
+      "units": {
+       "number": "-1",
+       "currency": "SGD"
+      }
+     },
+     {
+      "account": "Expenses:Travel",
+      "units": {
+       "number": "1",
+       "currency": "SGD"
+      }
+     }
+    ]
+   },
+   "core": "ok",
+   "client": "ok"
+  },
+  {
+   "name": "account closed before the entry",
+   "history": [
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Cash"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Brokerage"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Coffee"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Food"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:7Eleven"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Income:Salary"
+    },
+    {
+     "type": "close",
+     "date": "2026-01-04",
+     "account": "Expenses:Food"
+    }
+   ],
+   "entry": {
+    "type": "transaction",
+    "date": "2026-01-05",
+    "narration": "Fixture",
+    "postings": [
+     {
+      "account": "Assets:Cash",
+      "units": {
+       "number": "-1",
+       "currency": "SGD"
+      }
+     },
+     {
+      "account": "Expenses:Food",
+      "units": {
+       "number": "1",
+       "currency": "SGD"
+      }
+     }
+    ]
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "account closed on the entry's date",
+   "history": [
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Cash"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Brokerage"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Coffee"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Food"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:7Eleven"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Income:Salary"
+    },
+    {
+     "type": "close",
+     "date": "2026-01-05",
+     "account": "Expenses:Food"
+    }
+   ],
+   "entry": {
+    "type": "transaction",
+    "date": "2026-01-05",
+    "narration": "Fixture",
+    "postings": [
+     {
+      "account": "Assets:Cash",
+      "units": {
+       "number": "-1",
+       "currency": "SGD"
+      }
+     },
+     {
+      "account": "Expenses:Food",
+      "units": {
+       "number": "1",
+       "currency": "SGD"
+      }
+     }
+    ]
+   },
+   "core": "ok",
+   "client": "ok"
+  },
+  {
+   "name": "currency not allowed in the account",
+   "history": [
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Cash"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Brokerage"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Coffee"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Food"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:7Eleven"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Income:Salary"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Wallet",
+     "currencies": [
+      "SGD"
+     ]
+    }
+   ],
+   "entry": {
+    "type": "transaction",
+    "date": "2026-01-05",
+    "narration": "Fixture",
+    "postings": [
+     {
+      "account": "Assets:Wallet",
+      "units": {
+       "number": "-1",
+       "currency": "USD"
+      }
+     },
+     {
+      "account": "Expenses:Coffee",
+      "units": {
+       "number": "1",
+       "currency": "USD"
+      }
+     }
+    ]
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "currency allowed in the account",
+   "history": [
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Cash"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Brokerage"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Coffee"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Food"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:7Eleven"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Income:Salary"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Wallet",
+     "currencies": [
+      "SGD"
+     ]
+    }
+   ],
+   "entry": {
+    "type": "transaction",
+    "date": "2026-01-05",
+    "narration": "Fixture",
+    "postings": [
+     {
+      "account": "Assets:Wallet",
+      "units": {
+       "number": "-1",
+       "currency": "SGD"
+      }
+     },
+     {
+      "account": "Expenses:Coffee",
+      "units": {
+       "number": "1",
+       "currency": "SGD"
+      }
+     }
+    ]
+   },
+   "core": "ok",
+   "client": "ok"
+  },
+  {
+   "name": "lowercase currency",
+   "history": [
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Cash"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Brokerage"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Coffee"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Food"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:7Eleven"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Income:Salary"
+    }
+   ],
+   "entry": {
+    "type": "transaction",
+    "date": "2026-01-05",
+    "narration": "Fixture",
+    "postings": [
+     {
+      "account": "Assets:Cash",
+      "units": {
+       "number": "-1",
+       "currency": "sgd"
+      }
+     },
+     {
+      "account": "Expenses:Coffee",
+      "units": {
+       "number": "1",
+       "currency": "sgd"
+      }
+     }
+    ]
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "grouped digits",
+   "history": [
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Cash"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Brokerage"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Coffee"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Food"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:7Eleven"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Income:Salary"
+    }
+   ],
+   "entry": {
+    "type": "transaction",
+    "date": "2026-01-05",
+    "narration": "Fixture",
+    "postings": [
+     {
+      "account": "Assets:Cash",
+      "units": {
+       "number": "-1,000.00",
+       "currency": "SGD"
+      }
+     },
+     {
+      "account": "Expenses:Coffee",
+      "units": {
+       "number": "1,000.00",
+       "currency": "SGD"
+      }
+     }
+    ]
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "a plus sign",
+   "history": [
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Cash"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Brokerage"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Coffee"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Food"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:7Eleven"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Income:Salary"
+    }
+   ],
+   "entry": {
+    "type": "transaction",
+    "date": "2026-01-05",
+    "narration": "Fixture",
+    "postings": [
+     {
+      "account": "Assets:Cash",
+      "units": {
+       "number": "-1",
+       "currency": "SGD"
+      }
+     },
+     {
+      "account": "Expenses:Coffee",
+      "units": {
+       "number": "+1",
+       "currency": "SGD"
+      }
+     }
+    ]
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "a point without fraction digits",
+   "history": [
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Cash"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Brokerage"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Coffee"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Food"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:7Eleven"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Income:Salary"
+    }
+   ],
+   "entry": {
+    "type": "transaction",
+    "date": "2026-01-05",
+    "narration": "Fixture",
+    "postings": [
+     {
+      "account": "Assets:Cash",
+      "units": {
+       "number": "-1.",
+       "currency": "SGD"
+      }
+     },
+     {
+      "account": "Expenses:Coffee",
+      "units": {
+       "number": "1.",
+       "currency": "SGD"
+      }
+     }
+    ]
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "control character in the narration",
+   "history": [
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Cash"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Brokerage"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Coffee"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Food"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:7Eleven"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Income:Salary"
+    }
+   ],
+   "entry": {
+    "type": "transaction",
+    "date": "2026-01-05",
+    "narration": "a\u0007b",
+    "postings": [
+     {
+      "account": "Assets:Cash",
+      "units": {
+       "number": "-1",
+       "currency": "SGD"
+      }
+     },
+     {
+      "account": "Expenses:Coffee",
+      "units": {
+       "number": "1",
+       "currency": "SGD"
+      }
+     }
+    ]
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "a sale beyond the lots held",
+   "history": [
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Cash"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Brokerage"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Coffee"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Food"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:7Eleven"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Income:Salary"
+    }
+   ],
+   "entry": {
+    "type": "transaction",
+    "date": "2026-01-05",
+    "narration": "Fixture",
+    "postings": [
+     {
+      "account": "Assets:Brokerage",
+      "units": {
+       "number": "-1",
+       "currency": "ACME"
+      },
+      "sell": true,
+      "price": {
+       "number": "100",
+       "currency": "USD"
+      }
+     },
+     {
+      "account": "Assets:Cash",
+      "units": {
+       "number": "100",
+       "currency": "USD"
+      }
+     }
+    ]
+   },
+   "core": "invariant",
+   "client": "ok",
+   "gap": "Lot booking needs the booked ledger, which only the server has."
+  },
+  {
+   "name": "a balance assertion that fails",
+   "history": [
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Cash"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Assets:Brokerage"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Coffee"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Food"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:7Eleven"
+    },
+    {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Income:Salary"
+    },
+    {
+     "type": "transaction",
+     "date": "2026-01-02",
+     "narration": "Fixture",
+     "postings": [
+      {
+       "account": "Assets:Cash",
+       "units": {
+        "number": "-1",
+        "currency": "SGD"
+       }
+      },
+      {
+       "account": "Expenses:Coffee",
+       "units": {
+        "number": "1",
+        "currency": "SGD"
+       }
+      }
+     ]
+    }
+   ],
+   "entry": {
+    "type": "balance",
+    "date": "2026-01-06",
+    "account": "Assets:Cash",
+    "amount": {
+     "number": "5",
+     "currency": "SGD"
+    }
+   },
+   "core": "invariant",
+   "client": "ok",
+   "gap": "Balance assertions need every balance, which the client does not keep."
+  }
+ ]
+}

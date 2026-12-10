@@ -9,6 +9,7 @@ const doubles = {
   'expo-secure-store': 'expo-secure-store.mjs',
   'expo-crypto': 'expo-crypto.mjs',
   '../drizzle/migrations': 'migrations.mjs',
+  '../../drizzle/migrations': 'migrations.mjs',
 };
 
 registerHooks({

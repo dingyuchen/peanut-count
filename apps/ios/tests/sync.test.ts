@@ -1,0 +1,365 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { transactions } from '../src/db/queries.ts';
+import { NetworkError } from '../src/net.ts';
+import {
+  amendOp, createOp, dismissDuplicateOp, posting, transaction, unmergeOp, voidOp,
+} from '../src/ops.ts';
+import { FakeServer } from './support/fake-server.ts';
+import { coffee } from './support/ops.ts';
+import { device } from './support/ledger.ts';
+
+type Device = Awaited<ReturnType<typeof device>>;
+
+async function connect(server: FakeServer, options = {}): Promise<Device & { finish(): Promise<void> }> {
+  const phone = await device(options);
+  phone.engine.setTransport(server.transport(`device-${Math.random()}`));
+  return { ...phone, finish: async () => { phone.engine.setTransport(null); await phone.close(); } };
+}
+
+const states = async (phone: Device) => Object.fromEntries((await phone.log.all()).map((op) => [op.opId, op.state]));
+const last = (ids: string[]): string => ids.at(-1)!;
+const rows = (phone: Device) => transactions((work) => work(phone.client));
+
+test('the outbox moves ops from pending to synced and takes the server\'s seq and canonical body', async () => {
+  const server = new FakeServer();
+  const phone = await connect(server);
+  try {
+    // Before its first pull the phone does not know the server opened Assets:Cash, so it
+    // opens both accounts itself, in front of the entry that needs them.
+    const [openCash, open, entry] = await phone.engine.submit(() => [coffee()]);
+    assert.deepEqual(Object.values(await states(phone)), ['pending', 'pending', 'pending']);
+    let [row] = await rows(phone);
+    assert.equal(row.id, entry);
+    assert.equal(row.pending, true);
+    assert.deepEqual(row.lines.map((line) => [line.account, line.number]), [['Assets:Cash', '-4.50'], ['Expenses:Coffee', '4.50']]);
+
+    const report = await phone.engine.sync();
+    assert.equal(report.pushed, 2);
+    const log = await phone.log.all();
+    assert.equal(log.some((op) => op.opId === openCash), false, 'the pull showed Assets:Cash open, so that open was dropped');
+    assert.deepEqual(log.map((op) => [op.opId, op.state]), [
+      [server.log[0].op_id, 'synced'], [server.log[1].op_id, 'synced'], [open, 'synced'], [entry, 'synced'],
+    ]);
+    assert.deepEqual(log.map((op) => op.seq), [1, 2, 3, 4]);
+    assert.equal(await phone.log.cursor(), 4);
+    [row] = await rows(phone);
+    assert.equal(row.pending, false);
+    assert.equal(phone.engine.status.pending, 0);
+    assert.equal(phone.engine.status.phase, 'idle');
+  } finally {
+    await phone.finish();
+  }
+});
+
+test('pulls page by page until the server has no more', async () => {
+  const server = new FakeServer();
+  const writer = await connect(server);
+  const reader = await connect(server, { pullLimit: 500 });
+  try {
+    await writer.engine.submit(() => Array.from({ length: 1199 }, (_, index) => coffee('2026-11-02', `${index + 1}.00`)));
+    await writer.engine.sync();
+    assert.equal(server.head, 1202);
+    assert.deepEqual(server.pushes.map((push) => push.ops.length), [500, 500, 200], 'the outbox is chunked by the op limit');
+    server.pulls = 0;
+    const report = await reader.engine.sync();
+    assert.equal(report.pulled, 1202);
+    assert.equal(server.pulls, 3);
+    assert.equal(await reader.log.cursor(), 1202);
+    assert.equal((await rows(reader)).length, 1199);
+  } finally {
+    await writer.finish();
+    await reader.finish();
+  }
+});
+
+test('a push whose response was lost is retried with the same op ids and keeps its first seq', async () => {
+  const server = new FakeServer();
+  const phone = await connect(server);
+  try {
+    const [, entry] = await phone.engine.submit(() => [coffee()]);
+    server.loseResponses = 1;
+    await assert.rejects(phone.engine.sync(), NetworkError);
+    assert.equal(phone.engine.status.phase, 'offline');
+    assert.equal((await states(phone))[entry], 'pending');
+    const committed = server.log.find((op) => op.op_id === entry)!.seq;
+    // The retry pulls the committed ops first, so nothing is left to push.
+    await phone.engine.sync();
+    assert.equal((await states(phone))[entry], 'synced');
+    assert.equal(server.log.filter((op) => op.op_id === entry).length, 1);
+    assert.equal((await phone.log.all()).find((op) => op.opId === entry)!.seq, committed);
+
+    // Pushing an op the server already has returns its original seq.
+    const again = server.push({ device_id: 'x', base_seq: 0, ops: [{ op_id: entry, body: coffee() }] });
+    assert.deepEqual(again.accepted.map((op) => op.seq), [committed]);
+  } finally {
+    await phone.finish();
+  }
+});
+
+test('a rejected op becomes a conflict, and so does a pending op that depends on it', async () => {
+  const server = new FakeServer();
+  server.reject = (op) => (op.op === 'create' && op.entry.type === 'transaction' && op.entry.payee === 'Bad'
+    ? { code: 'invariant', reason: 'balance for Assets:Cash is wrong' } : null);
+  const phone = await connect(server);
+  try {
+    const bad = last(await phone.engine.submit(() => [coffee('2026-11-02', '4.50', 'Bad', '!')]));
+    const good = last(await phone.engine.submit(() => [coffee('2026-11-03', '3.00', 'Good')]));
+    const report = await phone.engine.sync();
+    assert.equal(report.rejected, 1);
+    const log = await phone.log.all();
+    const rejected = log.find((op) => op.opId === bad)!;
+    assert.deepEqual([rejected.state, rejected.code, rejected.reason], ['conflict', 'invariant', 'balance for Assets:Cash is wrong']);
+    assert.equal(log.find((op) => op.opId === good)!.state, 'synced');
+    assert.deepEqual((await rows(phone)).map((row) => row.payee), ['Good'], 'a conflict leaves the ledger');
+    assert.equal(phone.engine.status.conflicts, 1);
+
+    // An edit queued on top of the rejected draft has no target once the draft is gone.
+    server.reject = null;
+    await phone.engine.retry([bad]);
+    const [amend] = await phone.engine.submit(() => [amendOp(bad, transaction({
+      date: '2026-11-02', payee: 'Fixed', narration: 'Coffee', flag: '!',
+      postings: [posting('Assets:Cash', '-4.50', 'SGD'), posting('Expenses:Coffee', '4.50', 'SGD')],
+    }))]);
+    server.reject = (op) => (op.op === 'create' && op.entry.type === 'transaction' && op.entry.payee === 'Bad'
+      ? { code: 'invariant', reason: 'still wrong' } : null);
+    await phone.engine.sync();
+    const after = await phone.log.all();
+    assert.equal(after.find((op) => op.opId === bad)!.state, 'conflict');
+    const dependent = after.find((op) => op.opId === amend)!;
+    assert.deepEqual([dependent.state, dependent.code], ['conflict', 'stale_target']);
+    assert.equal(server.log.some((op) => op.op_id === amend), false, 'a conflict is never pushed');
+
+    await phone.engine.discard([bad, amend]);
+    assert.equal(phone.engine.status.conflicts, 0);
+    assert.deepEqual((await phone.log.all()).filter((op) => op.state !== 'synced'), []);
+  } finally {
+    await phone.finish();
+  }
+});
+
+test('rebase: a pending edit becomes a conflict when a pull shows its target was voided elsewhere', async () => {
+  const server = new FakeServer();
+  const phone = await connect(server);
+  const tablet = await connect(server);
+  try {
+    const email = server.ingestEmail({ date: '2026-11-04', merchant: 'SQ *KOPI', amount: '2.40' });
+    await phone.engine.sync();
+    await tablet.engine.sync();
+    // Offline, the phone confirms the draft while the tablet voids it.
+    phone.engine.setTransport(null);
+    const confirm = transaction({
+      date: '2026-11-04', payee: 'Kopi', narration: 'Card purchase', meta: { source: 'email' },
+      postings: [posting('Assets:Cash', '-2.40', 'SGD'), posting('Expenses:Uncategorized', '2.40', 'SGD')],
+    });
+    const [amend] = await phone.engine.submit(() => [amendOp(email.op_id, confirm)]);
+    assert.equal((await rows(phone))[0].flag, '*', 'the confirmation shows at once');
+    await tablet.engine.submit(() => [voidOp(email.op_id)]);
+    await tablet.engine.sync();
+
+    phone.engine.setTransport(server.transport('phone'));
+    await phone.engine.sync();
+    const op = (await phone.log.all()).find((record) => record.opId === amend)!;
+    assert.deepEqual([op.state, op.code], ['conflict', 'merged']);
+    assert.match(op.reason!, /was voided/);
+    assert.equal(server.pushes.filter((push) => push.ops.some((pushed) => pushed.op_id === amend)).length, 0);
+    assert.deepEqual(await rows(phone), [], 'the voided draft leaves the ledger');
+  } finally {
+    await phone.finish();
+    await tablet.finish();
+  }
+});
+
+test('an annotated body with a duplicate hint replaces the pushed body, and Keep both clears it', async () => {
+  const server = new FakeServer();
+  const phone = await connect(server);
+  try {
+    server.ingestEmail({ date: '2026-11-02', merchant: 'SQ *BLUE BOTTLE', amount: '4.50' });
+    server.ingestEmail({ date: '2026-11-02', merchant: 'SQ *BLUE BOTTLE', amount: '4.50' });
+    const manual = last(await phone.engine.submit(() => [coffee()]));
+    await phone.engine.sync();
+    const stored = (await phone.log.all()).find((op) => op.opId === manual)!;
+    const body = stored.body as { entry: { flag: string; meta: Record<string, string> } };
+    assert.equal(body.entry.flag, '!');
+    const emails = server.log.filter((op) => op.author === 'email').map((op) => op.op_id);
+    assert.equal(body.entry.meta.possible_duplicate_of, emails.join(','));
+    const row = (await rows(phone)).find((entry) => entry.id === manual)!;
+    assert.equal(row.flag, '!');
+    assert.equal(row.meta.possible_duplicate_of, emails.join(','));
+
+    await phone.engine.submit(() => [dismissDuplicateOp(manual)]);
+    await phone.engine.sync();
+    const after = (await rows(phone)).find((entry) => entry.id === manual)!;
+    assert.equal(after.meta.possible_duplicate_of, undefined);
+    assert.equal(after.flag, '!', 'the entry stays a draft');
+  } finally {
+    await phone.finish();
+  }
+});
+
+test('device ↔ email auto-merge in both arrival orders, and Undo restores both entries', async () => {
+  const server = new FakeServer();
+  const phone = await connect(server);
+  try {
+    // Email first, then the manual entry: the server merges as it commits the push.
+    const first = server.ingestEmail({ date: '2026-11-02', merchant: 'SQ *BLUE BOTTLE', amount: '4.50' });
+    const manual = last(await phone.engine.submit(() => [coffee()]));
+    await phone.engine.sync();
+    let state = await phone.engine.state();
+    assert.equal(state.get(first.op_id)!.status, 'merged');
+    const kept = state.get(manual)!.entry;
+    assert.equal(kept.type === 'transaction' && kept.flag, undefined, 'the kept entry is confirmed');
+    assert.equal(kept.type === 'transaction' && kept.meta?.auto_merged, 'true');
+    assert.deepEqual(kept.type === 'transaction' && kept.links, first.body.op === 'create' && first.body.entry.type === 'transaction'
+      ? first.body.entry.links : null);
+    const [merge] = state.merges();
+    assert.deepEqual([merge.keep, merge.absorb, merge.auto, state.undoable(merge)], [manual, first.op_id, true, true]);
+    assert.deepEqual((await rows(phone)).map((row) => row.id), [manual], 'the absorbed email leaves the ledger');
+
+    // Undo: an unmerge through the outbox.
+    await phone.engine.submit(() => [unmergeOp(merge.opId)]);
+    assert.deepEqual((await rows(phone)).map((row) => row.id).sort(), [first.op_id, manual].sort(), 'undo shows at once');
+    await phone.engine.sync();
+    state = await phone.engine.state();
+    assert.equal(state.get(first.op_id)!.status, 'active');
+    const original = coffee();
+    assert.deepEqual(state.get(manual)!.entry, original.op === 'create' ? original.entry : null);
+
+    // Manual entry first, then the email: the merge arrives in the next pull.
+    const lunch = last(await phone.engine.submit(() => [coffee('2026-11-05', '12.00', 'Hawker')]));
+    await phone.engine.sync();
+    const email = server.ingestEmail({ date: '2026-11-06', merchant: 'HAWKER CTR', amount: '12.00' });
+    await phone.engine.sync();
+    state = await phone.engine.state();
+    assert.equal(state.get(email.op_id)!.status, 'merged');
+    assert.equal(state.merges().at(-1)!.keep, lunch);
+    const lunchEntry = state.get(lunch)!.entry;
+    assert.equal(lunchEntry.type === 'transaction' && lunchEntry.meta?.bank_merchant, 'HAWKER CTR');
+  } finally {
+    await phone.finish();
+  }
+});
+
+test('the outbox is split by the byte limit, and halved again when the server answers 413', async () => {
+  const server = new FakeServer();
+  const phone = await connect(server, { maxPushBytes: 4096 });
+  try {
+    await phone.engine.submit(() => Array.from({ length: 40 }, (_, index) => coffee('2026-11-02', `${index + 1}.00`)));
+    await phone.engine.sync();
+    assert.ok(server.pushes.length > 1);
+    assert.ok(server.pushes.every((push) => Buffer.byteLength(JSON.stringify(push)) <= 4096));
+    assert.equal(phone.engine.status.pending, 0);
+
+    server.pushes.length = 0;
+    server.maxOps = 4;
+    await phone.engine.submit(() => Array.from({ length: 10 }, (_, index) => coffee('2026-11-03', `${index + 1}.00`)));
+    const report = await phone.engine.sync();
+    assert.equal(report.pushed, 10);
+    assert.ok(server.pushes.filter((push) => push.ops.length <= 4).length >= 3);
+
+    // A single op the server will never take is set aside as a conflict.
+    server.maxOps = 0;
+    const [entry] = await phone.engine.submit(() => [coffee('2026-11-04', '1.00')]);
+    await phone.engine.sync();
+    const op = (await phone.log.all()).find((record) => record.opId === entry)!;
+    assert.deepEqual([op.state, op.code], ['conflict', 'too_large']);
+  } finally {
+    await phone.finish();
+  }
+});
+
+test('offline → online: entries made offline sync, and one merges with an email that arrived meanwhile', async () => {
+  const server = new FakeServer();
+  const phone = await connect(server);
+  try {
+    await phone.engine.sync();
+    // Airplane mode.
+    server.online = false;
+    const made = [];
+    for (const [date, amount, payee] of [['2026-11-10', '4.50', 'Blue Bottle'], ['2026-11-10', '18.20', 'Grab'], ['2026-11-11', '60.00', 'NTUC']]) {
+      made.push((await phone.engine.submit(() => [coffee(date, amount, payee)])).at(-1)!);
+    }
+    await assert.rejects(phone.engine.sync(), NetworkError);
+    assert.equal(phone.engine.status.phase, 'offline');
+    assert.equal(phone.engine.status.pending, 4, 'one account open and three entries wait in the outbox');
+    assert.deepEqual((await rows(phone)).map((row) => [row.payee, row.pending]).sort(),
+      [['Blue Bottle', true], ['Grab', true], ['NTUC', true]], 'they show at once, marked as not synced');
+
+    // Meanwhile the bank's email for the coffee reaches the server.
+    const email = server.ingestEmail({ date: '2026-11-10', merchant: 'SQ *BLUE BOTTLE', amount: '4.50' });
+
+    // Back online.
+    server.online = true;
+    const report = await phone.engine.sync();
+    assert.equal(report.pushed, 4);
+    assert.equal(phone.engine.status.phase, 'idle');
+    assert.equal(phone.engine.status.pending, 0);
+    const state = await phone.engine.state();
+    assert.equal(state.get(email.op_id)!.status, 'merged');
+    assert.equal(state.merges()[0].keep, made[0]);
+    const listed = await rows(phone);
+    assert.deepEqual(listed.map((row) => row.id).sort(), [...made].sort());
+    assert.ok(listed.every((row) => !row.pending && row.flag === '*'));
+    assert.equal(await phone.log.cursor(), server.head);
+  } finally {
+    await phone.finish();
+  }
+});
+
+test('an account opened offline on two devices: the later open is dropped and its entries still sync', async () => {
+  const server = new FakeServer();
+  const phone = await connect(server);
+  const tablet = await connect(server);
+  try {
+    await phone.engine.sync();
+    await tablet.engine.sync();
+    const [phoneOpen] = await phone.engine.submit(() => [coffee('2026-11-01', '3.00')]);
+    const [tabletOpen, tabletEntry] = await tablet.engine.submit(() => [coffee('2026-11-02', '5.00')]);
+    await phone.engine.sync();
+    await tablet.engine.sync();
+    const log = await tablet.log.all();
+    assert.equal(log.some((op) => op.opId === tabletOpen), false, 'the redundant open is gone');
+    assert.equal(log.find((op) => op.opId === tabletEntry)!.state, 'synced');
+    assert.equal(server.log.filter((op) => op.body.op === 'create' && op.body.entry.type === 'open'
+      && op.body.entry.account === 'Expenses:Coffee').map((op) => op.op_id).join(), phoneOpen);
+    assert.equal(tablet.engine.status.conflicts, 0);
+  } finally {
+    await phone.finish();
+    await tablet.finish();
+  }
+});
+
+test('local checks reject an unbalanced entry before it is queued', async () => {
+  const phone = await device();
+  try {
+    await assert.rejects(phone.engine.submit(() => [createOp(transaction({
+      date: '2026-11-02', narration: 'Oops',
+      postings: [posting('Assets:Cash', '-4.50', 'SGD'), posting('Expenses:Coffee', '4.00', 'SGD')],
+    }))]), { code: 'invariant', message: 'transaction is out of balance by -0.5 SGD' });
+    assert.deepEqual(await phone.log.all(), []);
+    assert.deepEqual(await rows(phone), []);
+    // The failed call applied an open first; the next call starts from the log again.
+    await phone.engine.submit(() => [coffee()]);
+    assert.equal((await phone.log.all()).length, 3);
+  } finally {
+    await phone.close();
+  }
+});
+
+test('a rebuild after a restart matches the rows written incrementally', async () => {
+  const server = new FakeServer();
+  const phone = await connect(server);
+  try {
+    server.ingestEmail({ date: '2026-11-02', merchant: 'SQ *BLUE BOTTLE', amount: '4.50' });
+    await phone.engine.submit(() => [coffee(), coffee('2026-11-03', '9.00', 'Other', '!')]);
+    await phone.engine.sync();
+    await phone.engine.submit(() => [coffee('2026-11-04', '1.00')]);
+    const before = await phone.log.snapshot();
+    const { SyncEngine } = await import('../src/sync/engine.ts');
+    const restarted = new SyncEngine(phone.log);
+    await restarted.rebase();
+    assert.deepEqual(await phone.log.snapshot(), before);
+  } finally {
+    await phone.finish();
+  }
+});

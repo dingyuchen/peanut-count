@@ -1,13 +1,15 @@
-import { DrizzleQueryError, and, asc, count, desc, eq, inArray, sql } from 'drizzle-orm';
+import { DrizzleQueryError, and, asc, desc, eq, ne, sql } from 'drizzle-orm';
 import * as Crypto from 'expo-crypto';
 import * as SecureStore from 'expo-secure-store';
 import * as SQLite from 'expo-sqlite';
 import migrations from '../drizzle/migrations';
 import { LedgerClient } from './db/client';
-import { CONFLICT, PENDING, SENT, cursors, preferences, statements as statementTable, type Statement } from './db/schema';
+import { SENT, preferences, statements as statementTable, type Statement } from './db/schema';
+import { formatDecimal, negate, parseDecimal } from './decimal';
+import { createOp, posting, transaction, type Op } from './ops';
+import type { SyncEngine } from './sync/engine';
 
 export type { Statement, StatementRow } from './db/schema';
-export type LedgerMode = 'local' | 'synced';
 
 // The ledger is always stored with SQLCipher (see the expo-sqlite plugin in app.json).
 // A random 256-bit key lives in the iOS Keychain; the file on disk is never plaintext.
@@ -164,7 +166,6 @@ function encode({ id, source, currency, rows }: Statement): Statement {
   };
 }
 
-const sameStatement = (a: Statement, b: Statement): boolean => JSON.stringify(encode(a)) === JSON.stringify(encode(b));
 const inScope = (scope: string) => eq(statementTable.scope, scope);
 // Statements have no timestamp column; rowid order is import order.
 const rowid = sql`rowid`;
@@ -176,7 +177,8 @@ function driverError(error: unknown): unknown {
   return error instanceof DrizzleQueryError && error.cause instanceof Error ? error.cause : error;
 }
 
-async function withLedger<T>(work: (ledger: LedgerClient) => Promise<T>): Promise<T> {
+// Runs work on the open ledger. This is the Runner the op log and queries use.
+export async function withLedger<T>(work: (ledger: LedgerClient) => Promise<T>): Promise<T> {
   const ledger = await open();
   try {
     return await work(ledger);
@@ -184,6 +186,12 @@ async function withLedger<T>(work: (ledger: LedgerClient) => Promise<T>): Promis
     throw driverError(error);
   }
 }
+
+// Since the op log, imported statements are kept in one scope. Each row becomes a
+// transaction through the outbox; the statement record only remembers the PDF so the
+// same file is never imported twice.
+export const IMPORT_SCOPE = 'ledger';
+const MIGRATED = 'statements.migrated-to-ops';
 
 export function statements(scope: string): Promise<Statement[]> {
   return withLedger(async ({ db }) => {
@@ -193,10 +201,18 @@ export function statements(scope: string): Promise<Statement[]> {
   });
 }
 
-export function addStatement(scope: string, statement: Statement, sync: boolean): Promise<void> {
+export function isImported(id: string): Promise<boolean> {
+  return withLedger(async ({ db }) => {
+    const found = await db.select({ id: statementTable.id }).from(statementTable)
+      .where(and(eq(statementTable.id, id), sql`${statementTable.scope} NOT LIKE 'archive:%'`)).get();
+    return found !== undefined;
+  });
+}
+
+export function addStatement(scope: string, statement: Statement): Promise<void> {
   return withLedger(async ({ db }) => {
     const inserted = await db.insert(statementTable)
-      .values({ scope, id: statement.id, body: encode(statement), pending: sync ? PENDING : SENT })
+      .values({ scope, id: statement.id, body: encode(statement), pending: SENT })
       .onConflictDoNothing().returning({ id: statementTable.id }).all();
     if (inserted.length === 0) {
       throw new Error('This PDF is already in this ledger.');
@@ -204,110 +220,51 @@ export function addStatement(scope: string, statement: Statement, sync: boolean)
   });
 }
 
-export function pendingStatements(scope: string): Promise<Statement[]> {
-  return withLedger(async ({ db }) => {
-    const found = await db.select({ body: statementTable.body }).from(statementTable)
-      .where(and(inScope(scope), eq(statementTable.pending, PENDING))).orderBy(asc(rowid)).all();
-    return found.map(({ body }) => body);
-  });
+// The transactions a statement adds: each row moves its amount between the statement
+// account and the row's counter-account.
+export function statementOps(statement: Statement): Op[] {
+  return statement.rows.map((row) => createOp(transaction({
+    date: row.date, narration: row.description,
+    meta: { source: 'statement', statement: statement.id },
+    postings: [
+      posting(statement.source, row.amount, statement.currency),
+      posting(row.account, formatDecimal(negate(parseDecimal(row.amount))), statement.currency),
+    ],
+  })));
 }
 
-export function markSent(scope: string, id: string): Promise<void> {
-  return withLedger(async ({ db }) => {
-    await db.update(statementTable).set({ pending: SENT })
-      .where(and(inScope(scope), eq(statementTable.id, id))).run();
-  });
+// Imports a reviewed statement: its transactions go through the outbox like manual
+// entries, and are checked the same way first.
+export async function importStatement(engine: SyncEngine, statement: Statement): Promise<void> {
+  if (await isImported(statement.id)) throw new Error('This PDF is already in this ledger.');
+  await engine.submit(() => statementOps(statement));
+  await addStatement(IMPORT_SCOPE, statement);
 }
 
-export function getCursor(scope: string): Promise<number> {
-  return withLedger(async ({ db }) => {
-    const row = await db.select({ after: cursors.after }).from(cursors).where(eq(cursors.scope, scope)).get();
-    return row?.after ?? 0;
-  });
-}
-
-// Statements are looked up and written a chunk at a time. Each statement row binds
-// four values, so a chunk stays far below SQLite's bound-parameter limit.
-const PAGE_CHUNK = 100;
-
-export function applyPage(scope: string, items: Statement[], after: number): Promise<number> {
-  return withLedger(async (ledger) => {
-    return ledger.transaction(async (tx) => {
-      let conflicts = 0;
-      for (let start = 0; start < items.length; start += PAGE_CHUNK) {
-        const chunk = items.slice(start, start + PAGE_CHUNK);
-        const found = await tx.select({ id: statementTable.id, body: statementTable.body }).from(statementTable)
-          .where(and(inScope(scope), inArray(statementTable.id, chunk.map(({ id }) => id)))).all();
-        const local = new Map(found.map(({ id, body }) => [id, body]));
-        // Decide each row in page order, as one-at-a-time processing would: a new ID is
-        // inserted on first sight, and a repeated ID ends with its last outcome.
-        const added: Statement[] = [];
-        const outcome = new Map<string, typeof SENT | typeof CONFLICT>();
-        for (const statement of chunk) {
-          const existing = local.get(statement.id);
-          if (existing && !sameStatement(existing, statement)) {
-            // The server already accepted this PDF on another device. Preserve both versions.
-            outcome.set(statement.id, CONFLICT);
-            conflicts++;
-          } else {
-            outcome.set(statement.id, SENT);
-            if (!existing) {
-              local.set(statement.id, statement);
-              added.push(statement);
-            }
-          }
-        }
-        if (added.length) {
-          await tx.insert(statementTable)
-            .values(added.map((statement): typeof statementTable.$inferInsert => ({ scope, id: statement.id, body: encode(statement), pending: SENT })))
-            .run();
-        }
-        // Rows added above are already SENT, so only rows that existed before need it.
-        const existed = new Set(found.map(({ id }) => id));
-        for (const state of [SENT, CONFLICT] as const) {
-          const ids = [...outcome].filter(([id, value]) => value === state && (state === CONFLICT || existed.has(id))).map(([id]) => id);
-          if (ids.length) {
-            await tx.update(statementTable).set({ pending: state })
-              .where(and(inScope(scope), inArray(statementTable.id, ids))).run();
-          }
-        }
-      }
-      await tx.insert(cursors).values({ scope, after })
-        .onConflictDoUpdate({ target: cursors.scope, set: { after: sql`max(${cursors.after}, excluded.${sql.identifier('after')})` } }).run();
-      return conflicts;
-    });
-  });
-}
-
-export function conflictCount(scope: string): Promise<number> {
-  return withLedger(async ({ db }) => {
-    const row = await db.select({ total: count() }).from(statementTable)
-      .where(and(inScope(scope), eq(statementTable.pending, CONFLICT))).get();
-    return row?.total ?? 0;
-  });
-}
-
-export function resolveConflicts(scope: string): Promise<void> {
-  return withLedger(async (ledger) => {
-    await ledger.transaction(async (tx) => {
-      // Keep the discarded device copy in a separate local-only archive.
-      await tx.update(statementTable).set({ scope: `archive:${scope}:${Date.now()}` })
-        .where(and(inScope(scope), eq(statementTable.pending, CONFLICT))).run();
-      await tx.delete(cursors).where(eq(cursors.scope, scope)).run();
-    });
-  });
-}
-
-export function loadMode(): Promise<string | undefined> {
-  return withLedger(async ({ db }) => {
-    const row = await db.select({ value: preferences.value }).from(preferences).where(eq(preferences.key, 'mode')).get();
-    return row?.value;
-  });
-}
-
-export function saveMode(mode: LedgerMode): Promise<void> {
-  return withLedger(async ({ db }) => {
-    await db.insert(preferences).values({ key: 'mode', value: mode })
-      .onConflictDoUpdate({ target: preferences.key, set: { value: mode } }).run();
-  });
+// Statements imported before the op log (on this device or from the old sync server)
+// become create ops once. A PDF that appears in several scopes is imported once.
+// Returns how many statements could not be converted (their rows fail the checks).
+export async function migrateStatements(engine: SyncEngine): Promise<number> {
+  const done = await withLedger(async ({ db }) =>
+    (await db.select({ value: preferences.value }).from(preferences).where(eq(preferences.key, MIGRATED)).get())?.value);
+  if (done) return 0;
+  const legacy = await withLedger(async ({ db }) => db.select({ scope: statementTable.scope, body: statementTable.body })
+    .from(statementTable).where(and(sql`${statementTable.scope} NOT LIKE 'archive:%'`, ne(statementTable.scope, IMPORT_SCOPE)))
+    .orderBy(asc(rowid)).all());
+  const seen = new Set<string>();
+  let failed = 0;
+  for (const { body } of legacy) {
+    if (seen.has(body.id)) continue;
+    seen.add(body.id);
+    try {
+      await engine.submit(() => statementOps(body));
+      await withLedger(({ db }) => db.insert(statementTable).values({ scope: IMPORT_SCOPE, id: body.id, body: encode(body), pending: SENT })
+        .onConflictDoNothing().run());
+    } catch {
+      failed += 1;
+    }
+  }
+  await withLedger(({ db }) => db.insert(preferences).values({ key: MIGRATED, value: '1' })
+    .onConflictDoUpdate({ target: preferences.key, set: { value: '1' } }).run());
+  return failed;
 }
