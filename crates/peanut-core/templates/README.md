@@ -61,8 +61,10 @@ Absent message IDs, dates and bodies can be omitted or passed as `null`.
 The fingerprint uses the original Message-ID and canonical body. For an inline
 forward whose original Message-ID is missing, it uses the original sender,
 date and subject with the body. Inline clients format dates and render bodies
-differently, so copies of one alert can have different hard fingerprints. M5's
-semantic matcher handles that case. The core fingerprints the full normalized
+differently, so copies of one alert can have different hard fingerprints. The
+matcher handles that case: a second copy is committed as a draft whose
+`possible_duplicate_of` names the first, and is never merged automatically
+([OPS.md](../OPS.md) "Matcher"). The core fingerprints the full normalized
 body and bounds header and template scans to the first 64 KiB. Templates try
 the plain-text rendition first, then stripped HTML when both parts are present.
 

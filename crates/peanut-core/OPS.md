@@ -300,6 +300,105 @@ Example matcher outputs:
 {"op": "dismiss_duplicate", "target": "0190f1c3-...-c3"}
 ```
 
+## Matcher
+
+The matcher (`matcher.rs`, PLAN §7) decides how a `create` that is about to be
+committed relates to the entries already in the ledger. It runs on both arrival
+orders: when an email entry is created and when a device pushes a manual entry. It
+never hides a purchase on a guess. A merge needs exactly one candidate, and that
+candidate must meet every automatic criterion; anything less is a hint the user
+reviews.
+
+**Which creates are matched.** Only transactions. An email entry (`Source::Email`) must
+be an email-sourced draft. A device entry (`Source::Device`) must not carry an email
+(no `meta.source = "email"`, no `email-*` link) and must not already carry
+`possible_duplicate_of`. Other creates, amends and every other op are committed
+unchanged.
+
+**Candidates.** Every other active transaction that passes all hard gates:
+
+1. The dates are at most 3 days apart.
+2. Both sides have a plain posting on the same source account: the email side's first
+   posting, and the other side's single posting on that account. The two postings
+   have the same currency, are nonzero and move money in the same direction.
+3. The amounts are equal. A hold (`kind: auth_hold`) on either side allows a
+   difference of up to 25% of the hold amount instead.
+4. The candidate has one of the relations below. Reversed entries, and ids containing
+   a comma (which a hint could not name), are never candidates.
+
+The relations:
+
+| Incoming | Candidate | Relation | Merge if automatic |
+| --- | --- | --- | --- |
+| device entry | email-sourced draft that keeps no merge | `absorb` | `keep` = incoming, `absorb` = candidate |
+| email | entry not linked to an email | `keep` | `keep` = candidate, `absorb` = incoming |
+| settled email | hold linked to an email | `settle` | `keep` = hold, `absorb` = incoming |
+| email | any other entry linked to an email | `duplicate` | never |
+
+The email's `!` entry is always `absorb`; the manual entry or the hold is `keep`.
+
+**Scoring.** `score = 0.5 × amount + 0.3 × merchant + 0.2 × (1 − days/4)`, rounded to
+three decimals. `amount` is 1 when exact, and otherwise `1 − 2 × |difference| / hold
+amount` within the hold tolerance. `merchant` is 1 when a learned alias links the two
+sides (the alias for one side's `bank_merchant` names the other side's payee, or both
+sides' aliases name one payee). Otherwise it is the best similarity between either
+side's payee (or narration, when there is no payee) and `bank_merchant`.
+`similarity(a, b)` is the larger of the token Jaccard index and the trigram Jaccard
+index of the normalized texts. Trigrams are taken per token with two spaces before and
+one after, as PostgreSQL's `pg_trgm` does.
+
+**Merchant normalization** is deterministic and locale-independent:
+
+1. Lowercase (Unicode).
+2. Strip one card-processor prefix followed by `*`: `sq`, `tst`, `sp`, `pp`, `paypal`,
+   `iz`, `izettle`, `zettle`, `sumup` or `pos`. `SQ *BLUE BOTTLE` reads `blue bottle`.
+3. Delete apostrophes (`'`, `’`): `McDonald's` reads `mcdonalds`.
+4. Turn every other character that is not a letter or digit into a space, and split
+   into tokens.
+5. Drop reference tokens (four or more characters containing a digit, such as store
+   numbers) and noise tokens: `the`, `pte`, `ltd`, `inc`, `llc`, `co`, `corp`, `plc`,
+   `www`, `com`, `net`, `sg`, `sgp`, `singapore`, `us`, `usa`. If that drops every token,
+   keep them all.
+6. Join the tokens with single spaces.
+
+**Automatic.** A candidate is automatic when it carries no `possible_duplicate_of` of
+its own, the dates are at most 1 day apart, and:
+
+- `keep` or `absorb`: the amounts are exact and the merchants match (through an alias,
+  or similarity ≥ `merchant_threshold`, 0.6).
+- `settle`: a learned alias links the merchants, and either the amounts are exact or the
+  hold is a draft. A confirmed hold's amount is final.
+- `duplicate`: never. Copies of an alert are not merged into each other, because the
+  merge would confirm an entry nobody has reviewed.
+
+A non-automatic candidate is listed when its score is at least `hint_threshold` (0.6).
+A `duplicate` candidate is listed only when the dates are at most 1 day apart and the
+merchants match.
+
+**Outcome.**
+
+- No candidate: `create`. The op is committed as submitted.
+- Exactly one candidate, which is automatic, and `auto_merge` is on: `merge`. The op is
+  committed as submitted, then `{"op": "merge", "keep", "absorb", "auto": true}` as a
+  separate op. The core marks `keep` with `auto_merged: "true"`.
+- Anything else: `create_with_hint`. The entry is committed as a draft (`!`) whose
+  `possible_duplicate_of` lists up to 10 candidate ids, best score first, ties by id.
+  A confirmed manual entry becomes a draft: the review the hint asks for is the user's
+  confirmation. Two identical coffees on one day are two candidates, so they are only
+  hinted. A second copy of an alert, such as a manual forward of an alert that was also
+  auto-forwarded, is hinted with the first.
+
+If the ledger rejects the merge (a balance assertion, for example), the entry is
+committed with the hint instead, and `merge_rejected` says why.
+
+In the Durable Object, the create and the merge are committed in one transaction, the
+create first, so whichever of the two arrives second triggers the merge. The merge op
+is authored by `system`. On a device push, the acknowledgment's `annotated_body` is the
+create as stored: the submitted body, or the hinted draft. An automatic merge is
+reported next to it as `auto_merge: {op_id, seq, body}`, and pull returns both ops in
+`seq` order. Each automatic merge is listed in `GET /v1/activity` with the `unmerge`
+that undoes it.
+
 ## WASM functions
 
 Inputs and outputs follow CONTRACTS C1. `ops` is the committed history in `seq` order.
@@ -334,6 +433,27 @@ Inputs and outputs follow CONTRACTS C1. `ops` is the committed history in `seq` 
   `merchant_aliases` when `alias` is an object and delete the pattern when it is `null`.
   When merges in effect learned the same pattern, the latest wins, so an unmerge can
   restore an earlier alias.
+
+`ledger.apply` `{ ops, op, match }` runs the matcher (see "Matcher") on `op` and commits
+the outcome. `match` is
+`{"source": "email" | "device", "settings": {"auto_merge", "merchant_threshold", "hint_threshold"}, "merchant_aliases": [{"pattern", "payee", "account"}], "merge_op_id"}`.
+Only `source` is required. Settings default to `true`, 0.6 and 0.6, and without
+`merge_op_id` a merge outcome becomes a hint. The output is the applied op's output
+(with `body` rewritten for a hint), plus:
+
+```json
+{
+  "match": {"outcome": "merge", "keep": "manual-1", "absorb": "email-1",
+            "candidates": [{"id": "email-1", "relation": "absorb", "score": 1.0, "exact_amount": true,
+                            "days": 0, "merchant": 1.0, "via_alias": false, "auto": true}]},
+  "merge": {"op_id": "merge-1", "body": {"op": "merge", "keep": "manual-1", "absorb": "email-1", "auto": true},
+            "directives": ["..."], "postings": ["..."], "status_changes": ["..."], "alias_changes": ["..."]}
+}
+```
+
+`match.outcome` is `create`, `merge` (with `keep` and `absorb`) or `create_with_hint`
+(with `possible_duplicate_of`). `merge` is present only when the merge was committed:
+store it as the next op, after the applied op.
 
 `meta`, `links` and `tags` in directive rows are JSON strings, or `null` when empty.
 `flag` is `"*"` or `"!"` for transactions, `"*"` for reversals and `null` otherwise.
