@@ -395,3 +395,32 @@ fn snapshot(conn: &Connection) -> Result<Snapshot> {
     }
     Ok(Snapshot { ledger, pending })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_entries_follow_the_op_log_reversal_rule() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&temp.path().join("ledger.db")).unwrap();
+        let mut add = |entry: Value| store.add(serde_json::from_value(entry).unwrap(), None);
+        for account in ["Assets:Cash", "Expenses:Food"] {
+            add(json!({"type": "open", "date": "2026-01-01", "account": account})).unwrap();
+        }
+        let draft = add(json!({
+            "type": "transaction", "date": "2026-01-02", "flag": "!", "narration": "Lunch",
+            "postings": [
+                {"account": "Assets:Cash", "units": {"number": "-5", "currency": "USD"}},
+                {"account": "Expenses:Food", "units": {"number": "5", "currency": "USD"}},
+            ],
+        }))
+        .unwrap();
+        let error =
+            add(json!({"type": "reverse", "date": "2026-01-03", "target": draft})).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("cannot be reversed"),
+            "{error:#}"
+        );
+    }
+}

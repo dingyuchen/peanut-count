@@ -1,13 +1,16 @@
 //! Random op sequences: whatever the core accepts must stay exportable, replay
-//! identically from its canonical bodies, and undo merges exactly.
+//! identically from its canonical bodies, and undo merges exactly. Balance assertions
+//! and closed accounts make ledger rules reject some otherwise allowed ops.
 
 use chrono::{Days, NaiveDate};
 use proptest::{prelude::*, strategy::ValueTree};
 use serde_json::{Value, json};
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::{
     ledger::{Entry, Flag},
-    ops::{ErrorCode, LedgerState, Op, Status},
+    ops::{ErrorCode, LearnedAlias, LedgerState, MergeInfo, Op, Status},
     test_support::bean_check,
 };
 
@@ -67,14 +70,26 @@ enum Action {
         period: usize,
         cents: u32,
     },
+    /// Asserts the card balance at `day`: the true balance when `exact`, else off by `skew`.
+    Balance {
+        day: u64,
+        exact: bool,
+        skew: u32,
+    },
+    Close {
+        day: u64,
+        account: usize,
+    },
 }
 
 fn pick() -> impl Strategy<Value = Pick> {
     (prop::bool::weighted(0.8), any::<usize>()).prop_map(|(smart, index)| Pick { smart, index })
 }
 
-fn action() -> impl Strategy<Value = Action> {
-    prop_oneof![
+/// With `rules`, actions also assert balances and close accounts. They pin the ledger and
+/// make later merges rare, so sequences without them keep exercising merge and unmerge.
+fn action(rules: bool) -> BoxedStrategy<Action> {
+    let ops = prop_oneof![
         6 => (
             0..40_u64, any::<bool>(), 1..200_000_u32, 0..COUNTERS.len(), any::<bool>(),
             prop::bool::weighted(0.3), 0..MERCHANTS.len(), any::<u8>(),
@@ -95,7 +110,22 @@ fn action() -> impl Strategy<Value = Action> {
         1 => (pick(), 0..10_u64).prop_map(|(target, days)| Action::Reverse { target, days }),
         1 => (0..40_u64, 0..2_usize, 0..PERIODS.len(), 1..100_000_u32)
             .prop_map(|(day, account, period, cents)| Action::Budget { day, account, period, cents }),
+    ];
+    if !rules {
+        return ops.boxed();
+    }
+    prop_oneof![
+        17 => ops,
+        2 => (0..60_u64, prop::bool::weighted(0.8), 1..1_000_u32)
+            .prop_map(|(day, exact, skew)| Action::Balance { day, exact, skew }),
+        1 => (20..70_u64, 0..COUNTERS.len())
+            .prop_map(|(day, account)| Action::Close { day, account }),
     ]
+    .boxed()
+}
+
+fn sequence(len: std::ops::Range<usize>) -> impl Strategy<Value = Vec<Action>> {
+    any::<bool>().prop_flat_map(move |rules| prop::collection::vec(action(rules), len.clone()))
 }
 
 fn date(day: u64) -> String {
@@ -105,6 +135,42 @@ fn date(day: u64) -> String {
 
 fn money(cents: u32) -> String {
     format!("{}.{:02}", cents / 100, cents % 100)
+}
+
+/// Signed cents of a two-decimal (or shorter) amount such as `-4.5`.
+fn cents_of(number: &str) -> i64 {
+    let (sign, digits) = number
+        .strip_prefix('-')
+        .map_or((1, number), |rest| (-1, rest));
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    let fraction = format!("{fraction:0<2}");
+    assert_eq!(fraction.len(), 2, "{number}");
+    sign * (whole.parse::<i64>().unwrap() * 100 + fraction.parse::<i64>().unwrap())
+}
+
+fn signed_money(cents: i64) -> String {
+    let sign = if cents < 0 { "-" } else { "" };
+    let cents = cents.unsigned_abs();
+    format!("{sign}{}.{:02}", cents / 100, cents % 100)
+}
+
+type Snapshot = (
+    String,
+    Vec<(String, Entry, Status)>,
+    BTreeMap<String, LearnedAlias>,
+    Vec<MergeInfo>,
+);
+
+fn snapshot(state: &LedgerState) -> Snapshot {
+    (
+        state.ledger().unwrap().export(),
+        state
+            .directives()
+            .map(|(id, entry, status)| (id.to_owned(), entry.clone(), status))
+            .collect(),
+        state.learned_aliases(),
+        state.merges(),
+    )
 }
 
 fn postings(cents: u32, counter: usize) -> Value {
@@ -121,6 +187,12 @@ struct World {
     history: Vec<(String, Op)>,
     next: usize,
     accepted: usize,
+    /// Accepted unmerges checked against a replay without their merge.
+    unmerges_checked: usize,
+    /// Op kinds the op rules allowed but a ledger rule rejected.
+    ledger_rejections: BTreeSet<&'static str>,
+    /// Entry types of accepted creates.
+    created: BTreeSet<&'static str>,
 }
 
 impl World {
@@ -130,6 +202,9 @@ impl World {
             history: Vec::new(),
             next: 0,
             accepted: 0,
+            unmerges_checked: 0,
+            ledger_rejections: BTreeSet::new(),
+            created: BTreeSet::new(),
         };
         for account in ["Liabilities:Card", "Assets:Bank"]
             .into_iter()
@@ -188,6 +263,12 @@ impl World {
                         .collect();
                     assert_eq!(after, before.1);
                 }
+                if let Op::Unmerge { merge_op } = &op {
+                    self.check_unmerge(merge_op);
+                }
+                if let Op::Create { entry } = &op {
+                    self.created.insert(entry_type(entry));
+                }
                 self.history.push((id, committed.op));
                 self.accepted += 1;
                 true
@@ -197,11 +278,68 @@ impl World {
                     error.code,
                     ErrorCode::Invariant | ErrorCode::StaleTarget | ErrorCode::Merged
                 ));
+                if self.state.clone().apply(&id, op.clone()).is_ok() {
+                    self.ledger_rejections.insert(op.kind());
+                }
                 assert_eq!(self.state.ledger().unwrap().export(), before.0);
                 assert_eq!(self.directives(), before.1);
                 false
             }
         }
+    }
+
+    /// After an accepted unmerge, the state is what the history would reach without
+    /// any undone merge or its unmerge, and every op of that history is still accepted.
+    /// Undone merges as a whole, not only this one: a merge made after it may depend on
+    /// it (a draft that absorbed a hold can itself be absorbed), and was undone first.
+    fn check_unmerge(&mut self, merge_op: &str) {
+        let in_effect: BTreeSet<_> = self
+            .state
+            .merges()
+            .into_iter()
+            .map(|merge| merge.merge_op)
+            .collect();
+        let undone = |id: &str| id == merge_op || !in_effect.contains(id);
+        let mut replayed = LedgerState::default();
+        for (id, op) in &self.history {
+            let skip = match op {
+                Op::Merge { .. } => undone(id),
+                Op::Unmerge { merge_op } => undone(merge_op),
+                _ => false,
+            };
+            if skip {
+                continue;
+            }
+            if let Err(error) = replayed.commit(id, op.clone()) {
+                panic!("without undone merges, {id} is rejected: {error}");
+            }
+        }
+        assert_eq!(
+            snapshot(&replayed),
+            snapshot(&self.state),
+            "unmerge of {merge_op}"
+        );
+        self.unmerges_checked += 1;
+    }
+
+    /// The card balance from transactions dated before `day`.
+    fn card_balance(&self, day: u64) -> i64 {
+        let before = date(day);
+        let transactions = self
+            .state
+            .ledger()
+            .unwrap()
+            .report("transactions", Some("Liabilities:Card"))
+            .unwrap();
+        transactions
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|transaction| transaction["date"].as_str().unwrap() < before.as_str())
+            .flat_map(|transaction| transaction["postings"].as_array().unwrap())
+            .filter(|posting| posting["account"] == "Liabilities:Card")
+            .map(|posting| cents_of(posting["units"]["number"].as_str().unwrap()))
+            .sum()
     }
 
     fn act(&mut self, action: &Action) {
@@ -294,7 +432,10 @@ impl World {
                 json!({"op": "merge", "keep": keep, "absorb": absorb, "auto": auto})
             }
             Action::Unmerge(pick) => {
-                let merges = self.state.merges();
+                let mut merges = self.state.merges();
+                if merges.iter().any(|merge| merge.undoable) {
+                    merges.retain(|merge| merge.undoable);
+                }
                 let merge_op = if pick.smart && !merges.is_empty() {
                     merges[pick.index % merges.len()].merge_op.clone()
                 } else {
@@ -328,8 +469,38 @@ impl World {
                 "period": PERIODS[*period],
                 "amount": {"number": money(*cents), "currency": "SGD"},
             }}),
+            Action::Balance { day, exact, skew } => {
+                let mut cents = self.card_balance(*day);
+                if !exact {
+                    cents += i64::from(*skew);
+                }
+                json!({"op": "create", "entry": {
+                    "type": "balance", "date": date(*day), "account": "Liabilities:Card",
+                    "amount": {"number": signed_money(cents), "currency": "SGD"},
+                }})
+            }
+            Action::Close { day, account } => json!({"op": "create", "entry": {
+                "type": "close", "date": date(*day), "account": COUNTERS[*account],
+            }}),
         };
         self.commit(body);
+    }
+}
+
+fn entry_type(entry: &Entry) -> &'static str {
+    match serde_json::to_value(entry).unwrap()["type"]
+        .as_str()
+        .unwrap()
+    {
+        "open" => "open",
+        "close" => "close",
+        "commodity" => "commodity",
+        "transaction" => "transaction",
+        "balance" => "balance",
+        "price" => "price",
+        "reverse" => "reverse",
+        "budget" => "budget",
+        other => panic!("unknown entry type {other}"),
     }
 }
 
@@ -369,7 +540,7 @@ proptest! {
 
     #[test]
     fn accepted_op_sequences_stay_exportable_and_replay_exactly(
-        actions in prop::collection::vec(action(), 1..60),
+        actions in sequence(1..60),
     ) {
         run(&actions);
     }
@@ -381,7 +552,7 @@ proptest! {
     #[test]
     #[ignore = "requires the upstream bean-check command on PATH"]
     fn beancount_accepts_random_op_sequences(
-        actions in prop::collection::vec(action(), 1..60),
+        actions in sequence(1..60),
     ) {
         let world = run(&actions);
         let export = world.state.ledger().unwrap().export();
@@ -389,22 +560,32 @@ proptest! {
     }
 }
 
-/// Guards against a generator that only produces rejections.
+/// Guards against a generator that only produces rejections or misses a code path.
 #[test]
 fn generated_sequences_exercise_every_op_kind() {
     let mut runner = proptest::test_runner::TestRunner::deterministic();
-    let mut kinds = std::collections::BTreeSet::new();
+    let mut kinds = BTreeSet::new();
+    let mut created = BTreeSet::new();
+    let mut ledger_rejections = BTreeSet::new();
+    let mut unmerges_checked = 0;
     for _ in 0..64 {
-        let actions = prop::collection::vec(action(), 40..60)
-            .new_tree(&mut runner)
-            .unwrap()
-            .current();
+        let actions = sequence(40..60).new_tree(&mut runner).unwrap().current();
         let world = run(&actions);
         assert!(world.accepted > 5);
         for (_, op) in &world.history {
             kinds.insert(op.kind());
         }
+        created.extend(world.created);
+        ledger_rejections.extend(world.ledger_rejections);
+        unmerges_checked += world.unmerges_checked;
     }
+    assert!(created.is_superset(&BTreeSet::from(["balance", "budget", "close", "reverse"])));
+    // A balance assertion or closed account blocks ops the op rules allow, atomically.
+    assert!(ledger_rejections.is_superset(&BTreeSet::from(["amend", "unmerge", "void"])));
+    assert!(
+        unmerges_checked >= 30,
+        "{unmerges_checked} unmerges checked"
+    );
     assert_eq!(
         kinds.into_iter().collect::<Vec<_>>(),
         [

@@ -103,7 +103,10 @@ next budget, as in Fava.
 
 Adds a directive. A `reverse` entry's target must be an active confirmed (`*`)
 transaction that is not a reversal and has not been reversed. Drafts are voided or
-amended, not reversed. The canonical body holds the booked entry: sales name their lots.
+amended, not reversed. A confirmed (`*`) transaction cannot carry
+`possible_duplicate_of`: creating one fails with `invariant`. Both rules are ledger
+rules too, so every path that builds a ledger applies them, including the CLI and
+libSQL store. The canonical body holds the booked entry: sales name their lots.
 
 ### `amend`
 
@@ -111,10 +114,17 @@ amended, not reversed. The canonical body holds the booked entry: sales name the
 {"op": "amend", "target": "<directive id>", "entry": {"type": "transaction", "flag": "*", "...": "..."}}
 ```
 
-Replaces a draft (`!`) transaction with `entry`, which must be a transaction (otherwise
-`schema`). Everything may change: date, payee, narration, tags, links, metadata,
-postings and flag. `flag: "*"` confirms the entry, after which it is immutable. The
-canonical body holds the booked replacement.
+Replaces a draft (`!`) transaction or a budget with `entry`. `entry` must be a
+transaction or a budget (otherwise `schema`) of the same type as the target (otherwise
+`invariant`). Everything may change: for a transaction the date, payee, narration,
+tags, links, metadata, postings and flag. `flag: "*"` confirms the entry, after which
+it is immutable. Confirming resolves the review, so it also removes
+`possible_duplicate_of` from the entry. The canonical body holds the booked
+replacement, without that key.
+
+Budgets have no flag, so they stay amendable and voidable: a budget with a typo can
+be corrected or removed. This extends PLAN §4.2, which allows amend and void on
+drafts only.
 
 ### `void`
 
@@ -122,8 +132,8 @@ canonical body holds the booked replacement.
 {"op": "void", "target": "<directive id>"}
 ```
 
-Marks a draft (`!`) transaction `voided`. Voided directives stay in the log but leave
-balances, budgets, reports and export.
+Marks a draft (`!`) transaction or a budget `voided`. Voided directives stay in the
+log but leave balances, budgets, reports and export.
 
 ### `merge`
 
@@ -133,12 +143,19 @@ balances, budgets, reports and export.
 ```
 
 `absorb` must be an active draft (`!`) transaction with `meta.source = "email"`.
-`keep` must be a different active transaction with either flag. `auto` defaults to
+`keep` must be a different active transaction with either flag that has not been
+reversed. Merging into a reversed entry would hide the absorbed charge behind a net
+zero, so it fails with `invariant`. `auto` defaults to
 `false` and is omitted from canonical JSON when false. The matcher sets it on automatic
 merges. Effects:
 
 1. `absorb` becomes `merged` and leaves the ledger like a voided entry.
-2. `keep` becomes confirmed (`*`).
+2. `keep` becomes confirmed (`*`), unless `absorb` is a hold
+   (`absorb.meta.kind = "auth_hold"`). Then `keep`'s flag is unchanged and step 3
+   gives it `kind: auth_hold`: a draft `keep` becomes a draft hold, which the settled
+   alert later merges into (step 5) and confirms. A `*` `keep` becomes a confirmed
+   hold, whose amount is final. A draft hold is email-sourced, so a later merge may
+   absorb it too. Such chained merges unwind latest first, like stacked ones.
 3. `keep.meta` loses `possible_duplicate_of`, then takes every key of `absorb.meta`
    except `possible_duplicate_of` and `auto_merged`. Absorbed values win on conflicts.
    With `auto: true`, `keep.meta.auto_merged` is set to `"true"`.
@@ -216,9 +233,14 @@ last on the resulting ledger and fail with `invariant`.
 | --- | --- | --- | --- | --- | --- |
 | missing | `stale_target` | `stale_target` | `stale_target` | `stale_target` | `stale_target` |
 | voided or merged | `merged` | `merged` | `merged` | `merged` | `merged` |
-| `*` transaction | `invariant` | `invariant` | ok | `invariant` | ok, once |
+| `*` transaction | `invariant` | `invariant` | ok | `invariant` | ok |
+| `*` transaction that was reversed | `invariant` | `invariant` | `invariant` | `invariant` | `invariant` |
 | `!` transaction | ok | ok with `possible_duplicate_of`, else `invariant` | ok | ok if `meta.source = "email"`, else `invariant` | `invariant` |
-| other directive (open, budget, reversal, ...) | `invariant` | `invariant` | `invariant` | `invariant` | `invariant` |
+| budget | ok (`amend` with a budget) | `invariant` | `invariant` | `invariant` | `invariant` |
+| other directive (open, close, balance, price, reversal, ...) | `invariant` | `invariant` | `invariant` | `invariant` | `invariant` |
+
+This table extends PLAN §4.2 in two places: budgets accept `amend` and `void`, and a
+reversed transaction cannot be the `keep` of a merge.
 
 | `unmerge` of | Result |
 | --- | --- |
@@ -248,10 +270,10 @@ The core gives these keys meaning. All values are strings.
 | Key | Set by | Meaning |
 | --- | --- | --- |
 | `source` | ingester | `"email"` marks an email-sourced entry, the only kind `merge` can absorb. Other values are free. |
-| `kind` | ingester | Email notification kind: `purchase`, `refund`, `transfer`, `auth_hold` or `reversal`. `auth_hold` on `keep` makes a merge hold→settled. |
+| `kind` | ingester | Email notification kind: `purchase`, `refund`, `transfer`, `auth_hold` or `reversal`. `auth_hold` on `keep` makes a merge hold→settled. `auth_hold` on `absorb` leaves `keep`'s flag unchanged and makes `keep` a hold. |
 | `bank_merchant` | ingester | The bank's merchant text. It is the pattern of the alias a merge learns. |
 | `email_fingerprint`, `card_last4`, `extractor_id`, `confidence` | ingester | Email provenance, copied onto `keep` by a merge. |
-| `possible_duplicate_of` | matcher | On a draft: the directive id it may duplicate, or several ids separated by commas. Cleared by `dismiss_duplicate`. A merge removes it from `keep` and never copies it from `absorb`. |
+| `possible_duplicate_of` | matcher | On a draft: the directive id it may duplicate, or several ids separated by commas. Cleared by `dismiss_duplicate` and by an `amend` that confirms the entry. A merge removes it from `keep` and never copies it from `absorb`. A confirmed transaction never carries it. |
 | `auto_merged` | core | `"true"` on `keep` after a merge with `auto: true`. |
 
 Email-sourced transactions are drafts (`!`), list the source (card or bank) posting
@@ -292,6 +314,9 @@ Inputs and outputs follow CONTRACTS C1. `ops` is the committed history in `seq` 
 - `status_changes`: `void` gives `voided`, `merge` gives the absorbed entry `merged`,
   and `unmerge` gives it back `active`. Apply them as
   `UPDATE directives SET status = ? WHERE id = ?`. Rows keep their last content.
+  Postings of non-active directives remain. Every aggregate over `postings`
+  (balances, budget spend) must join `directives` and filter
+  `directives.status = 'active'`.
 - `alias_changes`: patterns whose effective learned alias changed. Upsert
   `merchant_aliases` when `alias` is an object and delete the pattern when it is `null`.
   When merges in effect learned the same pattern, the latest wins, so an unmerge can

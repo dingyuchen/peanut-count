@@ -4,7 +4,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    fmt,
+    fmt, mem,
 };
 
 use serde::{Deserialize, Serialize};
@@ -237,6 +237,8 @@ struct Directive {
     /// Identifies the entry's content and reversal state. Any change takes a fresh value,
     /// and unmerge restores the pre-merge value along with the pre-merge content.
     version: u64,
+    /// A reversal targets this transaction. Reversals are permanent.
+    reversed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -335,11 +337,27 @@ impl LedgerState {
         let kind = op.kind();
         let effect = match op {
             Op::Create { entry } => self.create(op_id, entry)?,
-            Op::Amend { target, entry } => {
-                if !matches!(entry, Entry::Transaction { .. }) {
-                    return Err(OpError::schema("amend entry must be a transaction"));
+            Op::Amend { target, mut entry } => {
+                if !matches!(entry, Entry::Transaction { .. } | Entry::Budget { .. }) {
+                    return Err(OpError::schema(
+                        "amend entry must be a transaction or a budget",
+                    ));
                 }
-                self.draft(&target, "target")?;
+                let directive = self.editable(&target, "target")?;
+                if mem::discriminant(&directive.entry) != mem::discriminant(&entry) {
+                    return Err(OpError::invariant(format!(
+                        "amend of {target} must keep its entry type"
+                    )));
+                }
+                // Confirming resolves the review, so a duplicate hint cannot stay.
+                if let Entry::Transaction {
+                    flag: Flag::Cleared,
+                    meta,
+                    ..
+                } = &mut entry
+                {
+                    meta.remove(META_POSSIBLE_DUPLICATE_OF);
+                }
                 let version = self.tick();
                 let directive = self.directive_mut(&target)?;
                 directive.entry = entry;
@@ -350,7 +368,7 @@ impl LedgerState {
                 }
             }
             Op::Void { target } => {
-                self.draft(&target, "target")?;
+                self.editable(&target, "target")?;
                 let version = self.tick();
                 let directive = self.directive_mut(&target)?;
                 directive.status = Status::Voided;
@@ -494,7 +512,24 @@ impl LedgerState {
         }
     }
 
-    /// An active `!` transaction: the only kind of entry that may be edited.
+    /// An active `!` transaction or budget: what `amend` and `void` may change.
+    fn editable(&self, id: &str, role: &str) -> Result<&Directive, OpError> {
+        let directive = self.active(id, role)?;
+        match directive.entry {
+            Entry::Transaction {
+                flag: Flag::Draft, ..
+            }
+            | Entry::Budget { .. } => Ok(directive),
+            Entry::Transaction { .. } => Err(OpError::invariant(format!(
+                "{role} {id} is confirmed; correct it with a reversal"
+            ))),
+            _ => Err(OpError::invariant(format!(
+                "{role} {id} is not a draft transaction or a budget"
+            ))),
+        }
+    }
+
+    /// An active `!` transaction.
     fn draft(&self, id: &str, role: &str) -> Result<&Directive, OpError> {
         let directive = self.transaction(id, role)?;
         match directive.entry {
@@ -514,6 +549,14 @@ impl LedgerState {
                 Entry::Transaction {
                     flag: Flag::Cleared,
                     ..
+                } if directive.reversed => {
+                    return Err(OpError::invariant(format!(
+                        "transaction {target} was already reversed"
+                    )));
+                }
+                Entry::Transaction {
+                    flag: Flag::Cleared,
+                    ..
                 } => {}
                 Entry::Transaction { .. } => {
                     return Err(OpError::invariant(format!(
@@ -530,7 +573,9 @@ impl LedgerState {
                 }
             }
             let version = self.tick();
-            self.directive_mut(target)?.version = version;
+            let directive = self.directive_mut(target)?;
+            directive.version = version;
+            directive.reversed = true;
         }
         let version = self.tick();
         self.order.push(op_id.to_owned());
@@ -540,6 +585,7 @@ impl LedgerState {
                 entry,
                 status: Status::Active,
                 version,
+                reversed: false,
             },
         );
         Ok(Effect {
@@ -561,6 +607,10 @@ impl LedgerState {
             )));
         }
         let kept = self.transaction(&keep, "keep")?;
+        // Merging into a reversed entry would hide the absorbed charge behind a net zero.
+        if kept.reversed {
+            return Err(OpError::invariant(format!("keep {keep} was reversed")));
+        }
         let absorbed = self.draft(&absorb, "absorb")?;
         if meta(&absorbed.entry).get(META_SOURCE).map(String::as_str) != Some(SOURCE_EMAIL) {
             return Err(OpError::invariant(format!(
@@ -674,8 +724,8 @@ fn meta(entry: &Entry) -> &BTreeMap<String, String> {
     }
 }
 
-/// `keep` after absorbing an email entry: `*`, with the email's metadata and links.
-/// A hold (`kind: auth_hold`) also takes the settled amount.
+/// `keep` after absorbing an email entry: with the email's metadata and links, and `*`
+/// unless the email is a hold. A hold `keep` (`kind: auth_hold`) takes the absorbed amount.
 fn merged_keep(id: &str, keep: &Entry, absorb: &Entry, auto: bool) -> Result<Entry, OpError> {
     let mut entry = keep.clone();
     let (
@@ -696,8 +746,10 @@ fn merged_keep(id: &str, keep: &Entry, absorb: &Entry, auto: bool) -> Result<Ent
     else {
         return Err(OpError::invariant("only transactions can be merged"));
     };
-    let hold = meta.get(META_KIND).map(String::as_str) == Some(KIND_AUTH_HOLD);
-    if hold {
+    let is_hold = |meta: &BTreeMap<String, String>| {
+        meta.get(META_KIND).map(String::as_str) == Some(KIND_AUTH_HOLD)
+    };
+    if is_hold(meta) {
         let settled = settled_postings(postings, absorb_postings)?;
         if flag.is_cleared() && settled != *postings {
             return Err(OpError::invariant(format!(
@@ -708,6 +760,7 @@ fn merged_keep(id: &str, keep: &Entry, absorb: &Entry, auto: bool) -> Result<Ent
         meta.remove(META_KIND);
     }
     meta.remove(META_POSSIBLE_DUPLICATE_OF);
+    // Absorbed values win, so absorbing a hold makes `keep` a hold (`kind: auth_hold`).
     for (key, value) in absorb_meta {
         if key != META_POSSIBLE_DUPLICATE_OF && key != META_AUTO_MERGED {
             meta.insert(key.clone(), value.clone());
@@ -721,7 +774,11 @@ fn merged_keep(id: &str, keep: &Entry, absorb: &Entry, auto: bool) -> Result<Ent
             links.push(link.clone());
         }
     }
-    *flag = Flag::Cleared;
+    // An absorbed hold leaves the flag alone: a draft stays a draft hold until the
+    // settled alert is merged in and confirms the final amount.
+    if !is_hold(absorb_meta) {
+        *flag = Flag::Cleared;
+    }
     Ok(entry)
 }
 

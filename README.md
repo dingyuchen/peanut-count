@@ -126,7 +126,10 @@ Transactions can also include a `payee`, a `flag` (`*`, the default, or `!`
 for a draft), `tags`, `links`, and string `meta` values. Tags and links use
 letters, digits, `-`, `_`, `/` and `.`. Metadata keys start with a lowercase
 letter and have at least two characters. Budgets export as Fava
-`custom "budget"` directives. A reversal uses opposite postings
+`custom "budget"` directives. Only confirmed (`*`) transactions can be
+reversed, each once, and a confirmed transaction cannot carry
+`possible_duplicate_of` metadata. The CLI cannot yet edit or void a `!`
+draft. A reversal uses opposite postings
 and the same lots. Reversing a purchase requires enough units in that lot.
 The supported investment workflow covers long lots acquired at a positive
 cost and sold in the cost currency. Beancount plugins, lot transfers, short

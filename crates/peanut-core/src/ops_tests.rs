@@ -60,6 +60,13 @@ fn email(amount: &str, fingerprint: &str, kind: &str) -> Value {
     )
 }
 
+fn budget(account: &str, number: &str) -> Value {
+    json!({
+        "type": "budget", "date": "2026-01-01", "account": account,
+        "period": "monthly", "amount": {"number": number, "currency": "SGD"},
+    })
+}
+
 fn unmerge(merge_op: &str) -> Value {
     json!({ "op": "unmerge", "merge_op": merge_op })
 }
@@ -111,6 +118,7 @@ fn fixture_ops() -> Vec<(&'static str, Value)> {
             "reversal",
             create(json!({"type": "reverse", "date": "2026-01-06", "target": "reversed"})),
         ),
+        ("budget", create(budget("Expenses:Coffee", "80"))),
     ]);
     ops
 }
@@ -153,7 +161,7 @@ fn outcome(state: &mut LedgerState, id: &str, body: Value) -> &'static str {
 
 #[test]
 fn every_op_accepts_exactly_its_allowed_targets() {
-    const TARGETS: [&str; 11] = [
+    const TARGETS: [&str; 12] = [
         "missing",
         "confirmed",
         "draft",
@@ -165,20 +173,22 @@ fn every_op_accepts_exactly_its_allowed_targets() {
         "reversal",
         "reversed",
         "keeper",
+        "budget",
     ];
     const OK: &str = "ok";
     const STALE: &str = "stale_target";
     const INV: &str = "invariant";
     const GONE: &str = "merged";
+    // `reversed` is a `*` transaction with a reversal; `keeper` is the `*` keep of a merge.
     #[rustfmt::skip]
-    let table: [(&str, [&str; 11]); 6] = [
-        //               missing confirmed draft email hinted voided merged open reversal reversed keeper
-        ("amend",        [STALE, INV, OK,  OK,  OK,  GONE, GONE, INV, INV, INV, INV]),
-        ("void",         [STALE, INV, OK,  OK,  OK,  GONE, GONE, INV, INV, INV, INV]),
-        ("dismiss",      [STALE, INV, INV, INV, OK,  GONE, GONE, INV, INV, INV, INV]),
-        ("merge-keep",   [STALE, OK,  OK,  OK,  OK,  GONE, GONE, INV, INV, OK,  OK]),
-        ("merge-absorb", [STALE, INV, INV, OK,  INV, GONE, GONE, INV, INV, INV, INV]),
-        ("reverse",      [STALE, OK,  INV, INV, INV, GONE, GONE, INV, INV, INV, OK]),
+    let table: [(&str, [&str; 12]); 6] = [
+        //               missing confirmed draft email hinted voided merged open reversal reversed keeper budget
+        ("amend",        [STALE, INV, OK,  OK,  OK,  GONE, GONE, INV, INV, INV, INV, OK]),
+        ("void",         [STALE, INV, OK,  OK,  OK,  GONE, GONE, INV, INV, INV, INV, OK]),
+        ("dismiss",      [STALE, INV, INV, INV, OK,  GONE, GONE, INV, INV, INV, INV, INV]),
+        ("merge-keep",   [STALE, OK,  OK,  OK,  OK,  GONE, GONE, INV, INV, INV, OK,  INV]),
+        ("merge-absorb", [STALE, INV, INV, OK,  INV, GONE, GONE, INV, INV, INV, INV, INV]),
+        ("reverse",      [STALE, OK,  INV, INV, INV, GONE, GONE, INV, INV, INV, OK,  INV]),
     ];
     let fixture = state(&fixture_ops());
     let mut failures = Vec::new();
@@ -186,6 +196,9 @@ fn every_op_accepts_exactly_its_allowed_targets() {
         for (target, expected) in TARGETS.into_iter().zip(expected) {
             let mut state = fixture.clone();
             let body = match kind {
+                "amend" if target == "budget" => json!({
+                    "op": "amend", "target": target, "entry": budget("Expenses:Coffee", "90")
+                }),
                 "amend" => json!({
                     "op": "amend", "target": target, "entry": manual("!", "5.00", json!({}))
                 }),
@@ -944,4 +957,201 @@ fn every_new_directive_and_op_exports_validly() {
 fn beancount_accepts_every_new_directive_and_op() {
     let ledger = syntax_ledger().ledger().unwrap();
     bean_check(&ledger.export()).unwrap();
+}
+
+// Review findings (REVIEW-m2-ops.md).
+
+#[test]
+fn merge_into_a_reversed_keep_is_rejected() {
+    let mut ops = base();
+    ops.extend([
+        ("coffee", create(manual("*", "4.50", json!({})))),
+        (
+            "undo",
+            create(json!({"type": "reverse", "date": "2026-01-06", "target": "coffee"})),
+        ),
+        ("email", create(email("4.50", "e1", "purchase"))),
+    ]);
+    let mut state = state(&ops);
+    let merge = json!({"op": "merge", "keep": "coffee", "absorb": "email"});
+    assert_eq!(outcome(&mut state, "merge", merge), "invariant");
+    // The real charge from the email stays on the card.
+    assert_eq!(
+        state
+            .ledger()
+            .unwrap()
+            .report("balances", Some("Liabilities"))
+            .unwrap(),
+        json!([{"account": "Liabilities:Card", "currency": "SGD", "number": "-4.5"}]),
+    );
+    // The op rules alone refuse a second reversal, before any ledger build.
+    let again = create(json!({"type": "reverse", "date": "2026-01-07", "target": "coffee"}));
+    let error = state.clone().apply("undo-2", op(again)).unwrap_err();
+    assert_eq!(error.code, ErrorCode::Invariant);
+    assert!(error.message.contains("already reversed"), "{error}");
+}
+
+#[test]
+fn settle_after_a_hold_was_absorbed() {
+    for first_keep in [
+        manual("!", "50.00", json!({})),
+        email("50.00", "h0", "auth_hold"),
+    ] {
+        let mut ops = base();
+        ops.extend([
+            ("keep", create(first_keep)),
+            ("hold", create(email("55.00", "h", "auth_hold"))),
+            (
+                "m1",
+                json!({"op": "merge", "keep": "keep", "absorb": "hold"}),
+            ),
+            ("settled", create(email("57.50", "s", "purchase"))),
+        ]);
+        let mut state = state(&ops);
+        // Absorbing the hold leaves `keep` a draft hold.
+        let Some(Entry::Transaction { flag, meta, .. }) = state.entry("keep") else {
+            panic!("keep entry");
+        };
+        assert_eq!(*flag, Flag::Draft);
+        assert_eq!(meta["kind"], "auth_hold");
+        let before = snapshot(&state);
+
+        let settle = json!({"op": "merge", "keep": "keep", "absorb": "settled"});
+        assert_eq!(outcome(&mut state, "m2", settle), "ok");
+        let Some(Entry::Transaction {
+            flag,
+            meta,
+            postings,
+            ..
+        }) = state.entry("keep")
+        else {
+            panic!("keep entry");
+        };
+        assert_eq!(*flag, Flag::Cleared);
+        assert_eq!(meta["kind"], "purchase");
+        assert_eq!(postings[0].units.number, "-57.50");
+        assert_eq!(outcome(&mut state, "undo", unmerge("m2")), "ok");
+        assert_eq!(snapshot(&state), before);
+    }
+
+    // A confirmed entry that absorbs a hold stays confirmed, so its amount is final.
+    let mut ops = base();
+    ops.extend([
+        ("keep", create(manual("*", "50.00", json!({})))),
+        ("hold", create(email("55.00", "h", "auth_hold"))),
+        (
+            "m1",
+            json!({"op": "merge", "keep": "keep", "absorb": "hold"}),
+        ),
+        ("tip", create(email("57.50", "s1", "purchase"))),
+        ("exact", create(email("50", "s2", "purchase"))),
+    ]);
+    let mut state = state(&ops);
+    let tip = json!({"op": "merge", "keep": "keep", "absorb": "tip"});
+    assert_eq!(outcome(&mut state, "m2", tip), "invariant");
+    let exact = json!({"op": "merge", "keep": "keep", "absorb": "exact"});
+    assert_eq!(outcome(&mut state, "m3", exact), "ok");
+}
+
+#[test]
+fn confirming_a_draft_strips_its_duplicate_hint() {
+    let hint = |extra: &str| json!({"meta": {"possible_duplicate_of": "x", "note": extra}});
+    let mut ops = base();
+    ops.push(("hinted", create(manual("!", "4.50", hint("first")))));
+    let mut state = state(&ops);
+    // A draft amend keeps the hint.
+    let draft =
+        json!({"op": "amend", "target": "hinted", "entry": manual("!", "4.50", hint("draft"))});
+    state.commit("edit", op(draft)).unwrap();
+    let meta = |state: &LedgerState| match state.entry("hinted") {
+        Some(Entry::Transaction { meta, .. }) => serde_json::to_value(meta).unwrap(),
+        _ => panic!("hinted entry"),
+    };
+    assert_eq!(
+        meta(&state),
+        json!({"possible_duplicate_of": "x", "note": "draft"})
+    );
+
+    let confirm =
+        json!({"op": "amend", "target": "hinted", "entry": manual("*", "4.50", hint("done"))});
+    let confirmed = state.commit("confirm", op(confirm)).unwrap();
+    assert_eq!(
+        serde_json::to_value(&confirmed.op).unwrap()["entry"]["meta"],
+        json!({"note": "done"}),
+    );
+    assert_eq!(meta(&state), json!({"note": "done"}));
+
+    // A confirmed transaction cannot be created with a hint (invariant, ledger rule).
+    let create_hinted = create(manual("*", "1.00", hint("new")));
+    assert_eq!(outcome(&mut state, "bad", create_hinted), "invariant");
+}
+
+#[test]
+fn budgets_can_be_amended_and_voided() {
+    let mut ops = base();
+    ops.extend([
+        ("budget", create(budget("Expenses:Coffee", "8000"))),
+        ("draft", create(manual("!", "4.50", json!({})))),
+    ]);
+    let mut state = state(&ops);
+    let fix = json!({"op": "amend", "target": "budget", "entry": budget("Expenses:Coffee", "80")});
+    let amended = state.commit("fix", op(fix)).unwrap();
+    assert_eq!(amended.changed, ["budget"]);
+    let export = amended.ledger.export();
+    assert!(export.contains("custom \"budget\" Expenses:Coffee \"monthly\" 80 SGD\n"));
+    assert!(!export.contains("8000"));
+    assert_eq!(
+        amended.ledger.materialize("budget").unwrap().0.kind,
+        "budget"
+    );
+
+    // amend keeps the entry type.
+    let to_transaction =
+        json!({"op": "amend", "target": "budget", "entry": manual("!", "1", json!({}))});
+    assert_eq!(outcome(&mut state, "a1", to_transaction), "invariant");
+    let to_budget =
+        json!({"op": "amend", "target": "draft", "entry": budget("Expenses:Coffee", "1")});
+    assert_eq!(outcome(&mut state, "a2", to_budget), "invariant");
+
+    let voided = state
+        .commit("drop", op(json!({"op": "void", "target": "budget"})))
+        .unwrap();
+    assert_eq!(
+        voided.status_changes,
+        [("budget".to_string(), Status::Voided)]
+    );
+    assert!(!voided.ledger.export().contains("custom"));
+    assert_eq!(voided.ledger.report("budgets", None).unwrap(), json!([]));
+    let again =
+        json!({"op": "amend", "target": "budget", "entry": budget("Expenses:Coffee", "70")});
+    assert_eq!(outcome(&mut state, "a3", again), "merged");
+}
+
+#[test]
+fn a_draft_hold_can_be_absorbed_again_and_unwinds_last_first() {
+    let mut ops = base();
+    ops.extend([
+        ("manual", create(manual("!", "50.00", json!({})))),
+        ("hold", create(email("55.00", "h", "auth_hold"))),
+        ("card", create(manual("*", "55.00", json!({})))),
+    ]);
+    let mut state = state(&ops);
+    let before = snapshot(&state);
+    let m1 = json!({"op": "merge", "keep": "manual", "absorb": "hold"});
+    assert_eq!(outcome(&mut state, "m1", m1), "ok");
+    let after_m1 = snapshot(&state);
+    // `manual` is now a draft hold from email, which a later merge may absorb.
+    let m2 = json!({"op": "merge", "keep": "card", "absorb": "manual"});
+    assert_eq!(outcome(&mut state, "m2", m2), "ok");
+    assert_eq!(state.status("manual"), Some(Status::Merged));
+    let Some(Entry::Transaction { flag, meta, .. }) = state.entry("card") else {
+        panic!("card entry");
+    };
+    assert_eq!((*flag, meta["kind"].as_str()), (Flag::Cleared, "auth_hold"));
+
+    assert_eq!(outcome(&mut state, "u1", unmerge("m1")), "invariant");
+    assert_eq!(outcome(&mut state, "u2", unmerge("m2")), "ok");
+    assert_eq!(snapshot(&state), after_m1);
+    assert_eq!(outcome(&mut state, "u1", unmerge("m1")), "ok");
+    assert_eq!(snapshot(&state), before);
 }

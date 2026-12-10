@@ -387,6 +387,43 @@ fn tags_links_metadata_and_budgets_are_validated() {
 }
 
 #[test]
+fn drafts_cannot_be_reversed_or_confirmed_with_a_duplicate_hint() {
+    let lunch = |flag: &str, meta: Value| {
+        record(
+            "lunch",
+            json!({
+                "type": "transaction", "date": "2026-01-02", "flag": flag, "narration": "Lunch",
+                "meta": meta,
+                "postings": [posting("Assets:Cash", "-5", "USD"), posting("Expenses:Food", "5", "USD")],
+            }),
+        )
+    };
+    let ledger = |entry: Record, reverse: bool| {
+        let mut records = vec![
+            open("Assets:Cash", "USD", "STRICT"),
+            open("Expenses:Food", "USD", "STRICT"),
+            entry,
+        ];
+        if reverse {
+            records.push(record(
+                "undo",
+                json!({"type": "reverse", "date": "2026-01-03", "target": "lunch"}),
+            ));
+        }
+        records
+    };
+    Ledger::build(ledger(lunch("*", json!({})), true)).unwrap();
+    assert!(error(ledger(lunch("!", json!({})), true)).contains("draft lunch cannot be reversed"));
+
+    let hint = json!({"possible_duplicate_of": "other"});
+    Ledger::build(ledger(lunch("!", hint.clone()), false)).unwrap();
+    assert!(
+        error(ledger(lunch("*", hint), false))
+            .contains("a confirmed transaction cannot carry possible_duplicate_of")
+    );
+}
+
+#[test]
 #[ignore = "requires the upstream bean-check command on PATH"]
 fn beancount_accepts_investment_export() {
     let ledger = Ledger::build(investment_export_records()).unwrap();

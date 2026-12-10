@@ -6,6 +6,8 @@ use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::ops::META_POSSIBLE_DUPLICATE_OF;
+
 mod materialize;
 pub use materialize::{DirectiveRow, PostingRow};
 
@@ -234,6 +236,7 @@ struct BookedPosting {
 
 #[derive(Clone)]
 struct BookedTransaction {
+    flag: Flag,
     payee: Option<String>,
     narration: String,
     postings: Vec<BookedPosting>,
@@ -322,6 +325,7 @@ impl Ledger {
                 );
             }
             Entry::Transaction {
+                flag,
                 payee,
                 narration,
                 tags,
@@ -332,10 +336,15 @@ impl Ledger {
             } => {
                 labels("tag", tags)?;
                 labels("link", links)?;
-                for (key, value) in meta {
+                for (key, value) in meta.iter() {
                     meta_key(key)?;
                     text(value)?;
                 }
+                // A duplicate hint asks for review, which only drafts get.
+                ensure!(
+                    !(flag.is_cleared() && meta.contains_key(META_POSSIBLE_DUPLICATE_OF)),
+                    "a confirmed transaction cannot carry {META_POSSIBLE_DUPLICATE_OF}"
+                );
                 text(narration)?;
                 if let Some(payee) = payee {
                     text(payee)?;
@@ -353,6 +362,7 @@ impl Ledger {
                 self.transactions.insert(
                     record.id.clone(),
                     BookedTransaction {
+                        flag: *flag,
                         payee: payee.clone(),
                         narration: narration.clone(),
                         postings: booked,
@@ -410,6 +420,10 @@ impl Ledger {
                     !self.reversals.contains(target),
                     "a reversal cannot itself be reversed"
                 );
+                ensure!(
+                    original.flag.is_cleared(),
+                    "draft {target} cannot be reversed; amend or void it instead"
+                );
                 let mut postings = original.postings;
                 for line in &mut postings {
                     let value = -line.posting.units.parse()?;
@@ -426,6 +440,7 @@ impl Ledger {
                 self.transactions.insert(
                     record.id.clone(),
                     BookedTransaction {
+                        flag: Flag::Cleared,
                         payee: original.payee,
                         narration: format!("Reversal of {target}"),
                         postings,
