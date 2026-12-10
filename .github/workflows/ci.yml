@@ -35,7 +35,10 @@ jobs:
       - run: npm ci
 
       - name: Build release binary
-        run: npx turbo run build -- --release
+        run: npx turbo run build --filter='!peanut-count-edge' -- --release
+
+      - name: Build and typecheck edge Worker
+        run: npx turbo run build lint --filter=peanut-count-edge
 
       - name: Run Rust workspace tests
         run: cargo test --workspace --locked

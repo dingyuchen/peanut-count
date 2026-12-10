@@ -1,0 +1,22 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "peanut-count-edge",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-10",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": { "bindings": [{ "name": "LEDGER", "class_name": "UserLedger" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["UserLedger"] }],
+  "d1_databases": [{
+    "binding": "REGISTRY",
+    "database_name": "peanut-registry",
+    "database_id": "00000000-0000-4000-8000-000000000000"
+  }],
+  "r2_buckets": [{ "binding": "BACKUPS", "bucket_name": "peanut-backups" }],
+  "send_email": [{ "name": "EMAIL" }],
+  "vars": {
+    "APP_DOMAIN": "ledger.example.com",
+    "INGEST_DOMAIN": "ingest.example.com",
+    "APPLE_APP_ID": "TEAMID.com.example.peanut",
+    "MAIL_FROM": "login@ledger.example.com"
+  }
+}
