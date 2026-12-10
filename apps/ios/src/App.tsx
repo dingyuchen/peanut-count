@@ -411,6 +411,7 @@ function Ledger() {
         ])}
         onMerge={(keep, absorb) => submit(() => [mergeOp(keep, absorb)], 'Merged.')}
         onKeepBoth={(draft) => submit(() => [dismissDuplicateOp(draft.id)])}
+        onUndoMerge={(mergeOp) => submit(() => [unmergeOp(mergeOp)], 'Merge undone. Both entries are back.')}
         onRetry={(op) => perform(async () => { await engine?.retry([op.opId]); })}
         onDiscard={(op) => Alert.alert('Discard this change?', 'It was never saved on the server and will be removed from this iPhone.', [
           { text: 'Cancel', style: 'cancel' },

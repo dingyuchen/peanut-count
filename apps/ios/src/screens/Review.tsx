@@ -29,7 +29,7 @@ function EntryLine({ entry, label }: { entry: Entry; label?: string }) {
 }
 
 export function ReviewScreen({ state, drafts, conflicts, emails, emailsNote, banner, busy, onConfirm, onEdit, onVoid, onMerge, onKeepBoth,
-  onRetry, onDiscard, onEditRejected, onFillEmail, onIgnoreEmail }: {
+  onUndoMerge, onRetry, onDiscard, onEditRejected, onFillEmail, onIgnoreEmail }: {
   state: LedgerState | null;
   drafts: Draft[];
   conflicts: OpRecord[];
@@ -42,6 +42,7 @@ export function ReviewScreen({ state, drafts, conflicts, emails, emailsNote, ban
   onVoid: (draft: Draft) => void;
   onMerge: (keep: string, absorb: string) => void;
   onKeepBoth: (draft: Draft) => void;
+  onUndoMerge: (mergeOp: string) => void;
   onRetry: (op: OpRecord) => void;
   onDiscard: (op: OpRecord) => void;
   onEditRejected: (op: OpRecord) => void;
@@ -104,18 +105,29 @@ export function ReviewScreen({ state, drafts, conflicts, emails, emailsNote, ban
 
     {plain.length > 0 && <>
       <Text style={s.sectionLabel}>To review</Text>
-      {plain.map((draft) => <View key={draft.id} style={s.card}>
-        <EntryLine entry={draft.entry} />
-        <View style={[s.row, { gap: 8 }]}>
-          <Pill tone="muted" label={sourceLabel(draft.entry)} />
-          {draft.pending && <Pill tone="muted" label="Not synced" />}
-        </View>
-        <View style={[s.row, { gap: 8, flexWrap: 'wrap' }]}>
-          <Button compact label="Confirm" disabled={busy} onPress={() => onConfirm(draft)} />
-          <Button compact variant="secondary" label="Edit" disabled={busy} onPress={() => onEdit(draft)} />
-          <Button compact variant="destructive" label="Void" disabled={busy} onPress={() => onVoid(draft)} />
-        </View>
-      </View>)}
+      {plain.map((draft) => {
+        // A draft that absorbed a card hold: it can't be voided while merged, and an edit
+        // makes the merge permanent, so Undo comes first (OPS.md, unmerge).
+        const merge = state?.mergeKeeping(draft.id) ?? null;
+        const undoable = merge !== null && state !== null && state.merges().some((record) => record.opId === merge && state.undoable(record));
+        return <View key={draft.id} style={s.card}>
+          <EntryLine entry={draft.entry} />
+          <View style={[s.row, { gap: 8 }]}>
+            <Pill tone="muted" label={merge ? 'Card hold' : sourceLabel(draft.entry)} />
+            {draft.pending && <Pill tone="muted" label="Not synced" />}
+          </View>
+          {merge && <Text style={s.footnote}>
+            {undoable ? 'A card hold was matched to this entry. If that’s wrong, undo the merge before you edit it.' : 'A card hold was matched to this entry.'}
+          </Text>}
+          <View style={[s.row, { gap: 8, flexWrap: 'wrap' }]}>
+            <Button compact label="Confirm" disabled={busy} onPress={() => onConfirm(draft)} />
+            <Button compact variant="secondary" label="Edit" disabled={busy} onPress={() => onEdit(draft)} />
+            {merge
+              ? undoable && <Button compact variant="secondary" label="Undo merge" disabled={busy} onPress={() => onUndoMerge(merge)} />
+              : <Button compact variant="destructive" label="Void" disabled={busy} onPress={() => onVoid(draft)} />}
+          </View>
+        </View>;
+      })}
     </>}
 
     {(emails.length > 0 || emailsNote) && <Text style={s.sectionLabel}>Unread emails</Text>}
