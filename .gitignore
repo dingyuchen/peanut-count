@@ -4,6 +4,9 @@
 .venv/
 *.db
 *.db-*
+*.sync.json
+*.sync.lock
+.peanut-sync-*.tmp
 
 /apps/ios/PeanutCount.xcodeproj/
 /apps/ios/node_modules/

@@ -142,7 +142,7 @@ impl LedgerTools {
     }
 
     #[tool(
-        description = "Validate and record a ledger entry in local SQLite. The next sync submits it to libSQL.",
+        description = "Validate and record a ledger entry in local SQLite. The next sync submits it to the edge ledger.",
         input_schema = Arc::clone(&ADD_ENTRY_SCHEMA),
         annotations(
             destructive_hint = false,
