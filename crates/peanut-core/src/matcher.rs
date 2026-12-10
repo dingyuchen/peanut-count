@@ -293,10 +293,12 @@ fn score(
     let days = days_between(email.date, manual.date);
     let via_alias = via_alias(email, manual, aliases);
     // Two email entries compare the bank's own texts. Their payees may both come from
-    // the alias table, which can file different merchants under one payee.
+    // the alias table, which can file different merchants under one payee. A hold and
+    // its settlement, or two copies of one alert, carry one bank descriptor, so a name
+    // contained in the other (`SHELL` in `SHELL CAFE`) does not count.
     let both_emails = matches!(relation, Relation::Settle | Relation::Duplicate);
     let direct = if both_emails {
-        similarity(merchant_text(email), merchant_text(manual))
+        descriptor_similarity(merchant_text(email), merchant_text(manual))
     } else {
         let others = names(manual);
         names(email)
@@ -359,11 +361,27 @@ fn known_merchant(side: &Side, aliases: &[MerchantAlias]) -> bool {
     })
 }
 
-/// Copies of one alert were read by one template. Unknown on either side passes.
+/// Copies of one alert were read by one template, in any version of it: `extractor_id`
+/// is `template:<issuer>:v<n>`, compared without the `:v<n>`. Unknown on either side
+/// passes.
 fn same_template(a: &Side, b: &Side) -> bool {
     match (a.meta(META_EXTRACTOR_ID), b.meta(META_EXTRACTOR_ID)) {
-        (Some(a), Some(b)) => a == b,
+        (Some(a), Some(b)) => template_family(a) == template_family(b),
         _ => true,
+    }
+}
+
+/// An extractor id without a trailing version segment (`:v` and digits).
+fn template_family(id: &str) -> &str {
+    match id.rsplit_once(':') {
+        Some((family, version))
+            if version.len() > 1
+                && version.starts_with('v')
+                && version[1..].bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            family
+        }
+        _ => id,
     }
 }
 
@@ -462,6 +480,44 @@ fn via_alias(a: &Side, b: &Side, aliases: &[MerchantAlias]) -> bool {
 const PROCESSOR_PREFIXES: &[&str] = &[
     "sq", "tst", "sp", "pp", "paypal", "iz", "izettle", "zettle", "sumup", "pos",
 ];
+/// Words that name a kind of business, not a business. A name made only of these is
+/// never "contained" in a longer one: `Coffee` is not `FAMOUS COFFEE HOUSE`.
+const GENERIC_TOKENS: &[&str] = &[
+    "bakery",
+    "bar",
+    "bistro",
+    "cafe",
+    "café",
+    "canteen",
+    "coffee",
+    "court",
+    "deli",
+    "diner",
+    "drinks",
+    "food",
+    "foods",
+    "fuel",
+    "grocery",
+    "hotel",
+    "kitchen",
+    "lunch",
+    "market",
+    "mart",
+    "minimart",
+    "parking",
+    "petrol",
+    "pharmacy",
+    "pub",
+    "restaurant",
+    "shop",
+    "station",
+    "store",
+    "supermarket",
+    "taxi",
+    "tea",
+    "toll",
+    "transport",
+];
 /// Tokens that never identify a merchant: legal forms, web suffixes and the countries
 /// that banks append to SG and US alerts.
 const NOISE_TOKENS: &[&str] = &[
@@ -539,11 +595,22 @@ fn tokens(text: &str) -> (Vec<String>, BTreeSet<String>) {
 /// - Otherwise the largest of the token Jaccard index, the trigram Jaccard index (taken
 ///   per token, padded with two spaces before and one after, as PostgreSQL's `pg_trgm`
 ///   does) and `CONTAINED` (0.8) when every token of the name with fewer tokens is a
-///   token of the other and those tokens hold at least four letters: `Starbucks` and
-///   `STARBUCKS COFFEE`, `Uber` and `UBER *TRIP`.
+///   token of the other, those tokens hold at least four letters, and at least one of
+///   them is not a generic word (`GENERIC_TOKENS`): `Starbucks` and `STARBUCKS COFFEE`,
+///   `Uber` and `UBER *TRIP`, but not `Coffee` and `FAMOUS COFFEE HOUSE`.
 /// - At most `DIFFERENT_REFERENCES` (0.5) when both texts carry reference numbers and
 ///   share none: `HOTEL 1888` and `HOTEL 1929` are different hotels.
 pub fn similarity(a: &str, b: &str) -> f64 {
+    similarity_with(a, b, true)
+}
+
+/// `similarity` without the `CONTAINED` floor: how alike two bank descriptors are. A
+/// hold and its settlement, or two copies of one alert, carry one descriptor.
+pub fn descriptor_similarity(a: &str, b: &str) -> f64 {
+    similarity_with(a, b, false)
+}
+
+fn similarity_with(a: &str, b: &str, containment: bool) -> f64 {
     let ((a, a_references), (b, b_references)) = (tokens(a), tokens(b));
     if a.is_empty() || b.is_empty() {
         return 0.0;
@@ -572,7 +639,10 @@ pub fn similarity(a: &str, b: &str) -> f64 {
             .iter()
             .map(|token| token.chars().filter(|c| c.is_alphabetic()).count())
             .sum();
-        let contained = if letters >= 4 && fewer.is_subset(more) {
+        let distinctive = fewer
+            .iter()
+            .any(|token| !GENERIC_TOKENS.contains(&token.as_str()));
+        let contained = if containment && letters >= 4 && distinctive && fewer.is_subset(more) {
             CONTAINED
         } else {
             0.0

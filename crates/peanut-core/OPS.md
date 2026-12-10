@@ -384,9 +384,11 @@ sides' aliases name one payee). Otherwise it is the direct similarity:
 
 - Between a manual entry and an email, the best similarity between either side's
   payee (or narration, when there is no payee) and `bank_merchant`.
-- Between two email entries (`settle`, `duplicate`), the similarity of the two
-  `bank_merchant` texts alone. Both payees may come from the alias table, which can
-  file different merchants under one payee ("Lunch").
+- Between two email entries (`settle`, `duplicate`), the descriptor similarity of the
+  two `bank_merchant` texts alone: `similarity` without the 0.8 containment floor
+  below. Both payees may come from the alias table, which can file different merchants
+  under one payee ("Lunch"). A hold and its settlement, or two copies of one alert,
+  carry one bank descriptor, so `SHELL` contained in `SHELL CAFE` does not count.
 
 An alias makes a pair worth a hint, but the automatic criteria below that ask for
 "similar merchants" need the direct similarity to be at least `merchant_threshold`
@@ -397,11 +399,17 @@ An alias makes a pair worth a hint, but the automatic criteria below that ask fo
 - 1 when the normalized texts are equal.
 - Otherwise the largest of the token Jaccard index, the trigram Jaccard index (taken
   per token with two spaces before and one after, as PostgreSQL's `pg_trgm` does), and
-  0.8 when every token of the name with fewer tokens is a token of the other and those
-  tokens hold at least four letters. `Starbucks` and `STARBUCKS COFFEE (1234)`, `Uber`
-  and `UBER *TRIP`, `FairPrice` and `NTUC FAIRPRICE XTRA` match this way; `KFC` (three
-  letters) and abbreviations such as `AMZN Mktp` do not, until the user's first merge
-  teaches an alias.
+  0.8 when every token of the name with fewer tokens is a token of the other, those
+  tokens hold at least four letters, and at least one of them is not a generic word.
+  `Starbucks` and `STARBUCKS COFFEE (1234)`, `Uber` and `UBER *TRIP`, `FairPrice` and
+  `NTUC FAIRPRICE XTRA` match this way; `KFC` (three letters), abbreviations such as
+  `AMZN Mktp`, and a generic word alone such as `Coffee` against `FAMOUS COFFEE HOUSE`
+  do not, until the user's first merge teaches an alias. The generic words name a kind
+  of business: `bakery`, `bar`, `bistro`, `cafe`, `café`, `canteen`, `coffee`, `court`,
+  `deli`, `diner`, `drinks`, `food`, `foods`, `fuel`, `grocery`, `hotel`, `kitchen`,
+  `lunch`, `market`, `mart`, `minimart`, `parking`, `petrol`, `pharmacy`, `pub`,
+  `restaurant`, `shop`, `station`, `store`, `supermarket`, `taxi`, `tea`, `toll`,
+  `transport`.
 - At most 0.5 when both texts carry reference tokens (step 5 of normalization) and
   share none: `Hotel 1888` and `HOTEL 1929` are different hotels.
 
@@ -435,8 +443,10 @@ so a settled hold stays a draft until the user reviews it.
 
 A non-automatic candidate is listed when its score is at least `hint_threshold` (0.6).
 A `duplicate` candidate is listed only when it looks like another copy of the same
-alert: the same date, directly similar bank texts and, when both record one, the same
-`extractor_id`. A repeat purchase on the next day is not a copy.
+alert: the same date, similar bank descriptors (see above) and, when both record one,
+the same `extractor_id` up to its version (`template:<issuer>`, without `:v<n>`, so
+copies parsed before and after a template update still match). A repeat purchase on
+the next day is not a copy.
 
 **Outcome.**
 
@@ -460,7 +470,9 @@ is authored by `system`. On a device push, the acknowledgment's `annotated_body`
 create as stored: the submitted body, or the hinted draft. An automatic merge is
 reported next to it as `auto_merge: {op_id, seq, body}`, and pull returns both ops in
 `seq` order. Each automatic merge is listed in `GET /v1/activity` with the `unmerge`
-that undoes it.
+that undoes it. Clients must push an activity item's `undo` body exactly as served
+(key order aside): the Durable Object recognizes a stale undo by that body, and a
+rebuilt one is an ordinary op without that protection.
 
 ## WASM functions
 

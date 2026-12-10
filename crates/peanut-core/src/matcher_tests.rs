@@ -4,8 +4,8 @@ use crate::{
     email::MerchantAlias,
     ledger::{Entry, Flag},
     matcher::{
-        self, MAX_HINTS, Match, Outcome, Relation, Request, Settings, Source, match_entry,
-        normalize_merchant, similarity,
+        self, MAX_HINTS, Match, Outcome, Relation, Request, Settings, Source,
+        descriptor_similarity, match_entry, normalize_merchant, similarity,
     },
     ops::{ErrorCode, LedgerState, Op, Status},
 };
@@ -164,9 +164,10 @@ fn merchant_similarity_uses_tokens_and_trigrams() {
         ("Blue Bottle", "BLUE BOTTLE COFFEE", 0.6, 0.99),
         ("STARBUCKS STORE 12345", "Starbucks", 0.6, 0.99),
         ("McDonald's", "MCDONALDS 0042 SG", 1.0, 1.0),
-        // A name contained in the other counts as a match (review finding 6).
-        ("Coffee", "BLUE BOTTLE COFFEE", 0.8, 0.8),
+        // A name contained in the other counts as a match (review finding 6), unless it is
+        // only a generic word (re-review follow-up 2).
         ("Uber", "UBER *TRIP", 0.8, 0.8),
+        ("Coffee", "BLUE BOTTLE COFFEE", 0.0, 0.59),
         // Shared words alone are not.
         ("Blue Bottle Coffee", "BLUE BOTTLE ROASTERS", 0.0, 0.59),
         ("Fictional Mart", "Blue Bottle", 0.0, 0.1),
@@ -1387,5 +1388,134 @@ fn every_arrival_order_of_two_identical_coffees_keeps_both() {
         assert!(merges <= 2, "{order:?}: {merges} merges");
         assert_eq!(transactions, 4 - merges, "{order:?}");
         assert!(transactions >= 2, "{order:?}: a coffee disappeared");
+    }
+}
+
+// Re-review follow-ups (REVIEW-m5-matcher.md "Re-review"). Each failed before its fix.
+
+#[test]
+fn rereview_1_containment_never_settles_a_hold_or_marks_a_copy() {
+    // Probe p3: a petrol pre-authorization at SHELL, then a purchase at SHELL CAFE whose text has an alias.
+    let hold = with(
+        email("SHELL", "100.00", 0, "auth_hold"),
+        "payee",
+        json!("Shell"),
+    );
+    let settled = with(
+        email("SHELL CAFE", "80.00", 0, "purchase"),
+        "payee",
+        json!("Shell Cafe"),
+    );
+    let state = ledger(&[("h", hold)]);
+    let matched = run_with(
+        &state,
+        settled,
+        Source::Email,
+        &Settings::default(),
+        &[alias("SHELL CAFE", "Shell Cafe")],
+    );
+    assert_eq!(matched.outcome, hint(&["h"]), "{matched:#?}");
+    assert!(!matched.candidates[0].auto);
+
+    // The real petrol settlement is not a copy of a SHELL CAFE alert either.
+    let state = ledger(&[("cafe", email("SHELL CAFE", "80.00", 0, "purchase"))]);
+    let matched = run(
+        &state,
+        email("SHELL", "80.00", 0, "purchase"),
+        Source::Email,
+    );
+    assert_eq!(matched.outcome, Outcome::Create, "{matched:#?}");
+
+    // One descriptor written two ways still settles and still marks a copy.
+    let hold = with(
+        email("SHELL STATION 1234", "100.00", 0, "auth_hold"),
+        "payee",
+        json!("Shell Station"),
+    );
+    let state = ledger(&[("h", hold)]);
+    let matched = run_with(
+        &state,
+        email("Shell Station  1234", "80.00", 0, "purchase"),
+        Source::Email,
+        &Settings::default(),
+        &[alias("SHELL STATION 1234", "Shell Station")],
+    );
+    assert_eq!(matched.outcome, merge("h", "new"), "{matched:#?}");
+    let state = ledger(&[("a", email("SQ *BLUE BOTTLE", "4.50", 0, "purchase"))]);
+    let matched = run(
+        &state,
+        email("SQ*Blue Bottle", "4.50", 0, "purchase"),
+        Source::Email,
+    );
+    assert_eq!(matched.outcome, hint(&["a"]), "{matched:#?}");
+}
+
+#[test]
+fn rereview_2_a_generic_word_alone_is_never_contained() {
+    for (a, b) in [
+        ("Coffee", "FAMOUS COFFEE HOUSE"),
+        ("Coffee", "BLUE BOTTLE COFFEE"),
+        ("Cafe", "SQ *JOES CAFE"),
+        ("Mart", "FICTIONAL MART"),
+        ("Taxi", "COMFORT TAXI"),
+        ("Restaurant", "PEACH GARDEN RESTAURANT"),
+        ("Supermarket", "COLD STORAGE SUPERMARKET"),
+    ] {
+        let value = similarity(a, b);
+        assert!(value < 0.6, "{a:?} / {b:?}: {value}");
+        assert_eq!(value, descriptor_similarity(a, b), "{a:?} / {b:?}");
+    }
+    // Token and trigram overlap can still find a short descriptor close (two of three
+    // words, or most trigrams); containment adds nothing to it.
+    for (a, b) in [
+        ("Parking", "CAR PARKING 0123"),
+        ("Food Court", "KOPITIAM FOOD COURT"),
+    ] {
+        assert_eq!(
+            similarity(a, b),
+            descriptor_similarity(a, b),
+            "{a:?} / {b:?}"
+        );
+    }
+    // A distinctive word still counts, alone or next to a generic one.
+    for (a, b) in [
+        ("Starbucks", "STARBUCKS COFFEE"),
+        ("Coffee Bean", "COFFEE BEAN SUNTEC"),
+        ("Shell", "SHELL CAFE"),
+    ] {
+        let value = similarity(a, b);
+        assert!(value >= 0.8, "{a:?} / {b:?}: {value}");
+    }
+    // Probe p2: a manual "Coffee" no longer auto-merges into an unrelated cafe's alert.
+    let state = ledger(&[("m", manual("*", "Coffee", "6.00", 0))]);
+    let matched = run(
+        &state,
+        email("SQ *FAMOUS COFFEE HOUSE", "6.00", 0, "purchase"),
+        Source::Email,
+    );
+    assert_eq!(matched.outcome, hint(&["m"]), "{matched:#?}");
+}
+
+#[test]
+fn rereview_3_copies_match_across_template_versions() {
+    // Probe p4: one alert parsed before and after a template version bump.
+    let alert = |extractor: &str| {
+        let mut entry = email("SQ *BLUE BOTTLE", "4.50", 0, "purchase");
+        entry["meta"]["extractor_id"] = json!(extractor);
+        entry
+    };
+    for (stored, incoming, expected) in [
+        ("template:x:v1", "template:x:v2", hint(&["a"])),
+        ("template:x:v1", "template:x:v10", hint(&["a"])),
+        ("template:x:v1", "template:y:v1", Outcome::Create),
+        ("template:x:v1", "model:fixture", Outcome::Create),
+        ("model:fixture", "model:fixture", hint(&["a"])),
+    ] {
+        let state = ledger(&[("a", alert(stored))]);
+        let matched = run(&state, alert(incoming), Source::Email);
+        assert_eq!(
+            matched.outcome, expected,
+            "{stored} / {incoming}: {matched:#?}"
+        );
     }
 }
