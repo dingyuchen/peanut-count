@@ -1,5 +1,6 @@
 import type { AuthenticatorTransport, WebAuthnCredential } from '@simplewebauthn/server'
 import { HttpError, unauthorized } from './http'
+import { isMailboxProvider } from './mailbox-domains'
 import { decode, encode, hash, now, randomToken, type Identity } from './tokens'
 
 type Credential = { credential_id: string; user_id: string; public_key: string; sign_count: number; transports: string }
@@ -154,34 +155,39 @@ export class Registry {
     return this.query(`SELECT a.user_id FROM inbound_aliases a JOIN users u ON u.id=a.user_id
       WHERE a.token=? AND a.revoked_at IS NULL AND u.deleting=0`, token).first<string>('user_id')
   }
-  async allowInbound(token: string) {
+  async allowInbound(token: string, budget: 'preauth' | 'authenticated') {
     const t = now()
-    const key = await hash('inbound:' + token)
+    const limit = budget === 'authenticated' ? 200 : 1000
+    const key = await hash(`inbound:${budget}:${token}`)
     const [, result] = await this.db.batch<{ count: number }>([
       this.query('DELETE FROM rate_limits WHERE expires_at <= ?', t),
       this.query(`INSERT INTO rate_limits(key,count,expires_at) VALUES(?,1,?)
-        ON CONFLICT(key) DO UPDATE SET count=min(count+1, 61) RETURNING count`, key, t + 3600),
+        ON CONFLICT(key) DO UPDATE SET count=min(count+1, ?) RETURNING count`, key, t + 3600, limit + 1),
     ])
-    return result.results[0].count <= 60
+    return result.results[0].count <= limit
   }
   async inboundTrust(user: string, email: string, domain: string) {
-    return (await this.query(`SELECT
+    const trust = (await this.query(`SELECT
       EXISTS(SELECT 1 FROM user_emails WHERE user_id=? AND email=? AND verified_at IS NOT NULL) AS verified,
       EXISTS(SELECT 1 FROM allowed_senders WHERE user_id=? AND domain=?) AS allowlisted`,
     user, email, user, domain).first<{ verified: number; allowlisted: number }>())!
+    return { verified: trust.verified, allowlisted: isMailboxProvider(domain) ? 0 : trust.allowlisted }
   }
   async allowedSenders(user: string) {
     const rows = await this.query('SELECT domain FROM allowed_senders WHERE user_id=? ORDER BY domain', user)
       .all<{ domain: string }>()
     return rows.results.map(row => row.domain)
   }
-  async setAllowedSender(user: string, domain: string, allowed: boolean) {
-    if (allowed) {
-      await this.query(`INSERT OR IGNORE INTO allowed_senders(user_id,domain)
-        SELECT id,? FROM users WHERE id=? AND deleting=0`, domain, user).run()
-    } else {
-      await this.query('DELETE FROM allowed_senders WHERE user_id=? AND domain=?', user, domain).run()
-    }
+  async replaceAllowedSenders(user: string, domains: string[]) {
+    const [, , stored] = await this.db.batch<{ domain: string }>([
+      this.query(`DELETE FROM allowed_senders WHERE user_id=?
+        AND EXISTS(SELECT 1 FROM users WHERE id=? AND deleting=0)`, user, user),
+      this.query(`INSERT INTO allowed_senders(user_id,domain)
+        SELECT u.id,d.value FROM users u CROSS JOIN json_each(?) d WHERE u.id=? AND u.deleting=0`,
+      JSON.stringify(domains), user),
+      this.query('SELECT domain FROM allowed_senders WHERE user_id=? ORDER BY domain', user),
+    ])
+    return stored.results.map(row => row.domain)
   }
   async pendingDeletions(limit: number) {
     const rows = await this.query('SELECT id FROM users WHERE deleting=1 LIMIT ?', limit).all<{ id: string }>()

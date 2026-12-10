@@ -4,6 +4,7 @@ import type { Json } from './core'
 import { auth, authenticate } from './auth'
 import { receiveEmail } from './email'
 import { emailSettings } from './email-settings'
+import { emailInbox } from './inbox'
 import type { Bindings } from './env'
 import { deviceId, HttpError, invalid, json, maxPushBytes, maxPushOps, object, readBody, tooLarge } from './http'
 import { Registry } from './registry'
@@ -64,15 +65,10 @@ async function route(request: Request, env: Bindings) {
     return json({ user_id: user, inbound_address: 'tx+' + await registry.alias(user) + '@' + env.INGEST_DOMAIN })
   if (method === 'POST' && path === '/v1/me/inbound/rotate')
     return json({ inbound_address: 'tx+' + await registry.rotateAlias(user) + '@' + env.INGEST_DOMAIN })
-  if (path.startsWith('/v1/settings/')) return emailSettings(request, path, registry, user, ledger)
-  if (method === 'GET' && path === '/v1/inbox') {
-    const limit = cursor(url, 'limit', 50)
-    if (limit < 1 || limit > 100) invalid('limit must be between 1 and 100')
-    const before = url.searchParams.get('before')
-    const parts = before?.match(/^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)\/([a-f0-9]{64})$/)
-    if (before !== null && !parts) invalid('Invalid before cursor')
-    return json(await ledger.inbox(limit, parts ? { received_at: parts[1], fingerprint: parts[2] } : null))
-  }
+  if (path === '/v1/settings' || path.startsWith('/v1/settings/'))
+    return emailSettings(request, path, registry, user, ledger)
+  if (path === '/v1/inbox' || path.startsWith('/v1/inbox/')) return emailInbox(request, url, ledger)
+  if (method === 'GET' && path === '/v1/activity') return json({ items: [], next_cursor: null })
   if (method === 'GET' && path === '/v1/export.beancount') {
     const exported = await ledger.exportBeancount()
     if ('error' in exported) throw new HttpError(422, exported.error.code, exported.error.message)

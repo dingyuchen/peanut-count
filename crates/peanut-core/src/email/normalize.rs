@@ -4,6 +4,10 @@ use regex_lite::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+const MAX_PARSE_BODY: usize = 64 * 1024;
+const MAX_HEADER_LINES: usize = 30;
+const MAX_HEADER_BYTES: usize = 8 * 1024;
+
 /// Parsed MIME fields. The caller handles MIME transfer encodings and discards attachments.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -16,6 +20,8 @@ pub struct EmailInput {
     pub text: Option<String>,
     pub html: Option<String>,
     pub headers: Vec<Header>,
+    /// The MIME parser recovered these fields from an attached original.
+    pub forwarded: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -55,12 +61,41 @@ impl NormalizedEmail {
                 hash.update([0]);
             }
         }
-        hash.update(self.body.split_whitespace().collect::<Vec<_>>().join(" "));
+        let mut words = self.body.split_whitespace();
+        if let Some(first) = words.next() {
+            hash.update(first);
+            for word in words {
+                hash.update(b" ");
+                hash.update(word);
+            }
+        }
         format!("{:x}", hash.finalize())
+    }
+
+    pub(super) fn limit_body(&mut self) {
+        self.body.truncate(body_prefix(&self.body).len());
     }
 }
 
 pub fn normalize(input: &EmailInput) -> NormalizedEmail {
+    let text = plain_text(input)
+        .map(str::to_owned)
+        .or_else(|| input.html.as_deref().map(html_to_text))
+        .unwrap_or_default();
+    normalize_body(input, text)
+}
+
+pub(super) fn alternate_html(input: &EmailInput) -> Option<NormalizedEmail> {
+    plain_text(input)?;
+    let html = input.html.as_deref()?;
+    Some(normalize_body(input, html_to_text(html)))
+}
+
+fn plain_text(input: &EmailInput) -> Option<&str> {
+    input.text.as_deref().filter(|s| !s.trim().is_empty())
+}
+
+fn normalize_body(input: &EmailInput, text: String) -> NormalizedEmail {
     let mut email = NormalizedEmail {
         from: mailbox(&input.from).unwrap_or_default(),
         subject: input.subject.trim().to_owned(),
@@ -76,16 +111,8 @@ pub fn normalize(input: &EmailInput) -> NormalizedEmail {
                     .find(|h| h.key.eq_ignore_ascii_case("message-id"))
                     .and_then(|h| message_id(&h.value))
             }),
-        body: input
-            .text
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned)
-            .or_else(|| input.html.as_deref().map(html_to_text))
-            .unwrap_or_default()
-            .replace("\r\n", "\n")
-            .replace('\r', "\n"),
-        forwarded: false,
+        body: text.replace("\r\n", "\n").replace('\r', "\n"),
+        forwarded: input.forwarded,
     };
     // Bound nested wrappers, withholding the outer ID whenever an original ID is absent.
     for _ in 0..8 {
@@ -136,34 +163,63 @@ static WRAPPER: LazyLock<Regex> = LazyLock::new(|| {
 static FORWARD_SUBJECT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^fw(?:d)?:").expect("forward subject pattern"));
 
+fn body_prefix(body: &str) -> &str {
+    let mut end = body.len().min(MAX_PARSE_BODY);
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    &body[..end]
+}
+
+fn from_header(line: &str) -> bool {
+    line.trim_start()
+        .get(..5)
+        .is_some_and(|name| name.eq_ignore_ascii_case("from:"))
+}
+
 fn unwrap(email: &NormalizedEmail) -> Option<NormalizedEmail> {
-    let lines: Vec<_> = email.body.lines().collect();
-    for (index, line) in lines.iter().enumerate() {
+    let prefix = body_prefix(&email.body);
+    let search = if prefix.len() < email.body.len() {
+        &prefix[..=prefix.rfind('\n')?]
+    } else {
+        prefix
+    };
+    let mut offset = 0;
+    let lines: Vec<_> = search
+        .split_inclusive('\n')
+        .map(|line| {
+            let start = offset;
+            offset += line.len();
+            (start, line.trim_end_matches('\n'))
+        })
+        .collect();
+    let forwarded_subject = FORWARD_SUBJECT.is_match(&email.subject);
+    let mut index = 0;
+    while let Some(&(_, line)) = lines.get(index) {
         let (text, _) = unquote(line);
         let marker = WRAPPER.is_match(text.trim());
-        let outlook = FORWARD_SUBJECT.is_match(&email.subject)
-            && text
-                .trim()
-                .get(..5)
-                .is_some_and(|s| s.eq_ignore_ascii_case("from:"));
-        if !marker && !outlook {
+        if !(marker || (forwarded_subject && from_header(text))) {
+            index += 1;
             continue;
         }
-        let start = index + usize::from(marker);
-        let first = lines[start..]
-            .iter()
-            .position(|line| !unquote(line).0.trim().is_empty())?
-            + start;
-        let (from, depth) = unquote(lines[first]);
-        if !from
-            .get(..5)
-            .is_some_and(|s| s.eq_ignore_ascii_case("from:"))
-        {
+        if marker {
+            index += 1;
+            while lines
+                .get(index)
+                .is_some_and(|(_, line)| unquote(line).0.trim().is_empty())
+            {
+                index += 1;
+            }
+        }
+        let (from, depth) = unquote(lines.get(index)?.1);
+        if !from_header(from) {
             continue;
         }
-        if let Some(original) = original_headers(&lines[first..], depth) {
-            return Some(original);
+        let (original, resume) = original_headers(&email.body, &lines, index, depth);
+        if original.is_some() {
+            return original;
         }
+        index = resume.max(index + 1);
     }
     None
 }
@@ -188,13 +244,28 @@ fn strip_quotes(mut line: &str, depth: usize) -> &str {
     line
 }
 
-fn original_headers(lines: &[&str], depth: usize) -> Option<NormalizedEmail> {
+fn original_headers(
+    body: &str,
+    lines: &[(usize, &str)],
+    start: usize,
+    depth: usize,
+) -> (Option<NormalizedEmail>, usize) {
     let mut headers: Vec<(&str, String)> = Vec::new();
     let mut body_start = lines.len();
-    for (index, line) in lines.iter().enumerate() {
+    for (index, &(offset, line)) in lines.iter().enumerate().skip(start) {
+        if index - start >= MAX_HEADER_LINES
+            || offset - lines[start].0 + line.len() > MAX_HEADER_BYTES
+        {
+            return (None, index);
+        }
         let line = strip_quotes(line, depth);
         if line.trim().is_empty() {
             body_start = index + 1;
+            break;
+        }
+        // A second From starts a new candidate and is examined by the outer scan.
+        if index > start && from_header(line) {
+            body_start = index;
             break;
         }
         if let Some((key, value)) = line.split_once(':')
@@ -228,18 +299,32 @@ fn original_headers(lines: &[&str], depth: usize) -> Option<NormalizedEmail> {
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
     };
-    Some(NormalizedEmail {
-        from: mailbox(header("from")?)?,
-        subject: header("subject")?.into(),
-        date: Some(header("date").or_else(|| header("sent"))?.into()),
-        message_id: header("message-id").and_then(message_id),
-        body: lines[body_start..]
-            .iter()
-            .map(|line| strip_quotes(line, depth))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        forwarded: true,
-    })
+    let original = (|| {
+        let from = mailbox(header("from")?)?;
+        let subject = header("subject")?.into();
+        let date = Some(header("date").or_else(|| header("sent"))?.into());
+        let offset = lines.get(body_start).map_or_else(
+            || {
+                lines.last().map_or(0, |(offset, line)| {
+                    (offset + line.len() + 1).min(body.len())
+                })
+            },
+            |(offset, _)| *offset,
+        );
+        Some(NormalizedEmail {
+            from,
+            subject,
+            date,
+            message_id: header("message-id").and_then(message_id),
+            body: body[offset..]
+                .lines()
+                .map(|line| strip_quotes(line, depth))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            forwarded: true,
+        })
+    })();
+    (original, body_start)
 }
 
 static HTML_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
@@ -289,9 +374,6 @@ pub struct GmailConfirmation {
     pub link: String,
 }
 
-static GMAIL_CODE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\bconfirmation\s+code\s*:?\s*([0-9]{4,12})\b").expect("Gmail code pattern")
-});
 static GMAIL_SUBJECT_CODE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\(#([0-9]{4,12})\)").expect("Gmail subject pattern"));
 static GMAIL_LINK: LazyLock<Regex> = LazyLock::new(|| {
@@ -300,18 +382,11 @@ static GMAIL_LINK: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 pub fn gmail_confirmation(email: &NormalizedEmail, raw: &EmailInput) -> Option<GmailConfirmation> {
-    if email.forwarded
-        || email.from != "forwarding-noreply@google.com"
-        || !email
-            .subject
-            .to_ascii_lowercase()
-            .contains("forwarding confirmation")
-    {
+    if email.forwarded || email.from != "forwarding-noreply@google.com" {
         return None;
     }
-    let code = GMAIL_CODE
-        .captures(&email.body)
-        .or_else(|| GMAIL_SUBJECT_CODE.captures(&email.subject))?
+    let code = GMAIL_SUBJECT_CODE
+        .captures(&email.subject)?
         .get(1)?
         .as_str()
         .to_owned();
@@ -319,7 +394,7 @@ pub fn gmail_confirmation(email: &NormalizedEmail, raw: &EmailInput) -> Option<G
         .find(&email.body)
         .map(|m| m.as_str().to_owned())
         .or_else(|| {
-            let html = html_escape::decode_html_entities(raw.html.as_deref()?);
+            let html = html_escape::decode_html_entities(body_prefix(raw.html.as_deref()?));
             GMAIL_LINK.find(&html).map(|m| m.as_str().to_owned())
         })?;
     Some(GmailConfirmation {

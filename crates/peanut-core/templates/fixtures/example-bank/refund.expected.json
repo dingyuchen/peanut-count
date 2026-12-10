@@ -18,7 +18,7 @@
   },
   "result": {
     "status": "parsed",
-    "fingerprint": "23f1ef75e43010d8368d9f3ed3c5d17678c240e4d46ff62dc72bc70f20c0aa00",
+    "fingerprint": "1190bec401a3cf91bdd228236efcae4e0109e19da1a50c7dd227d7fda3771d71",
     "snippet": "Kind: refund Date: 09/12/2026 Merchant: Fictional Mart Amount: SGD 25.05 Card: ****4242",
     "op_body": {
       "op": "create",
@@ -29,11 +29,11 @@
         "payee": "Fictional Mart",
         "narration": "Email refund",
         "links": [
-          "email-23f1ef75e430"
+          "email-1190bec401a3"
         ],
         "meta": {
           "source": "email",
-          "email_fingerprint": "23f1ef75e43010d8368d9f3ed3c5d17678c240e4d46ff62dc72bc70f20c0aa00",
+          "email_fingerprint": "1190bec401a3cf91bdd228236efcae4e0109e19da1a50c7dd227d7fda3771d71",
           "card_last4": "4242",
           "bank_merchant": "Fictional Mart",
           "extractor_id": "template:example-bank:v1",
@@ -57,6 +57,16 @@
           }
         ]
       }
+    },
+    "parsed_fields": {
+      "bank": "example-bank",
+      "date": "2026-12-09",
+      "amount": "25.05",
+      "currency": "SGD",
+      "merchant": "Fictional Mart",
+      "card_last4": "4242",
+      "kind": "refund",
+      "outflow": false
     }
   }
 }

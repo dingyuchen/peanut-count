@@ -16,38 +16,76 @@ fn input(body: &str) -> EmailInput {
 const ORIGINAL: &str =
     "Kind: purchase\nDate: 2026-12-09\nMerchant: Fictional Mart\nAmount: SGD 12.40\nCard: ****4242";
 
-#[test]
-fn unwraps_gmail_outlook_and_apple_mail() {
-    let mut gmail = input(&format!(
-        "Note\r\n\r\n---------- Forwarded message ---------\r\n> From: Example Bank <alert@example-bank.test>\r\n> Date: 2026-12-09\r\n> Subject: Example Bank card alert\r\n> Message-ID: <txn-1@example-bank.test>\r\n> To: user@example.test\r\n>\r\n> {}",
+fn inline_forwards() -> [(EmailInput, &'static str); 3] {
+    let gmail = input(&format!(
+        "Note\r\n\r\n---------- Forwarded message ---------\r\n> From: Example Bank <alert@example-bank.test>\r\n> Date: Wed, Dec 9, 2026 at 9:30 AM\r\n> Subject: Example Bank card alert\r\n> To: user@example.test\r\n>\r\n> {}",
         ORIGINAL.replace('\n', "\r\n> ")
     ));
     let outlook = input(&format!(
-        "FYI\n________________________________\nFrom: alert@example-bank.test\nSent: 2026-12-09\nTo: user@example.test\nSubject: Example Bank card alert\nMessage-Id: txn-1@example-bank.test\n\n{ORIGINAL}"
+        "FYI\n________________________________\nFrom: alert@example-bank.test\nSent: Wednesday, December 9, 2026 9:30 AM\nTo: user@example.test\nSubject: Example Bank card alert\n\n{ORIGINAL}"
     ));
     let apple = input(&format!(
-        "Begin forwarded message:\n\nFrom: alert@example-bank.test\nSubject: Example Bank card alert\nDate: 2026-12-09\nTo: user@example.test\nMessage-ID: <txn-1@example-bank.test>\n\n{ORIGINAL}"
+        "Begin forwarded message:\n\nFrom: alert@example-bank.test\nSubject: Example Bank card alert\nDate: December 9, 2026 at 9:30:00 AM SGT\nTo: user@example.test\n\n{ORIGINAL}"
     ));
-    let expected = NormalizedEmail {
-        from: "alert@example-bank.test".into(),
-        subject: "Example Bank card alert".into(),
-        date: Some("2026-12-09".into()),
-        message_id: Some("<txn-1@example-bank.test>".into()),
-        body: ORIGINAL.into(),
-        forwarded: true,
-    };
-    for mail in [&gmail, &outlook, &apple] {
-        assert_eq!(normalize(mail), expected);
-    }
+    [
+        (gmail, "Wed, Dec 9, 2026 at 9:30 AM"),
+        (outlook, "Wednesday, December 9, 2026 9:30 AM"),
+        (apple, "December 9, 2026 at 9:30:00 AM SGT"),
+    ]
+}
 
-    gmail.text = Some(
-        gmail
-            .text
-            .unwrap()
-            .replace("> Message-ID: <txn-1@example-bank.test>\r\n", ""),
-    );
-    assert_eq!(normalize(&gmail).message_id, None);
+#[test]
+fn unwraps_realistic_gmail_outlook_and_apple_mail_headers() {
+    for (mail, date) in inline_forwards() {
+        assert_eq!(
+            normalize(&mail),
+            NormalizedEmail {
+                from: "alert@example-bank.test".into(),
+                subject: "Example Bank card alert".into(),
+                date: Some(date.into()),
+                message_id: None,
+                body: ORIGINAL.into(),
+                forwarded: true,
+            }
+        );
+    }
     assert!(!normalize(&input("From: Free text\nSubject: Incomplete\n")).forwarded);
+}
+
+#[test]
+fn bounds_hostile_forward_header_scans_and_template_input() {
+    let start = std::time::Instant::now();
+    let mut mail = input(&"From: x\n".repeat(64 * 1024));
+    let normalized = normalize(&mail);
+    assert!(!normalized.forwarded);
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+
+    let tail = "x".repeat(70 * 1024);
+    mail.text = Some(format!(
+        "From: bogus@example.test\n{}\nFrom: alert@example-bank.test\nSent: Wednesday, December 9, 2026 9:30 AM\nSubject: Example Bank card alert\n\n{ORIGINAL}\n{tail}",
+        " folded header\n".repeat(35),
+    ));
+    let normalized = normalize(&mail);
+    assert!(normalized.forwarded);
+    assert!(normalized.body.ends_with(&tail));
+    let first = parse(&mail, &Lookups::default()).fingerprint;
+    mail.text.as_mut().unwrap().push('y');
+    assert_ne!(parse(&mail, &Lookups::default()).fingerprint, first);
+
+    struct BoundedExtractor;
+    impl Extractor for BoundedExtractor {
+        fn extract(&self, email: &NormalizedEmail) -> Option<ParsedTxn> {
+            assert!(email.body.len() <= 64 * 1024);
+            None
+        }
+    }
+    parse_with(&mail, &Lookups::default(), &[&BoundedExtractor]);
+
+    let oversized_header = input(&format!(
+        "From: alert@example-bank.test\nSubject: Example Bank card alert\nSent: Wednesday, December 9, 2026 9:30 AM\nTo: {}\n\n{ORIGINAL}",
+        "a".repeat(8 * 1024),
+    ));
+    assert!(!normalize(&oversized_header).forwarded);
 }
 
 #[test]
@@ -60,23 +98,21 @@ fn chooses_plain_text_and_strips_html_when_needed() {
 }
 
 #[test]
-fn fingerprint_uses_original_id_and_canonical_body() {
+fn fingerprint_is_stable_for_the_same_id_and_canonical_body() {
     let direct = EmailInput {
         from: "Alert@EXAMPLE-BANK.TEST".into(),
         message_id: Some("txn-1@example-bank.test".into()),
         text: Some("  One\tword\r\nTwo  ".into()),
         ..EmailInput::default()
     };
-    let forward = input(
-        "Begin forwarded message:\nFrom: alert@example-bank.test\nSubject: Alert\nDate: 2026-12-09\nMessage-ID: <txn-1@example-bank.test>\n\nOne word Two\n",
-    );
+    let same = EmailInput {
+        message_id: Some("<txn-1@example-bank.test>".into()),
+        text: Some("One word Two".into()),
+        ..EmailInput::default()
+    };
     assert_eq!(
         normalize(&direct).fingerprint(),
-        normalize(&forward).fingerprint()
-    );
-    assert_ne!(
-        normalize(&input("Different body")).fingerprint(),
-        normalize(&direct).fingerprint()
+        normalize(&same).fingerprint()
     );
     let different_id = EmailInput {
         message_id: Some("txn-2@example-bank.test".into()),
@@ -84,19 +120,29 @@ fn fingerprint_uses_original_id_and_canonical_body() {
     };
     assert_ne!(
         normalize(&different_id).fingerprint(),
-        normalize(&forward).fingerprint()
+        normalize(&same).fingerprint()
     );
+    let different_body = EmailInput {
+        text: Some("Other transaction".into()),
+        ..same
+    };
+    assert_ne!(
+        normalize(&different_id).fingerprint(),
+        normalize(&different_body).fingerprint()
+    );
+}
 
-    let mut missing = input(
-        "Begin forwarded message:\nFrom: alert@example-bank.test\nSubject: Alert\nDate: 2026-12-09\n\nOne word Two\n",
-    );
-    let fingerprint = normalize(&missing).fingerprint();
-    missing.message_id = Some("other-wrapper@example.test".into());
-    assert_eq!(normalize(&missing).fingerprint(), fingerprint);
-    missing.text = missing
-        .text
-        .map(|text| text.replace("2026-12-09", "2026-12-10"));
-    assert_ne!(normalize(&missing).fingerprint(), fingerprint);
+#[test]
+fn different_forward_styles_have_different_hard_fingerprints() {
+    let mut direct = direct_alert();
+    direct.message_id = Some("txn-1@example-bank.test".into());
+    let mut fingerprints = std::collections::HashSet::from([normalize(&direct).fingerprint()]);
+    for (mut forward, _) in inline_forwards() {
+        let original = normalize(&forward).fingerprint();
+        assert!(fingerprints.insert(original.clone()));
+        forward.message_id = Some("another-wrapper@example.test".into());
+        assert_eq!(normalize(&forward).fingerprint(), original);
+    }
 }
 
 fn direct_alert() -> EmailInput {
@@ -237,7 +283,7 @@ fn ordered_model_fallback_always_creates_a_draft() {
 fn gmail_confirmation_requires_direct_google_message_and_google_link() {
     let mut mail = EmailInput {
         from: "forwarding-noreply@google.com".into(),
-        subject: "(#123456789) Gmail Forwarding Confirmation".into(),
+        subject: "(#123456789) Gmail – Bestätigung der Weiterleitung".into(),
         html: Some("<p>Review <a href=\"https://mail-settings.google.com/mail/vf-placeholder\">request</a></p>".into()),
         ..EmailInput::default()
     };
@@ -256,6 +302,35 @@ fn gmail_confirmation_requires_direct_google_message_and_google_link() {
     assert!(
         parse(&mail, &Lookups::default())
             .gmail_confirmation
+            .is_none()
+    );
+}
+
+#[test]
+fn extracts_html_when_plain_text_is_a_stub_and_omits_absent_card_metadata() {
+    let mut mail = direct_alert();
+    mail.text = Some("Please view this email in your browser.".into());
+    let alert = ORIGINAL.lines().take(4).collect::<Vec<_>>().join("<br>");
+    mail.html = Some(format!("<p>{alert}</p>"));
+
+    let missing = parse(&mail, &Lookups::default());
+    assert_eq!(missing.review_reason, Some("account_mapping"));
+    assert!(missing.snippet.contains("Fictional Mart"));
+    assert_eq!(missing.parsed_fields.unwrap().amount, "12.40");
+
+    let lookups = Lookups {
+        account_hints: vec![AccountHint {
+            bank: "example-bank".into(),
+            card_last4: String::new(),
+            account: "Assets:Bank".into(),
+        }],
+        ..Lookups::default()
+    };
+    let mapped = parse(&mail, &lookups);
+    assert_eq!(mapped.fingerprint, missing.fingerprint);
+    assert!(
+        json!(mapped.op_body)["entry"]["meta"]
+            .get("card_last4")
             .is_none()
     );
 }
