@@ -10,4 +10,5 @@ export interface Bindings {
   APPLE_APP_ID: string
   MAIL_FROM: string
   JWT_SECRET: string
+  RAW_EMAIL_KEY?: string
 }

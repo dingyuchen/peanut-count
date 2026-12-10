@@ -150,6 +150,39 @@ export class Registry {
     ])
     return token
   }
+  async inboundUser(token: string) {
+    return this.query(`SELECT a.user_id FROM inbound_aliases a JOIN users u ON u.id=a.user_id
+      WHERE a.token=? AND a.revoked_at IS NULL AND u.deleting=0`, token).first<string>('user_id')
+  }
+  async allowInbound(token: string) {
+    const t = now()
+    const key = await hash('inbound:' + token)
+    const [, result] = await this.db.batch<{ count: number }>([
+      this.query('DELETE FROM rate_limits WHERE expires_at <= ?', t),
+      this.query(`INSERT INTO rate_limits(key,count,expires_at) VALUES(?,1,?)
+        ON CONFLICT(key) DO UPDATE SET count=min(count+1, 61) RETURNING count`, key, t + 3600),
+    ])
+    return result.results[0].count <= 60
+  }
+  async inboundTrust(user: string, email: string, domain: string) {
+    return (await this.query(`SELECT
+      EXISTS(SELECT 1 FROM user_emails WHERE user_id=? AND email=? AND verified_at IS NOT NULL) AS verified,
+      EXISTS(SELECT 1 FROM allowed_senders WHERE user_id=? AND domain=?) AS allowlisted`,
+    user, email, user, domain).first<{ verified: number; allowlisted: number }>())!
+  }
+  async allowedSenders(user: string) {
+    const rows = await this.query('SELECT domain FROM allowed_senders WHERE user_id=? ORDER BY domain', user)
+      .all<{ domain: string }>()
+    return rows.results.map(row => row.domain)
+  }
+  async setAllowedSender(user: string, domain: string, allowed: boolean) {
+    if (allowed) {
+      await this.query(`INSERT OR IGNORE INTO allowed_senders(user_id,domain)
+        SELECT id,? FROM users WHERE id=? AND deleting=0`, domain, user).run()
+    } else {
+      await this.query('DELETE FROM allowed_senders WHERE user_id=? AND domain=?', user, domain).run()
+    }
+  }
   async pendingDeletions(limit: number) {
     const rows = await this.query('SELECT id FROM users WHERE deleting=1 LIMIT ?', limit).all<{ id: string }>()
     return rows.results.map(row => row.id)

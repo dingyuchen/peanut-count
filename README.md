@@ -76,10 +76,20 @@ Preserve an existing `.dev.vars` when restarting. The compatibility date for dep
 | `GET /v1/sync?since=0&limit=500` | Read `ops` ordered by `seq`, plus `head` and `more`. |
 | `POST /v1/sync` | Send `{device_id, base_seq, ops: [{op_id, body}]}`: at most 500 ops and 2 MiB, otherwise 413 `too_large`. Inspect each accepted or rejected result and pull the gap. Besides the PLAN §5 codes, a rejection can carry `internal` when the ledger core failed on that op; the other ops in the push are still processed. |
 | `GET /v1/export.beancount` | Download the current ledger as Beancount text. A ledger that cannot be exported (for example, an amount beyond Beancount's decimal precision) returns 422 with the core's error code. |
-| `GET /v1/me`, `POST /v1/me/inbound/rotate` | Read or rotate the account's inbound address. Incoming mail handling belongs to M4. |
-| `DELETE /v1/me` | Delete the account's R2 snapshots, DO storage and registry rows. If a step fails, the request can be retried, and a cron trigger (every 30 minutes) finishes any pending deletion. |
+| `GET /v1/me`, `POST /v1/me/inbound/rotate` | Read or rotate the account's inbound address. |
+| `GET /v1/inbox?limit=50` | List unparsed notices and Gmail forwarding confirmations as `{items, next_cursor}`. Pass the URL-encoded `next_cursor` as `before` to read the next page. |
+| `GET /v1/settings/allowlist`, `PUT/DELETE /v1/settings/allowlist/<domain>` | List `{domains}` or add or remove an exact sender domain. |
+| `GET /v1/settings/account-hints`, `PUT/DELETE /v1/settings/account-hints/<bank>/<last4>` | List `{account_hints}` or set or delete a mapping. Send `{account}` on PUT. Use `default` in the URL for a bank-wide fallback. |
+| `GET /v1/settings/category-rules`, `PUT/DELETE /v1/settings/category-rules/<id>` | List `{category_rules}` or set or delete a rule. Send `{priority, match, account}` on PUT. Higher priorities win, with rule ID breaking ties. `match` is a case-insensitive merchant substring. |
+| `DELETE /v1/me` | Delete the account's R2 snapshots and archived emails, DO storage and registry rows. If a step fails, the request can be retried, and a cron trigger (every 30 minutes) finishes any pending deletion. |
 
 Use `Authorization: Bearer <access_token>` for sync, export and account endpoints. Access tokens last 15 minutes. Replaying a rotated refresh token revokes that login's session family. The exception is a retry within 60 seconds whose replacement token was never used, as when a response is lost: it receives a fresh replacement, and the unused one is revoked. Request bodies other than sync pushes are capped at 64 KiB. The DO schedules a backup ten minutes after the first write since its last one. It writes the gzipped op-log to `users/<user_id>/latest.ndjson.gz` and `users/<user_id>/daily/<UTC date>.ndjson.gz`, and the Beancount export to the matching `.beancount` keys. It keeps 30 daily snapshots. The op-log is written even when the export fails.
+
+**Incoming email.** Set up Cloudflare as the receiving MX for `INGEST_DOMAIN` and route incoming addresses on that domain to the Worker. The Worker accepts up to 60 messages per token per hour and 512 KiB per message. It accepts manual forwards from a verified account address with aligned DKIM or SPF on the matching envelope sender. Auto-forwarded bank alerts and Gmail confirmations require aligned DKIM in Cloudflare's first authentication result. The parser receives the message body and discards attachments. [Cloudflare Email Routing Workers API](https://developers.cloudflare.com/email-service/api/route-emails/email-handler/)
+
+Account hints identify an open source account. The core checks category rules, merchant aliases and confirmed payee history before falling back to `Expenses:Uncategorized`. Successful entries sync as drafts. Unparsed notices and ledger-rule failures appear in the inbox. Only the synthetic Example Bank format is bundled. [Issuer template checklist](crates/peanut-core/templates/README.md)
+
+To opt into temporary raw MIME storage, set the `RAW_EMAIL_KEY` Worker secret to an unpadded base64url encoding of 32 random bytes. The Worker stores AES-GCM ciphertext under `users/<user_id>/emails/`. The ledger alarm deletes it after 14 days. Leave the secret unset to disable raw storage.
 
 ## Build and start a ledger
 

@@ -1,9 +1,11 @@
 import { DurableObject } from 'cloudflare:workers'
 import type { Bindings } from './env'
-import type { Applied, Json, Op } from './core'
+import type { AccountHint, Applied, CategoryRule, EmailLookups, Json, Op } from './core'
 import { ledgerCore } from './core-wasm'
-import { schemaV1 } from './ledger-schema'
+import type { EmailInput } from './email'
+import { schemaV1, schemaV2 } from './ledger-schema'
 import { errorCode, uuid } from './http'
+import { encryptRawEmail, rawEmailTtl } from './raw-email'
 import { Registry } from './registry'
 
 type Stored = { seq: number; op_id: string; body: string }
@@ -14,7 +16,7 @@ type Rejection = { op_id: string; code: RejectionCode; reason: string }
 export type ExportResult = { beancount: string } | { error: { code: string; message: string } }
 const backupDelay = 10 * 60_000
 export const dailySnapshots = 30
-export const schemaVersion = 1
+export const schemaVersion = 2
 
 // workerd currently rejects PRAGMA user_version with SQLITE_AUTH, so the version is also kept in the
 // synchronous KV store (same SQLite transaction). Taking the max keeps both paths in step.
@@ -27,8 +29,9 @@ export function migrate(storage: DurableObjectStorage) {
       if (!(error instanceof Error) || !error.message.includes('SQLITE_AUTH')) throw error
     }
     const version = Math.max(pragma ?? 0, storage.kv.get<number>('user_version') ?? 0)
+    if (version > schemaVersion) throw new Error(`Unsupported ledger schema version ${version}`)
     if (version === 0) storage.sql.exec(schemaV1)
-    else if (version !== schemaVersion) throw new Error(`Unsupported ledger schema version ${version}`)
+    if (version < 2) storage.sql.exec(schemaV2)
     storage.kv.put('user_version', schemaVersion)
     if (pragma !== null && pragma !== schemaVersion) storage.sql.exec(`PRAGMA user_version = ${schemaVersion}`)
     return version
@@ -97,6 +100,14 @@ export class UserLedger extends DurableObject<Bindings> {
     }
     for (const change of result.status_changes)
       this.sql.exec('UPDATE directives SET status = ? WHERE id = ?', change.status, change.id)
+    for (const change of result.alias_changes ?? []) {
+      if (change.alias) {
+        this.sql.exec('INSERT OR REPLACE INTO merchant_aliases(pattern,payee,account) VALUES(?,?,?)',
+          change.pattern, change.alias.payee, change.alias.account)
+      } else {
+        this.sql.exec('DELETE FROM merchant_aliases WHERE pattern = ?', change.pattern)
+      }
+    }
   }
 
   // Run inside transactionSync. `history` is the committed op list; the accepted op is appended to it last,
@@ -148,8 +159,13 @@ export class UserLedger extends DurableObject<Bindings> {
     }
   }
 
-  private async scheduleBackup() {
-    if (await this.ctx.storage.getAlarm() === null) await this.ctx.storage.setAlarm(Date.now() + backupDelay)
+  private async scheduleAlarm(deadline: number) {
+    const alarm = await this.ctx.storage.getAlarm()
+    if (alarm === null || alarm > deadline) await this.ctx.storage.setAlarm(deadline)
+  }
+
+  private scheduleBackup() {
+    return this.scheduleAlarm(Date.now() + backupDelay)
   }
 
   // Writes users/<id>/latest.* and users/<id>/daily/<UTC date>.*, then keeps only the newest
@@ -159,6 +175,7 @@ export class UserLedger extends DurableObject<Bindings> {
     await this.ctx.blockConcurrencyWhile(async () => {
       const owner = this.ctx.storage.kv.get<string>('owner')
       if (!owner) return
+      await this.pruneRawEmail()
       const head = String(this.head())
       const log = this.sql.exec<Stored & { author: string; created_at: string }>('SELECT * FROM ledger_ops ORDER BY seq')
         .toArray().map(row => JSON.stringify({ ...row, body: JSON.parse(row.body) })).join('\n')
@@ -179,6 +196,19 @@ export class UserLedger extends DurableObject<Bindings> {
       }
       await this.pruneDaily(prefix + 'daily/', day)
     })
+  }
+
+  private async pruneRawEmail() {
+    const cutoff = new Date().toISOString()
+    const due = this.sql.exec<{ raw_r2_key: string }>(`SELECT raw_r2_key FROM ingest_emails
+      WHERE expires_at <= ? AND raw_r2_key IS NOT NULL`, cutoff).toArray()
+    for (let i = 0; i < due.length; i += 1000) {
+      await this.env.BACKUPS.delete(due.slice(i, i + 1000).map(row => row.raw_r2_key))
+    }
+    this.sql.exec('UPDATE ingest_emails SET raw_r2_key=NULL, expires_at=NULL WHERE expires_at <= ?', cutoff)
+    const next = this.sql.exec<{ expires_at: string }>(`SELECT expires_at FROM ingest_emails
+      WHERE expires_at IS NOT NULL ORDER BY expires_at LIMIT 1`).toArray()[0]
+    if (next) await this.scheduleAlarm(Date.parse(next.expires_at))
   }
 
   private async pruneDaily(prefix: string, today: string) {
@@ -211,5 +241,125 @@ export class UserLedger extends DurableObject<Bindings> {
     })
   }
 
-  ingestEmail(): never { throw new Error('TODO(M4): email ingestion') }
+  emailSettings() {
+    return {
+      account_hints: this.sql.exec<AccountHint>('SELECT bank,card_last4,account FROM account_hints ORDER BY bank,card_last4').toArray(),
+      category_rules: this.sql.exec<CategoryRule>('SELECT id,priority,match,account FROM category_rules ORDER BY priority DESC,id').toArray(),
+    }
+  }
+
+  setAccountHint(bank: string, last4: string, account: string | null) {
+    if (!this.ctx.storage.kv.get('owner')) throw new Error('Uninitialized ledger')
+    if (account === null) this.sql.exec('DELETE FROM account_hints WHERE bank=? AND card_last4=?', bank, last4)
+    else this.sql.exec('INSERT OR REPLACE INTO account_hints(bank,card_last4,account) VALUES(?,?,?)', bank, last4, account)
+  }
+
+  setCategoryRule(id: string, rule: Omit<CategoryRule, 'id'> | null) {
+    if (!this.ctx.storage.kv.get('owner')) throw new Error('Uninitialized ledger')
+    if (!rule) this.sql.exec('DELETE FROM category_rules WHERE id=?', id)
+    else this.sql.exec('INSERT OR REPLACE INTO category_rules(id,priority,match,account) VALUES(?,?,?,?)',
+      id, rule.priority, rule.match, rule.account)
+  }
+
+  private emailLookups(): EmailLookups {
+    return {
+      ...this.emailSettings(),
+      merchant_aliases: this.sql.exec<EmailLookups['merchant_aliases'][number]>(
+        'SELECT pattern,payee,account FROM merchant_aliases ORDER BY pattern',
+      ).toArray(),
+      payee_history: this.sql.exec<EmailLookups['payee_history'][number]>(`SELECT d.payee,
+          source.account AS source_account, counter.account AS account
+        FROM directives d
+        JOIN postings source ON source.directive_id=d.id
+        JOIN postings counter ON counter.directive_id=d.id AND source.idx<>counter.idx
+        WHERE d.type='transaction' AND d.status='active' AND d.flag='*' AND d.payee IS NOT NULL
+          AND EXISTS(SELECT 1 FROM account_hints h WHERE h.account=source.account)
+          AND (SELECT count(*) FROM postings p WHERE p.directive_id=d.id)=2
+        ORDER BY d.date DESC, d.id DESC, source.idx`).toArray(),
+    }
+  }
+
+  inbox(limit: number, before: { received_at: string; fingerprint: string } | null) {
+    const rows = this.sql.exec<{
+      fingerprint: string; received_at: string; sender: string; subject: string | null
+      snippet: string | null; gmail_code: string | null; gmail_link: string | null
+    }>(`SELECT fingerprint,received_at,sender,subject,snippet,gmail_code,gmail_link FROM ingest_emails
+        WHERE (status='needs_review' OR gmail_code IS NOT NULL)
+          AND (received_at, fingerprint) < (?,?)
+        ORDER BY received_at DESC,fingerprint DESC LIMIT ?`,
+    before?.received_at ?? '~', before?.fingerprint ?? '', limit + 1).toArray()
+    const last = rows[limit - 1]
+    return {
+      items: rows.slice(0, limit).map(({ gmail_code, gmail_link, ...row }) =>
+        gmail_code && gmail_link
+          ? { ...row, status: 'gmail_confirmation' as const, gmail_confirmation: { code: gmail_code, link: gmail_link } }
+          : { ...row, status: 'needs_review' as const }),
+      next_cursor: rows.length > limit ? `${last.received_at}/${last.fingerprint}` : null,
+    }
+  }
+
+  ingestEmail(email: EmailInput, raw: ArrayBuffer | null) {
+    // Serialize the optional R2 write with alarm and destroy so deletion cannot leave a new object behind.
+    return this.ctx.blockConcurrencyWhile(async () => {
+      const owner = this.ctx.storage.kv.get<string>('owner')
+      if (!owner) throw new Error('Uninitialized ledger')
+      const { RAW_EMAIL_KEY: key } = this.env
+      const received = Date.now()
+      const result = this.ctx.storage.transactionSync(() => {
+        const core = ledgerCore()
+        const { fingerprint } = core.fingerprint(email)
+        const seen = this.sql.exec('SELECT 1 FROM ingest_emails WHERE fingerprint=?', fingerprint).toArray()
+        if (seen.length) return { status: 'duplicate' as const, fingerprint }
+        const parsed = core.parseEmail(email, this.emailLookups())
+        let status: 'parsed' | 'needs_review' | 'ignored' = 'needs_review'
+        let directive: string | null = null
+        if (parsed.status === 'parsed') {
+          const op = this.matchEmail({ op_id: emailOpId(received), body: parsed.op_body })
+          try {
+            this.append('email', op, this.history())
+            status = 'parsed'
+            directive = op.op_id
+          } catch (err) {
+            // Mapping may refer to a closed/unopened account. Keep it in the inbox so it can be corrected.
+            if (errorCode(err) !== 'invariant') throw err
+          }
+        }
+        const gmail = parsed.status === 'gmail_confirmation' ? parsed.gmail_confirmation : null
+        if (gmail) status = 'ignored'
+        const expires = raw && key ? received + rawEmailTtl : null
+        const path = expires === null ? null : `users/${owner}/emails/${fingerprint}.mime.enc`
+        const expiresAt = expires === null ? null : new Date(expires).toISOString()
+        this.sql.exec(`INSERT INTO ingest_emails(fingerprint,received_at,sender,subject,status,directive_id,
+            raw_r2_key,expires_at,snippet,gmail_code,gmail_link) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+        fingerprint, new Date(received).toISOString(), email.from, email.subject.slice(0, 512), status,
+        directive, path, expiresAt, status === 'needs_review' ? parsed.snippet : null, gmail?.code ?? null, gmail?.link ?? null)
+        return { status, fingerprint, path, expires, expiresAt }
+      })
+      if (result.status === 'parsed') await this.scheduleBackup()
+      if (raw && key && result.path && result.expires !== null && result.expiresAt) {
+        // Persist cleanup tracking before writing ciphertext. A failed or ambiguous put is safe to expire.
+        await this.scheduleAlarm(result.expires)
+        try {
+          const bytes = await encryptRawEmail(key, raw, result.path)
+          await this.env.BACKUPS.put(result.path, bytes, {
+            httpMetadata: { contentType: 'application/octet-stream' },
+            customMetadata: { expires_at: result.expiresAt },
+          })
+        } catch {
+          console.error('Optional encrypted email archive write failed')
+        }
+      }
+      return { status: result.status, fingerprint: result.fingerprint }
+    })
+  }
+
+  private matchEmail(op: Op) {
+    // TODO(M5): run the candidate matcher here against the same transaction's ledger state.
+    return op
+  }
+}
+
+function emailOpId(timestamp: number) {
+  const time = timestamp.toString(16).padStart(12, '0')
+  return `${time.slice(0, 8)}-${time.slice(8)}-7${crypto.randomUUID().slice(15)}`
 }

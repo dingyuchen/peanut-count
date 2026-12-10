@@ -1,17 +1,10 @@
-use std::collections::HashSet;
-
-use peanut_core::ledger::{Entry, Ledger, Record};
+use peanut_core::email::{self, EmailInput, Lookups};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 const FORMAT: u32 = 1;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Op {
-    op_id: String,
-    body: Entry,
-}
+mod email_v1_compat;
+use email_v1_compat::{Op, build, canonical_body};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,9 +72,19 @@ fn dispatch(name: &[u8], input: &[u8]) -> Result<Value, CallError> {
             let Apply { mut ops, op } = decode(input)?;
             let id = op.op_id.clone();
             ops.push(op);
-            let ledger = build(ops)?;
-            let body = ledger.canonical_entry(&id)?;
+            let (ledger, annotations) = build(ops)?;
+            let annotation = annotations.get(&id);
+            if annotation.is_some() {
+                ledger.validate_export()?;
+            }
+            let body = canonical_body(ledger.canonical_entry(&id)?, annotation);
             let (directive, postings) = ledger.materialize(&id)?;
+            let mut directive = json!(directive);
+            if let Some(annotation) = annotation {
+                directive["flag"] = json!(annotation.flag);
+                directive["links"] = json!(json!(annotation.links).to_string());
+                directive["meta"] = json!(json!(annotation.meta).to_string());
+            }
             Ok(json!({
                 "body": body,
                 "directives": [directive],
@@ -96,9 +99,23 @@ fn dispatch(name: &[u8], input: &[u8]) -> Result<Value, CallError> {
         }
         "ledger.export" => {
             let History { ops } = decode(input)?;
-            let ledger = build(ops)?;
+            let (ledger, annotations) = build(ops)?;
             ledger.validate_export()?;
-            Ok(json!({ "beancount": ledger.export() }))
+            Ok(json!({ "beancount": ledger.export_with_email_annotations(&annotations) }))
+        }
+        "email.fingerprint" => {
+            let email: EmailInput = decode(input)?;
+            Ok(json!({ "fingerprint": email::normalize(&email).fingerprint() }))
+        }
+        "email.parse" => {
+            #[derive(Deserialize)]
+            struct ParseEmail {
+                email: EmailInput,
+                #[serde(default)]
+                lookups: Lookups,
+            }
+            let ParseEmail { email, lookups } = decode(input)?;
+            Ok(json!(email::parse(&email, &lookups)))
         }
         _ => Err(CallError::schema(format!("unknown core function {name:?}"))),
     }
@@ -106,28 +123,6 @@ fn dispatch(name: &[u8], input: &[u8]) -> Result<Value, CallError> {
 
 fn decode<T: DeserializeOwned>(input: &[u8]) -> Result<T, CallError> {
     serde_json::from_slice(input).map_err(|error| CallError::schema(error.to_string()))
-}
-
-fn build(ops: Vec<Op>) -> Result<Ledger, CallError> {
-    let mut seen = HashSet::with_capacity(ops.len());
-    for op in &ops {
-        if op.op_id.is_empty() || op.op_id.chars().any(char::is_control) {
-            return Err(CallError::schema(
-                "op_id must be nonempty and contain no control characters",
-            ));
-        }
-        if !seen.insert(&op.op_id) {
-            return Err(anyhow::anyhow!("duplicate op_id {}", op.op_id).into());
-        }
-    }
-    let records = ops
-        .into_iter()
-        .map(|op| Record {
-            id: op.op_id,
-            entry: op.body,
-        })
-        .collect();
-    Ok(Ledger::build(records)?)
 }
 
 #[cfg(test)]

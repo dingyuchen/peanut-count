@@ -46,5 +46,8 @@ jobs:
       - name: Build WASM and run other workspace tests
         run: npx turbo run test --filter='!peanut-count-rust' --filter='!peanut-count' --filter='!peanut-core' --filter='!peanut-core-wasm'
 
+      - name: Report email-capable WASM size
+        run: wc -c crates/peanut-core-wasm/dist/peanut_core.wasm
+
       - name: Typecheck TypeScript workspaces
         run: npx turbo run typecheck

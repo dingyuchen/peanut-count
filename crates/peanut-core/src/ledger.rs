@@ -664,6 +664,14 @@ impl Ledger {
     }
 
     pub fn export(&self) -> String {
+        self.export_with_email_annotations(&BTreeMap::new())
+    }
+
+    // Compatibility for M4 on the v1 ledger. M2 exports these fields from Entry itself.
+    pub fn export_with_email_annotations(
+        &self,
+        annotations: &BTreeMap<String, crate::email::TransactionAnnotations>,
+    ) -> String {
         use std::fmt::Write;
         let mut out = String::new();
         for record in &self.records {
@@ -707,11 +715,24 @@ impl Ledger {
                 }
                 Entry::Transaction { .. } | Entry::Reverse { .. } => {
                     let transaction = &self.transactions[&record.id];
-                    write!(out, "{date} * ").unwrap();
+                    let annotation = annotations.get(&record.id);
+                    let flag = annotation.map_or("*", |value| value.flag.as_str());
+                    write!(out, "{date} {flag} ").unwrap();
                     if let Some(payee) = &transaction.payee {
                         write!(out, "{} ", quoted(payee)).unwrap();
                     }
-                    writeln!(out, "{}", quoted(&transaction.narration)).unwrap();
+                    write!(out, "{}", quoted(&transaction.narration)).unwrap();
+                    if let Some(annotation) = annotation {
+                        for link in &annotation.links {
+                            write!(out, " ^{link}").unwrap();
+                        }
+                    }
+                    out.push('\n');
+                    if let Some(annotation) = annotation {
+                        for (key, value) in &annotation.meta {
+                            writeln!(out, "  {key}: {}", quoted(value)).unwrap();
+                        }
+                    }
                     for line in &transaction.postings {
                         let posting = &line.posting;
                         write!(

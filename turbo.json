@@ -29,7 +29,8 @@
       "dependsOn": ["^build"]
     },
     "peanut-count-edge#test": {
-      "dependsOn": ["^build"]
+      "dependsOn": ["^build"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/crates/peanut-core/templates/**"]
     },
     "peanut-count-edge#lint": {
       "dependsOn": ["^build"]
