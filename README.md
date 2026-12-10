@@ -10,6 +10,7 @@ the shared history. Beancount text is generated on demand.
 | Directory | Component |
 | --- | --- |
 | [services/server](services/server) | Rust CLI, ledger, sync, and MCP server |
+| [services/edge](services/edge) | Cloudflare sync, passkeys, magic links and ledger backups |
 | [apps/ios](apps/ios) | React Native iOS client with PDF statement import |
 | [training/statement-parser](training/statement-parser) | Training and evaluation for statement-row classification |
 
@@ -29,7 +30,8 @@ npm run check
 
 Turborepo discovers the Cargo and uv workspaces through experimental
 integrations. The default build produces the Rust debug binary. Run
-`npm run build -- --release` to build with the same release profile as CI.
+`npx turbo run build --filter='!peanut-count-edge' -- --release` to build with the same
+release profile as CI (the edge Worker's `wrangler` build takes no `--release` flag).
 Locally, Turbo can narrow Rust tests to affected crates. CI runs
 `cargo test --workspace --locked` on every build and uses Turbo to run other
 workspace tests, including the mobile app's `node --test` suite.
@@ -38,6 +40,40 @@ The statement parser has no runtime dependencies and uses locked ty for
 Run `uv lock` after changing Python workspace metadata or dependencies.
 Turbo caches the final Rust binary and task logs. Keep native iOS builds
 in the [iOS setup guide](apps/ios/README.md).
+
+## Edge service
+
+The Cloudflare Worker authenticates devices, assigns a per-user sync sequence in a SQLite Durable Object and backs up the op-log and Beancount export to R2. From the repository root, install the workspaces and start the local Worker.
+
+```sh
+npm ci
+cd services/edge
+umask 077
+echo "JWT_SECRET=$(openssl rand -hex 32)" > .dev.vars
+npx wrangler d1 migrations apply REGISTRY --local
+npm run dev
+```
+
+Preserve an existing `.dev.vars` when restarting. The compatibility date for deployment is in `wrangler.jsonc`. The test suite uses the workerd version bundled with the pinned Workers Vitest pool. From the repository root run `npx turbo run build lint test --filter=peanut-count-edge` to bundle the Worker and exercise the HTTP, D1, SQLite and R2 paths.
+
+**Core integration.** Until M1 is merged, production ledger initialization, writes and export require enabling the marked imports in `services/edge/src/core-wasm.ts`, adding the `@peanut/core-wasm` workspace dependency and building its WASM artifact. The tests inject a deterministic fixture core. Provisioning opens `Assets:Cash` and `Expenses:Uncategorized` as ordinary sync ops authored by `system`.
+
+**Cloud configuration.** Create the D1 database and R2 bucket named in `wrangler.jsonc`, replace the placeholder database ID, configure the app and ingest hostnames, Apple application identifier and a sender on an onboarded Email Sending domain. Set the production signing secret with `npx wrangler secret put JWT_SECRET` and apply `npx wrangler d1 migrations apply REGISTRY --remote` before deploying. Magic links use the `EMAIL` send binding. [Cloudflare Email Sending Workers API](https://developers.cloudflare.com/email-service/api/send-emails/workers-api/)
+
+| HTTP endpoint | Request and result |
+| --- | --- |
+| `POST /v1/auth/magic/request` | Send `{email}`. The email contains a 15-minute link with the token in its URL fragment. |
+| `POST /v1/auth/magic/verify` | Send `{token, device_id}` to sign in or create the account. To add a verified address to an existing account, use its bearer token for both request and verification. |
+| `POST /v1/auth/passkey/{register,login}/options` | Send `{device_id}`. Pass `options` to the authenticator and keep `challenge_id`. Authenticated registration enrolls another passkey for that user. |
+| `POST /v1/auth/passkey/{register,login}/verify` | Send `{challenge_id, response}`. For enrollment, include the account's bearer token. |
+| `POST /v1/auth/refresh` | Send `{refresh_token}`. Successful sign-in and refresh return `user_id`, `device_id`, `access_token`, `expires_in` and a new `refresh_token`. Store the replacement before the next refresh. |
+| `GET /v1/sync?since=0&limit=500` | Read `ops` ordered by `seq`, plus `head` and `more`. |
+| `POST /v1/sync` | Send `{device_id, base_seq, ops: [{op_id, body}]}`. Inspect each accepted or rejected result and pull the gap. |
+| `GET /v1/export.beancount` | Download the current ledger as Beancount text. |
+| `GET /v1/me`, `POST /v1/me/inbound/rotate` | Read or rotate the account's inbound address. Incoming mail handling belongs to M4. |
+| `DELETE /v1/me` | Delete the account's R2 snapshots, DO storage and registry rows. |
+
+Use `Authorization: Bearer <access_token>` for sync, export and account endpoints. Access tokens last 15 minutes. Replaying a rotated refresh token revokes that login's session family. The DO schedules a snapshot ten minutes after the first write since its last backup, under `users/<user_id>/<head>.ndjson.gz` (gzipped op-log) and `.beancount`.
 
 ## Build and start a ledger
 
