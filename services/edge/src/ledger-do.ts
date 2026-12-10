@@ -5,6 +5,8 @@ import { ledgerCore } from './core-wasm'
 import { schemaV1 } from './ledger-schema'
 import { errorCode, uuid } from './http'
 import { Registry } from './registry'
+import { matchesExportTag, utcDay } from './beancount-export'
+import { writeLedgerBackup } from './ledger-backups'
 
 type Stored = { seq: number; op_id: string; body: string }
 // `internal` (the core failed on this op) is an edge extension to the PLAN §5 codes; see README.
@@ -13,7 +15,6 @@ type RejectionCode = typeof rejectable[number]
 type Rejection = { op_id: string; code: RejectionCode; reason: string }
 export type ExportResult = { beancount: string } | { error: { code: string; message: string } }
 const backupDelay = 10 * 60_000
-export const dailySnapshots = 30
 export const schemaVersion = 1
 
 // workerd currently rejects PRAGMA user_version with SQLITE_AUTH, so the version is also kept in the
@@ -33,10 +34,6 @@ export function migrate(storage: DurableObjectStorage) {
     if (pragma !== null && pragma !== schemaVersion) storage.sql.exec(`PRAGMA user_version = ${schemaVersion}`)
     return version
   })
-}
-
-async function gzip(text: string) {
-  return new Response(new Blob([text]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer()
 }
 
 export class UserLedger extends DurableObject<Bindings> {
@@ -155,17 +152,30 @@ export class UserLedger extends DurableObject<Bindings> {
     }
   }
 
+  conditionalExport(condition: string | null) {
+    // Read the head and render synchronously in this RPC so the tag describes this exact snapshot.
+    const etag = `"beancount-v1-${this.ctx.id.toString()}-${this.head()}"`
+    const exported = this.exportBeancount()
+    if ('error' in exported) return exported
+    return matchesExportTag(condition, etag) ? { etag } : { ...exported, etag }
+  }
+
   private async scheduleBackup() {
     if (await this.ctx.storage.getAlarm() === null) await this.ctx.storage.setAlarm(Date.now() + backupDelay)
   }
 
-  // Writes users/<id>/latest.* and users/<id>/daily/<UTC date>.*, then keeps only the newest
-  // `dailySnapshots` days. The op-log is written first and independently: it is the authoritative backup,
-  // and a ledger that cannot be exported must not stop it.
+  async queueDailyExport() {
+    await this.ctx.blockConcurrencyWhile(async () => {
+      if (this.ctx.storage.kv.get('owner') && this.ctx.storage.kv.get('last_export_day') !== utcDay())
+        await this.scheduleBackup()
+    })
+  }
+
   async alarm() {
     await this.ctx.blockConcurrencyWhile(async () => {
       const owner = this.ctx.storage.kv.get<string>('owner')
       if (!owner) return
+      const day = utcDay()
       const head = String(this.head())
       const log = this.sql.exec<Stored & { author: string; created_at: string }>('SELECT * FROM ledger_ops ORDER BY seq')
         .toArray().map(row => JSON.stringify({ ...row, body: JSON.parse(row.body) })).join('\n')
@@ -173,31 +183,10 @@ export class UserLedger extends DurableObject<Bindings> {
       try { exported = this.exportBeancount() } catch (err) {
         exported = { error: { code: errorCode(err) ?? 'internal', message: 'Export failed' } }
       }
-      const prefix = `users/${owner}/`
-      const day = new Date(Date.now()).toISOString().slice(0, 10)
-      const archive = await gzip(log + '\n')
-      const ndjson = { httpMetadata: { contentType: 'application/x-ndjson' }, customMetadata: { head } }
-      await Promise.all([prefix + 'latest', `${prefix}daily/${day}`].map(key => this.env.BACKUPS.put(key + '.ndjson.gz', archive, ndjson)))
-      if ('beancount' in exported) {
-        const text = { httpMetadata: { contentType: 'text/plain; charset=utf-8' }, customMetadata: { head } }
-        await Promise.all([prefix + 'latest', `${prefix}daily/${day}`].map(key => this.env.BACKUPS.put(key + '.beancount', exported.beancount, text)))
-      } else {
-        console.error('Ledger backup skipped the Beancount export', exported.error.code)
-      }
-      await this.pruneDaily(prefix + 'daily/', day)
+      this.ctx.storage.kv.delete('last_export_day')
+      if (await writeLedgerBackup(this.env.BACKUPS, owner, day, head, log, exported))
+        this.ctx.storage.kv.put('last_export_day', day)
     })
-  }
-
-  private async pruneDaily(prefix: string, today: string) {
-    const oldest = new Date(Date.parse(today) - (dailySnapshots - 1) * 86_400_000).toISOString().slice(0, 10)
-    const stale: string[] = []
-    let cursor: string | undefined
-    do {
-      const page = await this.env.BACKUPS.list({ prefix, cursor })
-      for (const { key } of page.objects) if (key.slice(prefix.length, prefix.length + 10) < oldest) stale.push(key)
-      cursor = page.truncated ? page.cursor : undefined
-    } while (cursor)
-    for (let i = 0; i < stale.length; i += 1000) await this.env.BACKUPS.delete(stale.slice(i, i + 1000))
   }
 
   // Idempotent, so a failed deletion can be retried by the account owner or the scheduled sweeper.

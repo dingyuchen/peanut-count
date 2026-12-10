@@ -50,8 +50,12 @@ enum Command {
         #[arg(long)]
         account: Option<String>,
     },
-    /// Validate the visible ledger and print its Beancount representation.
-    Export,
+    /// Print the local or remote ledger as Beancount.
+    Export {
+        /// Download the edge ledger using saved login credentials.
+        #[arg(long)]
+        remote: bool,
+    },
     /// Exchange operations with the edge ledger.
     Sync {
         #[arg(long, env = "PEANUT_SYNC_URL")]
@@ -171,7 +175,12 @@ async fn main() -> Result<()> {
             }
             print_json(&snapshot.ledger.report(report.name(), account.as_deref())?)?;
         }
-        Command::Export => {
+        Command::Export { remote: true } => {
+            let mut out = BufWriter::new(io::stdout().lock());
+            edge_sync::export(&db, &mut out).await?;
+            out.flush()?;
+        }
+        Command::Export { remote: false } => {
             let snapshot = Store::open(&db)?.snapshot()?;
             ensure!(
                 snapshot.pending.iter().all(|item| item.conflict.is_none()),

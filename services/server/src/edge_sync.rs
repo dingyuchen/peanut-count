@@ -199,6 +199,25 @@ struct AuthenticatedEdge {
 }
 
 impl AuthenticatedEdge {
+    fn from_saved(path: &Path, edge: Option<Edge>) -> Result<Self> {
+        let credentials_path = sidecar(path, ".sync.json");
+        let credentials = load_credentials(&credentials_path)?
+            .context("run peanut-count login to save edge credentials")?;
+        let edge = match edge {
+            Some(edge) => edge,
+            None => Edge::new(&credentials.origin)?,
+        };
+        ensure!(
+            credentials.origin == edge.origin,
+            "saved credentials belong to a different edge origin"
+        );
+        Ok(Self {
+            edge,
+            session: credentials.session,
+            credentials_path: Some(credentials_path),
+        })
+    }
+
     async fn request<T: DeserializeOwned>(
         &mut self,
         method: Method,
@@ -206,6 +225,18 @@ impl AuthenticatedEdge {
         query: &[(&str, &str)],
         body: Option<Vec<u8>>,
     ) -> Result<T> {
+        decode(self.send(method, path, query, body).await?)
+            .await
+            .with_context(|| format!("edge {path}"))
+    }
+
+    async fn send(
+        &mut self,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<Vec<u8>>,
+    ) -> Result<Response> {
         let mut response = self
             .edge
             .send(
@@ -246,9 +277,7 @@ impl AuthenticatedEdge {
                 .send(method, path, query, Some(&self.session.access_token), body)
                 .await?;
         }
-        decode(response)
-            .await
-            .with_context(|| format!("edge {path}"))
+        Ok(response)
     }
 
     async fn pull(&mut self, store: &mut Store) -> Result<()> {
@@ -364,39 +393,55 @@ impl AuthenticatedEdge {
     }
 }
 
+pub async fn export(path: &Path, out: &mut impl Write) -> Result<()> {
+    let path = path
+        .canonicalize()
+        .context("locate the ledger used for login")?;
+    let _lock = lock(&path)?;
+    let mut client = AuthenticatedEdge::from_saved(&path, None)?;
+    let response = client
+        .send(Method::GET, "/v1/export.beancount", &[], None)
+        .await?;
+    let mut response = checked(response).await.context("edge Beancount export")?;
+    ensure!(
+        response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/plain")),
+        "edge Beancount export returned an unexpected content type"
+    );
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .context("read edge Beancount export")?
+    {
+        out.write_all(&chunk)?;
+    }
+    Ok(())
+}
+
 pub async fn sync(path: &Path, url: &str, token: Option<String>) -> Result<()> {
     let edge = Edge::new(url)?;
     let mut store = Store::open(path)?;
     let path = path.canonicalize()?;
     let _lock = lock(&path)?;
-    let (session, credentials_path) = match token {
+    let mut client = match token {
         Some(access_token) => {
             let claims = claims(&access_token)?;
-            (
-                Session {
+            AuthenticatedEdge {
+                edge,
+                session: Session {
                     access_token,
                     refresh_token: String::new(),
                     user_id: claims.sub,
                     device_id: claims.device_id,
                 },
-                None,
-            )
+                credentials_path: None,
+            }
         }
-        None => {
-            let credentials_path = sidecar(&path, ".sync.json");
-            let credentials = load_credentials(&credentials_path)?
-                .context("run peanut-count login or set PEANUT_SYNC_TOKEN")?;
-            ensure!(
-                credentials.origin == edge.origin,
-                "saved credentials belong to a different edge origin"
-            );
-            (credentials.session, Some(credentials_path))
-        }
-    };
-    let mut client = AuthenticatedEdge {
-        edge,
-        session,
-        credentials_path,
+        None => AuthenticatedEdge::from_saved(&path, Some(edge))?,
     };
     let me: Me = client.request(Method::GET, "/v1/me", &[], None).await?;
     ensure!(
@@ -490,15 +535,19 @@ pub async fn login(path: &Path, url: &str, email: &str) -> Result<()> {
 }
 
 async fn decode<T: DeserializeOwned>(response: Response) -> Result<T> {
-    let status = response.status();
-    let bytes = response.bytes().await?;
-    if !status.is_success() {
-        let details = serde_json::from_slice::<ApiError>(&bytes)
-            .ok()
-            .map(|error| format!("{}: {}", error.error.code, error.error.message));
-        return Err(HttpError { status, details }.into());
-    }
+    let bytes = checked(response).await?.bytes().await?;
     serde_json::from_slice(&bytes).context("invalid edge JSON response")
+}
+
+async fn checked(response: Response) -> Result<Response> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let details = serde_json::from_slice::<ApiError>(&response.bytes().await?)
+        .ok()
+        .map(|error| format!("{}: {}", error.error.code, error.error.message));
+    Err(HttpError { status, details }.into())
 }
 
 // These claims only supply request parameters. The edge verifies the signature and device.

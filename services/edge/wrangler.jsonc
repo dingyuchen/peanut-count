@@ -8,7 +8,7 @@
   "compatibility_date": "2026-12-10",
   "compatibility_flags": ["nodejs_compat"],
   "durable_objects": { "bindings": [{ "name": "LEDGER", "class_name": "UserLedger" }] },
-  // Finishes account deletions that failed part-way (users.deleting = 1).
+  // Retries account deletions and scans active ledgers for daily exports and lazy migrations.
   "triggers": { "crons": ["*/30 * * * *"] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["UserLedger"] }],
   "d1_databases": [{

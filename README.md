@@ -74,11 +74,26 @@ Preserve an existing `.dev.vars` when restarting. The compatibility date for dep
 | `POST /v1/auth/refresh` | Send `{refresh_token}`. Successful sign-in and refresh return `user_id`, `device_id`, `access_token`, `expires_in` and a new `refresh_token`. Store the replacement before the next refresh. While an account deletion is pending, refresh still works but the token only authorizes `DELETE /v1/me`. |
 | `GET /v1/sync?since=0&limit=500` | Read `ops` ordered by `seq`, plus `head` and `more`. |
 | `POST /v1/sync` | Send `{device_id, base_seq, ops: [{op_id, body}]}`: at most 500 ops and 2 MiB, otherwise 413 `too_large`. Inspect each accepted or rejected result and pull the gap. Besides the PLAN §5 codes, a rejection can carry `internal` when the ledger core failed on that op; the other ops in the push are still processed. |
-| `GET /v1/export.beancount` | Download the current ledger as Beancount text. A ledger that cannot be exported (for example, an amount beyond Beancount's decimal precision) returns 422 with the core's error code. |
+| `GET /v1/export.beancount` | Download the current ledger as UTF-8 text with a UTC-dated attachment filename. Send the returned `ETag` in `If-None-Match` to receive 304 when the ledger head is unchanged. A ledger that cannot be exported returns 422 with the core's error code. |
 | `GET /v1/me`, `POST /v1/me/inbound/rotate` | Read or rotate the account's inbound address. Incoming mail handling belongs to M4. |
 | `DELETE /v1/me` | Delete the account's R2 snapshots, DO storage and registry rows. If a step fails, the request can be retried, and a cron trigger (every 30 minutes) finishes any pending deletion. |
 
-Use `Authorization: Bearer <access_token>` for sync, export and account endpoints. Access tokens last 15 minutes. Replaying a rotated refresh token revokes that login's session family. The exception is a retry within 60 seconds whose replacement token was never used, as when a response is lost: it receives a fresh replacement, and the unused one is revoked. Request bodies other than sync pushes are capped at 64 KiB. The DO schedules a backup ten minutes after the first write since its last one. It writes the gzipped op-log to `users/<user_id>/latest.ndjson.gz` and `users/<user_id>/daily/<UTC date>.ndjson.gz`, and the Beancount export to the matching `.beancount` keys. It keeps 30 daily snapshots. The op-log is written even when the export fails.
+Use `Authorization: Bearer <access_token>` for sync, export and account endpoints. Access tokens last 15 minutes. Replaying a rotated refresh token revokes that login's session family. The exception is a retry within 60 seconds whose replacement token was never used, as when a response is lost: it receives a fresh replacement, and the unused one is revoked. Request bodies other than sync pushes are capped at 64 KiB.
+
+The ledger schedules a backup ten minutes after the first write since its last backup. The same 30-minute cron that retries deletions walks active D1 users in pages of 100, with up to five ledger calls at a time. It resumes from a stored cursor, runs lazy migrations as objects start, and schedules an alarm for initialized ledgers that still need an export for the UTC day. A failed fan-out call is logged and gets another chance on the next scan. Deletions are retried least recently attempted first, with untried accounts first. Worker error logs report how many accounts have been pending for more than one day.
+
+| Files under `users/<user_id>/` | Latest | Daily |
+| --- | --- | --- |
+| Gzipped op-log | `latest.ndjson.gz` | `daily/<UTC date>.ndjson.gz` |
+| Beancount | `exports/latest.beancount` | `exports/daily/<UTC date>.beancount` |
+
+The alarm retains daily files from the **last 30 calendar days**, including today in UTC. Both formats store the ledger sequence in R2's `head` custom metadata. If Beancount export fails, the latest and current-day Beancount files are cleared before the new op-log is written. Existing Beancount files from before the `exports/` layout age out with the original daily snapshots.
+
+### Optional GitHub mirror design
+
+A future opt-in mirror would store a GitHub repository URL, branch and path per account. It would encrypt the per-repository deploy token with AES-GCM using a Worker secret, a fresh nonce and the user ID as authenticated data. A fine-grained GitHub token with Contents write access to the selected private repository would serve as the deploy token.
+
+After a successful R2 export, a retryable job would read the latest export and use the GitHub Contents API at `api.github.com` to fetch and update the configured path. It would compare file bytes to avoid duplicate commits and supply the current blob SHA on updates so a concurrent edit fails safely. Failures would be logged without file contents or credentials and retried independently of the backup alarm. Disabling the mirror or deleting the account would remove its stored credentials. The mirrored file and its commit history would remain under the repository owner's control. M7 ships the R2 backup and HTTP download. The mirror is a design for a later release.
 
 ## Build and start a ledger
 
@@ -162,8 +177,9 @@ Additional directives use the same `add` command.
 Transactions can also include a `payee`, a `flag` (`*`, the default, or `!`
 for a draft), `tags`, `links`, and string `meta` values. Tags and links use
 letters, digits, `-`, `_`, `/` and `.`. Metadata keys start with a lowercase
-letter and have at least two characters. Budgets export as Fava
-`custom "budget"` directives. Only confirmed (`*`) transactions can be
+letter and have at least two characters. Budgets export as native Fava
+`custom "budget"` directives with an `operating_currency` option for each
+budget currency. Fava reads budgets through its built-in parser. Only confirmed (`*`) transactions can be
 reversed, each once, and a confirmed transaction cannot carry
 `possible_duplicate_of` metadata. To replace a draft transaction or budget,
 run `peanut-count amend UUID < replacement.json` with the complete replacement
@@ -176,6 +192,7 @@ selling with cost basis, and BQL are outside this release.
 ```sh
 peanut-count export > ledger.beancount
 bean-check ledger.beancount
+fava ledger.beancount
 ```
 
 The exporter includes booked costs and lot labels, and checks that the data
@@ -207,6 +224,11 @@ For CI, sign in with a test device and read `session.access_token` from its
 `client.db.sync.json`. Pass the value as `PEANUT_SYNC_TOKEN` or `sync --token`.
 These access tokens expire after 15 minutes. Token overrides use the supplied
 token for that run and require a fresh value after expiration.
+
+To download the edge's current ledger without syncing local changes, run
+`peanut-count --db client.db export --remote > ledger.beancount`. This reads
+the origin and session saved by `login` for that database and uses the same
+refresh flow as `sync`. The download includes the directives committed at the edge.
 
 Sync a fresh database before adding entries that use the edge's default
 accounts, `Assets:Cash` and `Expenses:Uncategorized`. Each sync pulls from its
@@ -278,6 +300,8 @@ See the [iOS setup guide](apps/ios/README.md) for the share and import flow.
 cargo test --workspace --locked
 # With upstream bean-check on PATH (uv tool install --python 3.13 beancount==3.2.3).
 cargo test --locked -p peanut-core beancount_accepts -- --ignored
+# The smoke script uses uv to install its pinned Beancount and Fava dependencies.
+cargo test --locked -p peanut-core fava_accepts -- --ignored
 npx turbo run test --filter=@peanut/core-wasm
 ```
 

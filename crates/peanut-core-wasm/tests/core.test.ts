@@ -160,6 +160,8 @@ test("applies v2 merge, unmerge and void ops with status changes", () => {
   });
   const { beancount } = core.call<{ beancount: string }>("ledger.export", { ops });
   assert.equal(beancount, [
+    'option "operating_currency" "SGD"',
+    "",
     '2026-01-01 open Liabilities:Card "STRICT"',
     '2026-01-01 open Expenses:Coffee "STRICT"',
     '2026-01-01 custom "budget" Expenses:Coffee "monthly" 80 SGD',
