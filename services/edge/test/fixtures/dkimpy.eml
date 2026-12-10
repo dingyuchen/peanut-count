@@ -1,0 +1,26 @@
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed;
+ d=example-bank.test; i=@example-bank.test; q=dns/txt; s=relaxed;
+ t=1796888419; h=from : to : subject : date : message-id : from;
+ bh=WHXUT3xY4u0MPMvMXr/wxdUBw4cgxMndTgb7w2SbVyw=;
+ b=EyTkCRHwxAABLnAY/CwmNdYM/uf2mjrCsgvEG4nFpCeAetSuVZ4GowTGG4DeSqgSRQvR/
+ yJH/ghWw6bBDFeJ4b45jKQfAwZUVRa7rr6SoVRCRFts943VQk0QCNSxkYn2Ub6StDGZO4/1
+ 4J/TGLiJArddfDTA7tvJ1GMO3lvhGOU=
+DKIM-Signature: v=1; a=rsa-sha256; c=simple/simple; d=example-bank.test;
+ i=@example-bank.test; q=dns/txt; s=simple; t=1796888419; h=from : to :
+ subject : date : message-id : from;
+ bh=B6Gmoc8yAOEStFtUif+asZiBm44pTNXTgxdImDf7Fh8=;
+ b=J1Bn+rntc0TXz841ZSDFv9oGdWQA/ZP+TcpiyNQYj/05QUXDWCpvqGaPn38fOilRL+ZEP
+ rFTzgzMRMSXbsBRQvYMigeMzyzmFkIv0IMxkajbYg+Bo8LycuV40fo62KU5Cjx817wmtmNA
+ Jnz+Sl9TvxLg5oSSLIs5N1XJgNgX93Y=
+From: Example Bank <alerts@example-bank.test>
+To: user@example.org
+Subject: Card  alert
+  folded	 continuation 
+Date: Wed, 09 Dec 2026 09:30:00 +0800
+Message-ID: <dkimpy-1@example-bank.test>
+
+Kind:  purchase 	
+
+Amount: SGD 12.50
+
+
