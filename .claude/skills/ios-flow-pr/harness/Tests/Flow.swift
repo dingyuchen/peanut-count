@@ -98,8 +98,11 @@ final class Flow: XCTestCase {
         let picker = app.descendants(matching: .any).matching(NSPredicate(
             format: "label IN %@ OR label BEGINSWITH[c] %@", ["Browse", "On My iPhone"], prefix)).firstMatch
         XCTAssertTrue(picker.waitForExistence(timeout: 35))
+        // Always browse On My iPhone: Recents lists the newest file first, and taps on the
+        // first row can land on the search field.
+        let browse = app.buttons.matching(identifier: "Browse").firstMatch
+        if browse.exists && !browse.isSelected { try tap("Browse") }
         if !file(prefix).exists {
-            if app.buttons["Browse"].exists && !app.buttons["Browse"].isSelected { try tap("Browse") }
             if !item("On My iPhone").exists && app.buttons["BackButton"].exists { app.buttons["BackButton"].tap() }
             if item("On My iPhone").exists { try tap("On My iPhone") }
         }
@@ -315,7 +318,7 @@ final class Flow: XCTestCase {
     // Opening each fixture once (relaunching until it works) warms the Files provider.
     // Nothing is imported, so the ledger stays empty.
     func testWarmUp() throws {
-        for fixture in ["sample-statement", "z-ambiguous-dates"] {
+        for fixture in ["z-ambiguous-dates", "sample-statement"] {
             var opened = false
             for _ in 0..<6 where !opened {
                 app.launch()
