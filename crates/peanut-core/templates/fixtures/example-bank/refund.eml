@@ -10,7 +10,6 @@ From: Example Bank <alert@example-bank.test>
 Sent: Wednesday, December 9, 2026 9:30 AM
 To: Test User <tester@example.test>
 Subject: Example Bank card alert
-Message-ID: <refund-1@example-bank.test>
 
 Kind: refund
 Date: 09/12/2026

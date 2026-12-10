@@ -57,6 +57,16 @@
           }
         ]
       }
+    },
+    "parsed_fields": {
+      "bank": "example-bank",
+      "date": "2026-12-09",
+      "amount": "1234.50",
+      "currency": "SGD",
+      "merchant": "Fictional Mart",
+      "card_last4": "4242",
+      "kind": "purchase",
+      "outflow": true
     }
   }
 }

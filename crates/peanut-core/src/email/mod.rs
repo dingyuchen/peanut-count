@@ -1,7 +1,7 @@
 mod normalize;
 mod templates;
 
-use std::{collections::BTreeMap, str::FromStr};
+use std::{cell::LazyCell, collections::BTreeMap, str::FromStr};
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
@@ -17,7 +17,8 @@ pub trait Extractor {
     fn extract(&self, email: &NormalizedEmail) -> Option<ParsedTxn>;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Kind {
     Purchase,
     Refund,
@@ -53,7 +54,7 @@ impl FromStr for Kind {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub struct Fields {
     pub bank: String,
     pub date: NaiveDate,
@@ -61,6 +62,7 @@ pub struct Fields {
     pub amount: String,
     pub currency: String,
     pub merchant: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub card_last4: String,
     pub kind: Kind,
     pub outflow: bool,
@@ -120,8 +122,8 @@ fn lookup_key(s: &str) -> String {
         .to_lowercase()
 }
 
-fn map_transaction(parsed: ParsedTxn, lookups: &Lookups, fingerprint: &str) -> Option<Op> {
-    let fields = parsed.fields;
+fn map_transaction(parsed: &ParsedTxn, lookups: &Lookups, fingerprint: &str) -> Option<Op> {
+    let fields = &parsed.fields;
     let source = lookups
         .account_hints
         .iter()
@@ -167,9 +169,9 @@ fn map_transaction(parsed: ParsedTxn, lookups: &Lookups, fingerprint: &str) -> O
 
     let opposite = format!("-{}", fields.amount);
     let (source_amount, counter_amount) = if fields.outflow {
-        (opposite, fields.amount)
+        (opposite, fields.amount.clone())
     } else {
-        (fields.amount, opposite)
+        (fields.amount.clone(), opposite)
     };
     let posting = |account: &str, number| Posting {
         account: account.into(),
@@ -182,6 +184,17 @@ fn map_transaction(parsed: ParsedTxn, lookups: &Lookups, fingerprint: &str) -> O
         sell: false,
         lot: None,
     };
+    let mut meta = BTreeMap::from([
+        (META_SOURCE.into(), SOURCE_EMAIL.into()),
+        (META_KIND.into(), fields.kind.as_str().into()),
+        ("email_fingerprint".into(), fingerprint.into()),
+        (META_BANK_MERCHANT.into(), fields.merchant.clone()),
+        ("extractor_id".into(), parsed.extractor_id.clone()),
+        ("confidence".into(), parsed.confidence.to_string()),
+    ]);
+    if !fields.card_last4.is_empty() {
+        meta.insert("card_last4".into(), fields.card_last4.clone());
+    }
     Some(Op::Create {
         entry: Entry::Transaction {
             date: fields.date,
@@ -190,15 +203,7 @@ fn map_transaction(parsed: ParsedTxn, lookups: &Lookups, fingerprint: &str) -> O
             narration: format!("Email {}", fields.kind.as_str().replace('_', " ")),
             tags: Vec::new(),
             links: vec![format!("email-{}", &fingerprint[..12])],
-            meta: BTreeMap::from([
-                (META_SOURCE.into(), SOURCE_EMAIL.into()),
-                (META_KIND.into(), fields.kind.as_str().into()),
-                ("email_fingerprint".into(), fingerprint.into()),
-                ("card_last4".into(), fields.card_last4),
-                (META_BANK_MERCHANT.into(), fields.merchant),
-                ("extractor_id".into(), parsed.extractor_id),
-                ("confidence".into(), parsed.confidence.to_string()),
-            ]),
+            meta,
             postings: vec![
                 posting(&source.account, source_amount),
                 posting(account, counter_amount),
@@ -224,6 +229,10 @@ pub struct ParseResult {
     pub op_body: Option<Op>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gmail_confirmation: Option<GmailConfirmation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parsed_fields: Option<Fields>,
 }
 
 pub fn parse(input: &EmailInput, lookups: &Lookups) -> ParseResult {
@@ -235,8 +244,9 @@ pub fn parse_with(
     lookups: &Lookups,
     extractors: &[&dyn Extractor],
 ) -> ParseResult {
-    let email = normalize(input);
+    let mut email = normalize(input);
     let fingerprint = email.fingerprint();
+    email.limit_body();
     let gmail_confirmation = normalize::gmail_confirmation(&email, input);
     if gmail_confirmation.is_some() {
         return ParseResult {
@@ -245,9 +255,28 @@ pub fn parse_with(
             snippet: String::new(),
             op_body: None,
             gmail_confirmation,
+            review_reason: None,
+            parsed_fields: None,
         };
     }
-    let snippet = email
+    let html = LazyCell::new(|| {
+        normalize::alternate_html(input).map(|mut html| {
+            html.limit_body();
+            html
+        })
+    });
+    let extracted = extractors.iter().find_map(|extractor| {
+        extractor
+            .extract(&email)
+            .map(|parsed| (parsed, &email))
+            .or_else(|| {
+                let html = html.as_ref()?;
+                extractor.extract(html).map(|parsed| (parsed, html))
+            })
+    });
+    let snippet = extracted
+        .as_ref()
+        .map_or(&email, |(_, rendition)| *rendition)
         .body
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -256,10 +285,15 @@ pub fn parse_with(
         .filter(|c| !c.is_control())
         .take(240)
         .collect();
-    let op_body = extractors
-        .iter()
-        .find_map(|extractor| extractor.extract(&email))
+    let parsed = extracted.map(|(parsed, _)| parsed);
+    let op_body = parsed
+        .as_ref()
         .and_then(|transaction| map_transaction(transaction, lookups, &fingerprint));
+    let review_reason = op_body.is_none().then_some(if parsed.is_some() {
+        "account_mapping"
+    } else {
+        "unmatched_template"
+    });
     ParseResult {
         status: if op_body.is_some() {
             Status::Parsed
@@ -270,6 +304,8 @@ pub fn parse_with(
         snippet,
         op_body,
         gmail_confirmation: None,
+        review_reason,
+        parsed_fields: parsed.map(|transaction| transaction.fields),
     }
 }
 

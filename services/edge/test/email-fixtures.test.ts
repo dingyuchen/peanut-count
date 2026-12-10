@@ -12,6 +12,8 @@ const expected = import.meta.glob<Golden>('../../../crates/peanut-core/templates
 })
 const templates = import.meta.glob('../../../crates/peanut-core/templates/*.toml', { eager: true, query: '?raw' })
 
+it.todo('M5 matches equivalent direct and inline-forwarded alerts with different hard fingerprints')
+
 it('has a golden pair for each fixture and a corpus for every template', () => {
   expect(Object.keys(fixtures).length).toBeGreaterThanOrEqual(3)
   expect(Object.keys(fixtures).map(path => path.replace(/\.eml$/, '.expected.json')).sort())

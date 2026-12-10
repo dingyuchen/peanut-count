@@ -1,0 +1,18 @@
+From: Test User <tester@example.test>
+To: synthetic-recipient@example.test
+Message-ID: <gmail-purchase@example.test>
+Date: Thu, 10 Dec 2026 10:30:00 +0800
+Subject: Fwd: Example Bank card alert
+Content-Type: text/plain; charset=UTF-8
+
+---------- Forwarded message ---------
+From: Example Bank <alert@example-bank.test>
+Date: Wed, Dec 9, 2026 at 9:30 AM
+Subject: Example Bank card alert
+To: Test User <tester@example.test>
+
+Kind: purchase
+Date: 2026-12-09
+Merchant: Fictional Mart
+Amount: SGD 1,234.50
+Card: ****4242
