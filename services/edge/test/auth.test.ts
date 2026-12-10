@@ -1,7 +1,10 @@
 import { env } from 'cloudflare:workers'
-import { runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test'
+import { createScheduledController, runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test'
 import { expect, it, vi } from 'vitest'
-import { base, fetcher, ledgerFor, login, post, requestLink, type Login } from './client'
+import { base, fetcher, ledgerFor, login, newVerifier, post, requestLink, verifyLink, type Login } from './client'
+import worker from '../src/index'
+import { UserLedger } from '../src/ledger-do'
+import { refreshGrace } from '../src/registry'
 import { hash, now } from '../src/tokens'
 import * as mail from '../src/mailer'
 
@@ -10,16 +13,16 @@ const refresh = (token: string) => post('/v1/auth/refresh', { refresh_token: tok
 
 it('stores only the magic token hash, checks expiry and consumes links once', async () => {
   const email = crypto.randomUUID() + '@example.org'
-  const token = await requestLink(email)
+  const link = await requestLink(email)
   const row = await env.REGISTRY.prepare('SELECT token_hash,expires_at FROM magic_links WHERE email=?').bind(email)
     .first<{ token_hash: string; expires_at: number }>()
-  expect(row!.token_hash).toBe(await hash(token))
+  expect(row!.token_hash).toBe(await hash(link.token))
   expect(row!.expires_at - now()).toBeGreaterThan(895)
   expect(row!.expires_at - now()).toBeLessThanOrEqual(900)
-  const verify = (t: string) => post('/v1/auth/magic/verify', { token: t, device_id: 'phone' })
-  expect((await Promise.all([verify(token), verify(token)])).map(r => r.status).sort()).toEqual([200, 401])
+  const verify = (l: typeof link) => verifyLink(l, 'phone')
+  expect((await Promise.all([verify(link), verify(link)])).map(r => r.status).sort()).toEqual([200, 401])
   const expired = await requestLink(email)
-  await env.REGISTRY.prepare('UPDATE magic_links SET expires_at=? WHERE token_hash=?').bind(now(), await hash(expired)).run()
+  await env.REGISTRY.prepare('UPDATE magic_links SET expires_at=? WHERE token_hash=?').bind(now(), await hash(expired.token)).run()
   expect((await verify(expired)).status).toBe(401)
 })
 
@@ -49,7 +52,8 @@ it('enforces access expiry, signature and per-device authorship', async () => {
 it('limits delivery by both normalized address and connecting IP', async () => {
   const deliver = vi.spyOn(mail, 'mailer').mockReturnValue({ async send() {} })
   try {
-    const request = (email: string, ip: string) => post('/v1/auth/magic/request', { email }, undefined, ip)
+    const code_challenge = 'A'.repeat(43)
+    const request = (email: string, ip: string) => post('/v1/auth/magic/request', { email, code_challenge }, undefined, ip)
     for (let i = 0; i < 5; i++) expect((await request('Same@Example.Org', '192.0.2.' + i)).status).toBe(202)
     expect((await request('same@example.org', '192.0.2.200')).status).toBe(429)
     for (let i = 0; i < 20; i++) expect((await request(i + '@example.org', '198.51.100.1')).status).toBe(202)
@@ -85,4 +89,85 @@ it('isolates accounts, rotates inbound addresses, exports and deletes registry, 
   expect((await me(a.access_token)).status).toBe(401)
   expect((await refresh(a.refresh_token)).status).toBe(401)
   expect((await me(b.access_token)).status).toBe(200)
+})
+
+it('binds a magic link to the verifier of the client that requested it', async () => {
+  const email = crypto.randomUUID() + '@example.org'
+  expect((await post('/v1/auth/magic/request', { email })).status).toBe(400)
+  expect((await post('/v1/auth/magic/request', { email, code_challenge: 'short' })).status).toBe(400)
+  // An attacker forwards a link they requested; the victim's client holds a different verifier.
+  const link = await requestLink(email)
+  expect((await verifyLink({ token: link.token, verifier: newVerifier() })).status).toBe(401)
+  expect((await post('/v1/auth/magic/verify', { token: link.token, device_id: 'phone' })).status).toBe(400)
+  // A wrong verifier does not burn the link for its rightful client, which learns the account address.
+  const ok = await verifyLink(link)
+  expect(ok.status).toBe(200)
+  expect(await ok.json()).toMatchObject({ email })
+})
+
+it('lets a client that lost a refresh response retry within the grace window', async () => {
+  const a = await login()
+  const lost = await (await refresh(a.refresh_token)).json<Login>()
+  const retried = await refresh(a.refresh_token)
+  expect(retried.status).toBe(200)
+  const b = await retried.json<Login>()
+  expect(b.refresh_token).not.toBe(lost.refresh_token)
+  expect((await me(b.access_token)).status).toBe(200)
+  expect((await me(lost.access_token)).status).toBe(401)
+  const c = await (await refresh(b.refresh_token)).json<Login>()
+  expect((await me(c.access_token)).status).toBe(200)
+  // The superseded token surfacing later is still reuse.
+  expect((await refresh(lost.refresh_token)).status).toBe(401)
+  expect((await me(c.access_token)).status).toBe(401)
+})
+
+it('treats a refresh retry after the grace window as reuse', async () => {
+  const a = await login()
+  const b = await (await refresh(a.refresh_token)).json<Login>()
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + (refreshGrace + 1) * 1000)
+  try {
+    expect((await refresh(a.refresh_token)).status).toBe(401)
+    expect((await me(b.access_token)).status).toBe(401)
+    expect((await refresh(b.refresh_token)).status).toBe(401)
+  } finally { clock.mockRestore() }
+})
+
+it('finishes a failed account deletion after the access token expires', async () => {
+  const a = await login()
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+  const destroy = vi.spyOn(UserLedger.prototype, 'destroy').mockImplementationOnce(() => { throw new Error('R2 unavailable') })
+  try {
+    expect((await me(a.access_token, 'DELETE')).status).toBe(500)
+    expect(destroy).toHaveBeenCalledTimes(1)
+  } finally { destroy.mockRestore(); errors.mockRestore() }
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 16 * 60_000)
+  try {
+    expect((await me(a.access_token, 'DELETE')).status).toBe(401)
+    // Sign-in stays closed, but refresh works and the new token is good for DELETE only.
+    expect((await post('/v1/auth/magic/verify', { ...await requestLink(a.email!), device_id: 'phone' })).status).toBe(401)
+    const renewed = await refresh(a.refresh_token)
+    expect(renewed.status).toBe(200)
+    const b = await renewed.json<Login>()
+    expect((await me(b.access_token)).status).toBe(401)
+    expect((await post('/v1/sync', { device_id: b.device_id, base_seq: 0, ops: [] }, b.access_token)).status).toBe(401)
+    expect((await me(b.access_token, 'DELETE')).status).toBe(204)
+  } finally { clock.mockRestore() }
+  expect(await env.REGISTRY.prepare('SELECT 1 FROM users WHERE id=?').bind(a.user_id).first()).toBeNull()
+})
+
+it('sweeps accounts whose deletion failed part-way', async () => {
+  const [a, keep] = [await login(), await login()]
+  await post('/v1/sync', { device_id: a.device_id, base_seq: 2, ops: [
+    { op_id: crypto.randomUUID(), body: { type: 'open', date: '2026-01-01', account: 'Assets:Gone' } }] }, a.access_token)
+  await runDurableObjectAlarm(ledgerFor(a.user_id))
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+  const destroy = vi.spyOn(UserLedger.prototype, 'destroy').mockImplementationOnce(() => { throw new Error('R2 unavailable') })
+  try { expect((await me(a.access_token, 'DELETE')).status).toBe(500) } finally { destroy.mockRestore(); errors.mockRestore() }
+  expect((await env.BACKUPS.list({ prefix: 'users/' + a.user_id + '/' })).objects.length).toBeGreaterThan(0)
+
+  await worker.scheduled(createScheduledController({ cron: '*/30 * * * *' }), env)
+  expect(await env.REGISTRY.prepare('SELECT 1 FROM users WHERE id=?').bind(a.user_id).first()).toBeNull()
+  expect((await env.BACKUPS.list({ prefix: 'users/' + a.user_id + '/' })).objects).toHaveLength(0)
+  expect((await refresh(a.refresh_token)).status).toBe(401)
+  expect((await me(keep.access_token)).status).toBe(200)
 })

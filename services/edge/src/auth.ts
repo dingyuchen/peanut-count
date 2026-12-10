@@ -18,32 +18,39 @@ export async function auth(request: Request, env: Bindings, registry: Registry, 
   const body = await readBody(request)
   const origin = 'https://' + env.APP_DOMAIN
   const caller = async () => request.headers.has('Authorization') ? (await authenticate(request, env, registry)).sub : null
-  async function sessionResponse(user: string, device: string) {
+  async function sessionResponse(user: string, device: string, extra: Record<string, string> = {}) {
     if (!await registry.activeUser(user)) unauthorized()
     await env.LEDGER.getByName(user).init()
     const token = randomToken()
     const session = await registry.createSession(user, device, token)
-    return tokens(session, token)
+    return tokens(session, token, extra)
   }
-  async function tokens(session: { id: string; user_id: string; device_id: string }, token: string) {
+  async function tokens(session: { id: string; user_id: string; device_id: string }, token: string, extra: Record<string, string> = {}) {
     return json({ access_token: await sign(env.JWT_SECRET, { sub: session.user_id, device_id: session.device_id, sid: session.id }),
-      refresh_token: token, expires_in: 900, device_id: session.device_id, user_id: session.user_id })
+      refresh_token: token, expires_in: 900, device_id: session.device_id, user_id: session.user_id, ...extra })
   }
   switch (path) {
     case '/v1/auth/magic/request': {
       const email = field(body, 'email', 254).trim().toLowerCase()
       if (!/^[^\s@<>(),;:"\\]+@[^\s@<>(),;:"\\]+\.[^\s@<>(),;:"\\]+$/.test(email)) invalid('Invalid email')
+      // PKCE-style binding: the requester keeps a random verifier and sends base64url(SHA-256(verifier)).
+      // Without the verifier a forwarded link cannot sign anyone in (login CSRF).
+      const challenge = field(body, 'code_challenge', 43)
+      if (!/^[A-Za-z0-9_-]{43}$/.test(challenge)) invalid('Invalid code_challenge')
       const user = await caller()
       await registry.limit(email, request.headers.get('CF-Connecting-IP') ?? 'local')
       const token = randomToken()
-      await registry.saveLink(token, email, user)
+      await registry.saveLink(token, email, user, challenge)
       await mailer(env).send(email, origin + '/v1/auth/magic/verify#token=' + token)
       return json({ sent: true }, 202)
     }
     case '/v1/auth/magic/verify': {
       const device = deviceId(body)
-      const link = await registry.consumeLink(field(body, 'token'), await caller())
-      return sessionResponse(await registry.verifiedEmailUser(link.email, link.user_id), device)
+      const verifier = field(body, 'verifier', 128)
+      if (!/^[A-Za-z0-9._~-]{43,128}$/.test(verifier)) invalid('Invalid verifier')
+      const link = await registry.consumeLink(field(body, 'token'), verifier, await caller())
+      // The email lets the client show which account it signed in to.
+      return sessionResponse(await registry.verifiedEmailUser(link.email, link.user_id), device, { email: link.email })
     }
     case '/v1/auth/refresh': {
       const token = randomToken()

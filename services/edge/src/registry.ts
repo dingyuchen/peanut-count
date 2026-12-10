@@ -7,6 +7,8 @@ type Session = { id: string; user_id: string; device_id: string }
 type Challenge = { kind: string; user_id: string | null; device_id: string; challenge: string }
 const aliasToken = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('')
 const sessionLifetime = 30 * 86400
+// A refresh retried within this many seconds, before its replacement was ever used, is not treated as reuse.
+export const refreshGrace = 60
 
 export class Registry {
   constructor(private db: D1Database) {}
@@ -26,17 +28,19 @@ export class Registry {
       throw new HttpError(429, 'rate_limited', 'Too many link requests')
   }
 
-  async saveLink(token: string, email: string, linkedUser: string | null) {
+  // codeChallenge is base64url(SHA-256(verifier)); only the client holding the verifier can redeem the link.
+  async saveLink(token: string, email: string, linkedUser: string | null, codeChallenge: string) {
     await this.db.batch([
       this.query('DELETE FROM magic_links WHERE expires_at <= ?', now()),
-      this.query('INSERT INTO magic_links(token_hash,email,user_id,expires_at) VALUES(?,?,?,?)',
-        await hash(token), email, linkedUser, now() + 900),
+      this.query('INSERT INTO magic_links(token_hash,email,user_id,expires_at,code_challenge) VALUES(?,?,?,?,?)',
+        await hash(token), email, linkedUser, now() + 900, codeChallenge),
     ])
   }
-  async consumeLink(token: string, linkedUser: string | null) {
+  // A wrong verifier does not consume the link.
+  async consumeLink(token: string, verifier: string, linkedUser: string | null) {
     const t = now()
-    const link = await this.query(`UPDATE magic_links SET used_at=? WHERE token_hash=? AND expires_at>?
-      AND used_at IS NULL AND (user_id IS NULL OR user_id=?) RETURNING email,user_id`, t, await hash(token), t, linkedUser)
+    const link = await this.query(`UPDATE magic_links SET used_at=? WHERE token_hash=? AND code_challenge=? AND expires_at>?
+      AND used_at IS NULL AND (user_id IS NULL OR user_id=?) RETURNING email,user_id`, t, await hash(token), await hash(verifier), t, linkedUser)
       .first<{ email: string; user_id: string | null }>()
     return link ?? unauthorized()
   }
@@ -95,26 +99,33 @@ export class Registry {
     const id = crypto.randomUUID()
     const [, session] = await this.db.batch([
       this.query('INSERT OR IGNORE INTO devices(user_id,id) VALUES(?,?)', user, device),
-      this.query(`INSERT INTO sessions(id,user_id,device_id,refresh_hash,expires_at,family_id)
-        SELECT ?,id,?,?,?,? FROM users WHERE id=? AND deleting=0`, id, device, await hash(refresh), now() + sessionLifetime, id, user),
+      this.query(`INSERT INTO sessions(id,user_id,device_id,refresh_hash,expires_at,family_id,created_at)
+        SELECT ?,id,?,?,?,?,? FROM users WHERE id=? AND deleting=0`, id, device, await hash(refresh), now() + sessionLifetime, id, now(), user),
     ])
     if (!session.meta.changes) unauthorized()
     return { id, user_id: user, device_id: device }
   }
 
+  // Rotation issues a child session and retires the presented token. Presenting a token again is reuse and
+  // revokes the whole family, except within `refreshGrace` seconds when no child has been used yet (the
+  // client most likely lost the response): then the unused children are superseded (revoked) and a new
+  // child is issued. A superseded token presented later still counts as reuse. Users being deleted can
+  // refresh, but `authorize` only admits them to DELETE /v1/me.
   async rotateSession(oldToken: string, newToken: string): Promise<Session> {
     const id = crypto.randomUUID()
     const previous = await hash(oldToken)
-    const [insert] = await this.db.batch<Session>([
-      this.query(`INSERT INTO sessions(id,user_id,device_id,refresh_hash,expires_at,family_id,rotated_from)
-        SELECT ?,s.user_id,s.device_id,?,s.expires_at,s.family_id,s.id FROM sessions s JOIN users u ON u.id=s.user_id
-        WHERE s.refresh_hash=? AND s.expires_at>? AND s.revoked_at IS NULL AND u.deleting=0
-        AND NOT EXISTS(SELECT 1 FROM sessions child WHERE child.rotated_from=s.id)
-        RETURNING id,user_id,device_id`, id, await hash(newToken), previous, now()),
-      // An existing child other than the one just issued means the parent token was replayed.
-      this.query(`UPDATE sessions SET revoked_at=? WHERE family_id IN
-        (SELECT old.family_id FROM sessions old JOIN sessions child ON child.rotated_from=old.id
-         WHERE old.refresh_hash=? AND child.id<>?)`, now(), previous, id),
+    const t = now()
+    const blocking = `EXISTS(SELECT 1 FROM sessions c WHERE c.rotated_from=s.id
+      AND (c.created_at<=? OR EXISTS(SELECT 1 FROM sessions g WHERE g.rotated_from=c.id)))`
+    const usable = `s.refresh_hash=? AND s.expires_at>? AND s.revoked_at IS NULL AND NOT ${blocking}`
+    const [, insert] = await this.db.batch<Session>([
+      this.query(`UPDATE sessions SET revoked_at=? WHERE revoked_at IS NULL
+        AND rotated_from IN (SELECT s.id FROM sessions s WHERE ${usable})`, t, previous, t, t - refreshGrace),
+      this.query(`INSERT INTO sessions(id,user_id,device_id,refresh_hash,expires_at,family_id,rotated_from,created_at)
+        SELECT ?,s.user_id,s.device_id,?,s.expires_at,s.family_id,s.id,? FROM sessions s JOIN users u ON u.id=s.user_id
+        WHERE ${usable} RETURNING id,user_id,device_id`, id, await hash(newToken), t, previous, t, t - refreshGrace),
+      this.query(`UPDATE sessions SET revoked_at=? WHERE family_id IN (SELECT family_id FROM sessions WHERE refresh_hash=?)
+        AND NOT EXISTS(SELECT 1 FROM sessions WHERE id=?)`, t, previous, id),
     ])
     return insert.results[0] ?? unauthorized()
   }
@@ -138,6 +149,10 @@ export class Registry {
       this.query('INSERT INTO inbound_aliases(token,user_id) VALUES(?,?)', token, user),
     ])
     return token
+  }
+  async pendingDeletions(limit: number) {
+    const rows = await this.query('SELECT id FROM users WHERE deleting=1 LIMIT ?', limit).all<{ id: string }>()
+    return rows.results.map(row => row.id)
   }
   async beginDeletion(user: string) { await this.query('UPDATE users SET deleting=1 WHERE id=?', user).run() }
   async deleteUser(user: string) {

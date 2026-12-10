@@ -9,23 +9,29 @@ export const post = (path: string, data: unknown, token?: string, ip?: string) =
   method: 'POST', headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}),
     ...(ip ? { 'CF-Connecting-IP': ip } : {}) }, body: JSON.stringify(data),
 })
-export interface Login { access_token: string; refresh_token: string; user_id: string; device_id: string }
-export async function requestLink(email: string, access?: string) {
+export interface Login { access_token: string; refresh_token: string; user_id: string; device_id: string; email?: string }
+export interface Link { token: string; verifier: string }
+const sha256url = async (value: string) => btoa(String.fromCharCode(...new Uint8Array(
+  await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+export const newVerifier = () => crypto.randomUUID() + crypto.randomUUID()
+export async function requestLink(email: string, access?: string, verifier = newVerifier()): Promise<Link> {
   let delivered = ''
   const spy = vi.spyOn(mail, 'mailer').mockReturnValue({ async send(to, url) {
     expect(to).toBe(email)
     delivered = new URLSearchParams(new URL(url).hash.slice(1)).get('token')!
   } })
   try {
-    expect((await post('/v1/auth/magic/request', { email }, access)).status).toBe(202)
+    const response = await post('/v1/auth/magic/request', { email, code_challenge: await sha256url(verifier) }, access)
+    expect(response.status).toBe(202)
     expect(delivered.length).toBeGreaterThan(32)
-    return delivered
+    return { token: delivered, verifier }
   } finally { spy.mockRestore() }
 }
+export const verifyLink = (link: Link, device_id = crypto.randomUUID(), access?: string) =>
+  post('/v1/auth/magic/verify', { ...link, device_id }, access)
 export async function login(email = crypto.randomUUID() + '@example.org') {
-  const token = await requestLink(email)
-  const result = await post('/v1/auth/magic/verify', { token, device_id: crypto.randomUUID() })
+  const result = await verifyLink(await requestLink(email))
   expect(result.status).toBe(200)
-  return result.json<Login>()
+  return result.json<Login & { email: string }>()
 }
 export const ledgerFor = (user: string) => env.LEDGER.getByName(user)

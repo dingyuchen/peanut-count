@@ -6,11 +6,36 @@ export function unauthorized(): never { throw new HttpError(401, 'unauthorized',
 export function object(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
-export async function readBody(request: Request) {
+// Each op is validated against the full history, so a push is bounded like a pull page.
+// (Kept out of index.ts: workerd only accepts handlers and classes as named exports of the entry module.)
+export const maxPushOps = 500
+export const maxPushBytes = 2 * 1024 * 1024
+export function tooLarge(message: string): never { throw new HttpError(413, 'too_large', message) }
+// Reads at most maxBytes of a JSON object body; larger bodies are refused without buffering them whole.
+export async function readBody(request: Request, maxBytes = 64 * 1024) {
+  if (Number(request.headers.get('Content-Length')) > maxBytes) tooLarge('Request body is too large')
+  const chunks: Uint8Array[] = []
+  let size = 0
+  const reader = request.body?.getReader()
+  while (reader) {
+    const { done, value } = await reader.read()
+    if (done) break
+    size += value.byteLength
+    if (size > maxBytes) {
+      await reader.cancel()
+      tooLarge('Request body is too large')
+    }
+    chunks.push(value)
+  }
   let value: unknown
-  try { value = await request.json() } catch { invalid('Expected a JSON object') }
+  try { value = JSON.parse(await new Blob(chunks).text()) } catch { invalid('Expected a JSON object') }
   if (!object(value)) invalid('Expected a JSON object')
   return value
+}
+// The `code` of a ledger core error (CoreError and the errors wrapCore normalizes), if any.
+export function errorCode(err: unknown): string | undefined {
+  const code = err instanceof Error ? (err as Error & { code?: unknown }).code : undefined
+  return typeof code === 'string' ? code : undefined
 }
 export function field(body: Record<string, unknown>, key: string, max = 256) {
   const value = body[key]

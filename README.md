@@ -60,7 +60,7 @@ npx wrangler d1 migrations apply REGISTRY --local
 npm run dev
 ```
 
-Preserve an existing `.dev.vars` when restarting. The compatibility date for deployment is in `wrangler.jsonc`. The test suite uses the workerd version bundled with the pinned Workers Vitest pool. From the repository root run `npx turbo run build lint test --filter=peanut-count-edge` to bundle the Worker and exercise the HTTP, D1, SQLite and R2 paths.
+Preserve an existing `.dev.vars` when restarting. The compatibility date for deployment is in `wrangler.jsonc`. The tests run on `@cloudflare/vitest-plugin` with the same compatibility date. From the repository root run `npx turbo run build lint test --filter=peanut-count-edge` to bundle the Worker and exercise the HTTP, D1, SQLite and R2 paths.
 
 **Ledger core.** The Durable Object validates and books every op with `@peanut/core-wasm`. Turbo builds the WASM module before the Worker's build, lint and test tasks. Rebuild it after changing `crates/peanut-core` when running `wrangler dev`. Signing in provisions the ledger, which opens `Assets:Cash` and `Expenses:Uncategorized` as ordinary sync ops authored by `system`. Locally, `wrangler dev` writes magic-link emails to `services/edge/.wrangler/tmp/email/` instead of sending them.
 
@@ -68,18 +68,18 @@ Preserve an existing `.dev.vars` when restarting. The compatibility date for dep
 
 | HTTP endpoint | Request and result |
 | --- | --- |
-| `POST /v1/auth/magic/request` | Send `{email}`. The email contains a 15-minute link with the token in its URL fragment. |
-| `POST /v1/auth/magic/verify` | Send `{token, device_id}` to sign in or create the account. To add a verified address to an existing account, use its bearer token for both request and verification. |
+| `POST /v1/auth/magic/request` | Send `{email, code_challenge}`, where `code_challenge` is the unpadded base64url SHA-256 of a random `verifier` (43–128 URL-safe characters) the client keeps. The email contains a 15-minute link with the token in its URL fragment. |
+| `POST /v1/auth/magic/verify` | Send `{token, verifier, device_id}` to sign in or create the account. Only the client holding the verifier can use the link, so a forwarded link signs nobody in. The response also carries the account `email`. To add a verified address to an existing account, use its bearer token for both request and verification. |
 | `POST /v1/auth/passkey/{register,login}/options` | Send `{device_id}`. Pass `options` to the authenticator and keep `challenge_id`. Authenticated registration enrolls another passkey for that user. |
 | `POST /v1/auth/passkey/{register,login}/verify` | Send `{challenge_id, response}`. For enrollment, include the account's bearer token. |
-| `POST /v1/auth/refresh` | Send `{refresh_token}`. Successful sign-in and refresh return `user_id`, `device_id`, `access_token`, `expires_in` and a new `refresh_token`. Store the replacement before the next refresh. |
+| `POST /v1/auth/refresh` | Send `{refresh_token}`. Successful sign-in and refresh return `user_id`, `device_id`, `access_token`, `expires_in` and a new `refresh_token`. Store the replacement before the next refresh. While an account deletion is pending, refresh still works but the token only authorizes `DELETE /v1/me`. |
 | `GET /v1/sync?since=0&limit=500` | Read `ops` ordered by `seq`, plus `head` and `more`. |
-| `POST /v1/sync` | Send `{device_id, base_seq, ops: [{op_id, body}]}`. Inspect each accepted or rejected result and pull the gap. |
-| `GET /v1/export.beancount` | Download the current ledger as Beancount text. |
+| `POST /v1/sync` | Send `{device_id, base_seq, ops: [{op_id, body}]}`: at most 500 ops and 2 MiB, otherwise 413 `too_large`. Inspect each accepted or rejected result and pull the gap. Besides the PLAN §5 codes, a rejection can carry `internal` when the ledger core failed on that op; the other ops in the push are still processed. |
+| `GET /v1/export.beancount` | Download the current ledger as Beancount text. A ledger that cannot be exported (for example, an amount beyond Beancount's decimal precision) returns 422 with the core's error code. |
 | `GET /v1/me`, `POST /v1/me/inbound/rotate` | Read or rotate the account's inbound address. Incoming mail handling belongs to M4. |
-| `DELETE /v1/me` | Delete the account's R2 snapshots, DO storage and registry rows. |
+| `DELETE /v1/me` | Delete the account's R2 snapshots, DO storage and registry rows. If a step fails, the request can be retried, and a cron trigger (every 30 minutes) finishes any pending deletion. |
 
-Use `Authorization: Bearer <access_token>` for sync, export and account endpoints. Access tokens last 15 minutes. Replaying a rotated refresh token revokes that login's session family. The DO schedules a snapshot ten minutes after the first write since its last backup, under `users/<user_id>/<head>.ndjson.gz` (gzipped op-log) and `.beancount`.
+Use `Authorization: Bearer <access_token>` for sync, export and account endpoints. Access tokens last 15 minutes. Replaying a rotated refresh token revokes that login's session family. The exception is a retry within 60 seconds whose replacement token was never used, as when a response is lost: it receives a fresh replacement, and the unused one is revoked. Request bodies other than sync pushes are capped at 64 KiB. The DO schedules a backup ten minutes after the first write since its last one. It writes the gzipped op-log to `users/<user_id>/latest.ndjson.gz` and `users/<user_id>/daily/<UTC date>.ndjson.gz`, and the Beancount export to the matching `.beancount` keys. It keeps 30 daily snapshots. The op-log is written even when the export fails.
 
 ## Build and start a ledger
 

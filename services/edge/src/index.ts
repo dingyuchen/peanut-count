@@ -1,8 +1,9 @@
+import { deleteAccount, sweepDeletions } from './account'
 import { ledgerClient } from './ledger-client'
 import type { Json } from './core'
 import { auth, authenticate } from './auth'
 import type { Bindings } from './env'
-import { deviceId, HttpError, invalid, json, object, readBody } from './http'
+import { deviceId, HttpError, invalid, json, maxPushBytes, maxPushOps, object, readBody, tooLarge } from './http'
 import { Registry } from './registry'
 export { UserLedger } from './ledger-do'
 
@@ -19,16 +20,21 @@ const magicLanding = `<!doctype html><meta charset="utf-8"><title>peanut-count</
 <script>
 const token = new URLSearchParams(location.hash.slice(1)).get('token')
 history.replaceState(null, '', location.pathname)
+const status = document.querySelector('#status')
 document.querySelector('button').onclick = async function () {
+  // A web client that requested the link stored its verifier here. Links only work where they were requested.
+  const verifier = localStorage.peanutLinkVerifier
+  if (!verifier) { status.textContent = 'Open this link on the device that requested it.'; return }
   this.disabled = true
   try {
     const device = localStorage.peanutDevice || (localStorage.peanutDevice = crypto.randomUUID())
     const r = await fetch(location.pathname, { method:'POST', headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({token, device_id:device}) })
+      body:JSON.stringify({token, verifier, device_id:device}) })
     if (!r.ok) throw new Error()
-    sessionStorage.peanutSession = JSON.stringify(await r.json())
-    document.querySelector('#status').textContent = 'Signed in.'
-  } catch { document.querySelector('#status').textContent = 'Sign-in failed. Request a new link.' }
+    const session = await r.json()
+    sessionStorage.peanutSession = JSON.stringify(session)
+    status.textContent = 'Signed in as ' + session.email + '.'
+  } catch { status.textContent = 'Sign-in failed. Request a new link.' }
 }
 </script>`
 
@@ -49,27 +55,29 @@ async function route(request: Request, env: Bindings) {
   const user = identity.sub
   const ledger = ledgerClient(env.LEDGER.getByName(user))
   if (deleting) {
-    await registry.beginDeletion(user)
-    await ledger.destroy()
-    await registry.deleteUser(user)
+    await deleteAccount(env, user)
     return new Response(null, { status: 204 })
   }
   if (method === 'GET' && path === '/v1/me')
     return json({ user_id: user, inbound_address: 'tx+' + await registry.alias(user) + '@' + env.INGEST_DOMAIN })
   if (method === 'POST' && path === '/v1/me/inbound/rotate')
     return json({ inbound_address: 'tx+' + await registry.rotateAlias(user) + '@' + env.INGEST_DOMAIN })
-  if (method === 'GET' && path === '/v1/export.beancount')
-    return new Response(await ledger.exportBeancount(), { headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' } })
+  if (method === 'GET' && path === '/v1/export.beancount') {
+    const exported = await ledger.exportBeancount()
+    if ('error' in exported) throw new HttpError(422, exported.error.code, exported.error.message)
+    return new Response(exported.beancount, { headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' } })
+  }
   if (path === '/v1/sync' && method === 'GET') {
     const limit = cursor(url, 'limit', 500)
     if (limit < 1 || limit > 1000) invalid('limit must be between 1 and 1000')
     return json(await ledger.pull(cursor(url, 'since', 0), limit))
   }
   if (path === '/v1/sync' && method === 'POST') {
-    const body = await readBody(request)
+    const body = await readBody(request, maxPushBytes)
     if (deviceId(body) !== identity.device_id) throw new HttpError(403, 'device_mismatch', 'Session belongs to another device')
     if (typeof body.base_seq !== 'number' || !Number.isSafeInteger(body.base_seq) || body.base_seq < 0) invalid('Invalid base_seq')
     if (!Array.isArray(body.ops)) invalid('Expected an ops array')
+    if (body.ops.length > maxPushOps) tooLarge(`Push at most ${maxPushOps} ops per request`)
     const ops = body.ops.map((op: unknown) => {
       if (!object(op) || typeof op.op_id !== 'string') invalid('Each op needs an op_id')
       return { op_id: op.op_id, body: (op.body ?? null) as Json }
@@ -86,6 +94,9 @@ export default {
       console.error('Edge request failed', err instanceof Error ? err.name : 'Unknown error')
       return json({ error: { code: 'internal', message: 'Request failed' } }, 500)
     }
+  },
+  async scheduled(_controller, env) {
+    await sweepDeletions(env)
   },
   email(message) {
     // TODO(M4): verify the sender and pass the message to UserLedger.ingestEmail.

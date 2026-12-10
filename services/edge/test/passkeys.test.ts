@@ -1,7 +1,7 @@
 import * as webauthn from '@simplewebauthn/server'
 import { env } from 'cloudflare:workers'
 import { afterEach, expect, it, vi } from 'vitest'
-import { base, fetcher, login, post, requestLink, type Login } from './client'
+import { base, fetcher, login, post, requestLink, verifyLink, type Login } from './client'
 
 afterEach(() => { vi.restoreAllMocks() })
 const endpoint = '/v1/auth/passkey/'
@@ -40,9 +40,9 @@ it('provisions a discoverable passkey, binds verification to the RP and persists
   expect((await verify('login', next.challenge_id, id)).status).toBe(401)
 
   const link = await requestLink('passkey@example.org', account.access_token)
-  expect((await post('/v1/auth/magic/verify', { token: link, device_id: 'phone' })).status).toBe(401)
-  expect(await (await post('/v1/auth/magic/verify', { token: link, device_id: 'phone' }, account.access_token)).json())
-    .toMatchObject({ user_id: account.user_id })
+  expect((await verifyLink(link, 'phone')).status).toBe(401)
+  expect(await (await verifyLink(link, 'phone', account.access_token)).json())
+    .toMatchObject({ user_id: account.user_id, email: 'passkey@example.org' })
   expect((await login('passkey@example.org')).user_id).toBe(account.user_id)
 })
 

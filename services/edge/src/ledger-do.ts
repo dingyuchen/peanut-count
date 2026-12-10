@@ -3,12 +3,41 @@ import type { Bindings } from './env'
 import type { Applied, Json, Op } from './core'
 import { ledgerCore } from './core-wasm'
 import { schemaV1 } from './ledger-schema'
-import { object, uuid } from './http'
+import { errorCode, uuid } from './http'
 import { Registry } from './registry'
 
 type Stored = { seq: number; op_id: string; body: string }
-type Rejection = { op_id: string; code: 'schema' | 'invariant' | 'merged' | 'stale_target'; reason: string }
+// `internal` (the core failed on this op) is an edge extension to the PLAN §5 codes; see README.
+const rejectable = ['schema', 'invariant', 'merged', 'stale_target', 'internal'] as const
+type RejectionCode = typeof rejectable[number]
+type Rejection = { op_id: string; code: RejectionCode; reason: string }
+export type ExportResult = { beancount: string } | { error: { code: string; message: string } }
 const backupDelay = 10 * 60_000
+export const dailySnapshots = 30
+export const schemaVersion = 1
+
+// workerd currently rejects PRAGMA user_version with SQLITE_AUTH, so the version is also kept in the
+// synchronous KV store (same SQLite transaction). Taking the max keeps both paths in step.
+export function migrate(storage: DurableObjectStorage) {
+  return storage.transactionSync(() => {
+    let pragma: number | null = null
+    try {
+      pragma = storage.sql.exec<{ user_version: number }>('PRAGMA user_version').one().user_version
+    } catch (error) {
+      if (!(error instanceof Error) || !error.message.includes('SQLITE_AUTH')) throw error
+    }
+    const version = Math.max(pragma ?? 0, storage.kv.get<number>('user_version') ?? 0)
+    if (version === 0) storage.sql.exec(schemaV1)
+    else if (version !== schemaVersion) throw new Error(`Unsupported ledger schema version ${version}`)
+    storage.kv.put('user_version', schemaVersion)
+    if (pragma !== null && pragma !== schemaVersion) storage.sql.exec(`PRAGMA user_version = ${schemaVersion}`)
+    return version
+  })
+}
+
+async function gzip(text: string) {
+  return new Response(new Blob([text]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer()
+}
 
 export class UserLedger extends DurableObject<Bindings> {
   private sql: SqlStorage
@@ -16,23 +45,7 @@ export class UserLedger extends DurableObject<Bindings> {
   constructor(ctx: DurableObjectState, env: Bindings) {
     super(ctx, env)
     this.sql = ctx.storage.sql
-    void ctx.blockConcurrencyWhile(async () => {
-      ctx.storage.transactionSync(() => {
-        // workerd currently rejects PRAGMA user_version with SQLITE_AUTH, so the version is also kept in the
-        // synchronous KV store (same SQLite transaction). Taking the max keeps both paths in step.
-        let pragma: number | null = null
-        try {
-          pragma = this.sql.exec<{ user_version: number }>('PRAGMA user_version').one().user_version
-        } catch (error) {
-          if (!(error instanceof Error) || !error.message.includes('SQLITE_AUTH')) throw error
-        }
-        const version = Math.max(pragma ?? 0, ctx.storage.kv.get<number>('user_version') ?? 0)
-        if (version === 0) this.sql.exec(schemaV1)
-        else if (version !== 1) throw new Error('Unsupported ledger schema version')
-        ctx.storage.kv.put('user_version', 1)
-        if (pragma !== null && pragma !== 1) this.sql.exec('PRAGMA user_version = 1')
-      })
-    })
+    void ctx.blockConcurrencyWhile(async () => { migrate(ctx.storage) })
   }
 
   async init() {
@@ -44,8 +57,9 @@ export class UserLedger extends DurableObject<Bindings> {
         throw new Error('An active account is required')
       await this.scheduleBackup()
       this.ctx.storage.transactionSync(() => {
+        const history = this.history()
         for (const account of ['Assets:Cash', 'Expenses:Uncategorized']) {
-          this.append('system', { op_id: crypto.randomUUID(), body: { type: 'open', account, date: '1970-01-01' } })
+          this.append('system', { op_id: crypto.randomUUID(), body: { type: 'open', account, date: '1970-01-01' } }, history)
         }
         this.ctx.storage.kv.put('owner', owner)
       })
@@ -85,16 +99,19 @@ export class UserLedger extends DurableObject<Bindings> {
       this.sql.exec('UPDATE directives SET status = ? WHERE id = ?', change.status, change.id)
   }
 
-  private append(author: string, op: Op) {
+  // Run inside transactionSync. `history` is the committed op list; the accepted op is appended to it last,
+  // after every write that could throw, so a rolled-back op never reaches it.
+  private append(author: string, op: Op, history: Op[]) {
     const previous = this.sql.exec<Stored>('SELECT seq, body FROM ledger_ops WHERE op_id = ?', op.op_id).toArray()[0]
     if (previous) return { op_id: op.op_id, seq: previous.seq, annotated_body: JSON.parse(previous.body) as Json }
     if (!uuid.test(op.op_id)) throw Object.assign(new Error('Invalid op_id'), { code: 'schema' })
-    const result = ledgerCore().apply(this.history(), op)
+    const result = ledgerCore().apply(history, op)
     const { seq } = this.sql.exec<{ seq: number }>(
       'INSERT INTO ledger_ops(op_id, author, body, created_at) VALUES(?, ?, ?, ?) RETURNING seq',
       op.op_id, author, JSON.stringify(result.body), new Date().toISOString(),
     ).one()
     this.materialize(result)
+    history.push({ op_id: op.op_id, body: result.body })
     return { op_id: op.op_id, seq, annotated_body: result.body }
   }
 
@@ -102,46 +119,85 @@ export class UserLedger extends DurableObject<Bindings> {
     // The cursor is advisory. Always validate against committed history, including earlier ops in this batch.
     if (!this.ctx.storage.kv.get('owner')) throw new Error('Uninitialized ledger')
     if (ops.length) await this.scheduleBackup()
+    // No awaits below: the batch runs without interleaving, so one history read serves every op.
+    const history = this.history()
     const accepted = []
     const rejected: Rejection[] = []
     for (const op of ops) {
       try {
-        accepted.push(this.ctx.storage.transactionSync(() => this.append(deviceId, op)))
+        accepted.push(this.ctx.storage.transactionSync(() => this.append(deviceId, op, history)))
       } catch (err) {
-        if (!object(err) || !(err instanceof Error)) throw err
-        const code = err.code
-        if (code !== 'schema' && code !== 'invariant' && code !== 'merged' && code !== 'stale_target') throw err
-        rejected.push({ op_id: op.op_id, code, reason: err.message })
+        const code = errorCode(err) as RejectionCode | undefined
+        if (!code || !rejectable.includes(code)) throw err
+        if (code === 'internal') console.error('Ledger core failed on an op', err instanceof Error ? err.name : 'Unknown')
+        rejected.push({ op_id: op.op_id, code,
+          reason: code === 'internal' ? 'The ledger core failed on this op' : (err as Error).message })
       }
     }
     return { accepted, rejected, head: this.head() }
   }
 
-  exportBeancount() { return ledgerCore().export(this.history()).beancount }
+  // Ledger rule failures are returned (they are a property of the data); core faults still throw.
+  exportBeancount(): ExportResult {
+    try {
+      return { beancount: ledgerCore().export(this.history()).beancount }
+    } catch (err) {
+      const code = errorCode(err)
+      if (!code || code === 'internal') throw err
+      return { error: { code, message: (err as Error).message } }
+    }
+  }
 
   private async scheduleBackup() {
     if (await this.ctx.storage.getAlarm() === null) await this.ctx.storage.setAlarm(Date.now() + backupDelay)
   }
 
+  // Writes users/<id>/latest.* and users/<id>/daily/<UTC date>.*, then keeps only the newest
+  // `dailySnapshots` days. The op-log is written first and independently: it is the authoritative backup,
+  // and a ledger that cannot be exported must not stop it.
   async alarm() {
     await this.ctx.blockConcurrencyWhile(async () => {
       const owner = this.ctx.storage.kv.get<string>('owner')
       if (!owner) return
+      const head = String(this.head())
       const log = this.sql.exec<Stored & { author: string; created_at: string }>('SELECT * FROM ledger_ops ORDER BY seq')
         .toArray().map(row => JSON.stringify({ ...row, body: JSON.parse(row.body) })).join('\n')
-      const key = `users/${owner}/${this.head()}`
-      const beancount = this.exportBeancount()
-      const gzip = new Response(new Blob([log + '\n']).stream().pipeThrough(new CompressionStream('gzip')))
-      await Promise.all([
-        this.env.BACKUPS.put(key + '.ndjson.gz', await gzip.arrayBuffer(), { httpMetadata: { contentType: 'application/x-ndjson' } }),
-        this.env.BACKUPS.put(key + '.beancount', beancount, { httpMetadata: { contentType: 'text/plain; charset=utf-8' } }),
-      ])
+      let exported: ExportResult
+      try { exported = this.exportBeancount() } catch (err) {
+        exported = { error: { code: errorCode(err) ?? 'internal', message: 'Export failed' } }
+      }
+      const prefix = `users/${owner}/`
+      const day = new Date(Date.now()).toISOString().slice(0, 10)
+      const archive = await gzip(log + '\n')
+      const ndjson = { httpMetadata: { contentType: 'application/x-ndjson' }, customMetadata: { head } }
+      await Promise.all([prefix + 'latest', `${prefix}daily/${day}`].map(key => this.env.BACKUPS.put(key + '.ndjson.gz', archive, ndjson)))
+      if ('beancount' in exported) {
+        const text = { httpMetadata: { contentType: 'text/plain; charset=utf-8' }, customMetadata: { head } }
+        await Promise.all([prefix + 'latest', `${prefix}daily/${day}`].map(key => this.env.BACKUPS.put(key + '.beancount', exported.beancount, text)))
+      } else {
+        console.error('Ledger backup skipped the Beancount export', exported.error.code)
+      }
+      await this.pruneDaily(prefix + 'daily/', day)
     })
   }
 
+  private async pruneDaily(prefix: string, today: string) {
+    const oldest = new Date(Date.parse(today) - (dailySnapshots - 1) * 86_400_000).toISOString().slice(0, 10)
+    const stale: string[] = []
+    let cursor: string | undefined
+    do {
+      const page = await this.env.BACKUPS.list({ prefix, cursor })
+      for (const { key } of page.objects) if (key.slice(prefix.length, prefix.length + 10) < oldest) stale.push(key)
+      cursor = page.truncated ? page.cursor : undefined
+    } while (cursor)
+    for (let i = 0; i < stale.length; i += 1000) await this.env.BACKUPS.delete(stale.slice(i, i + 1000))
+  }
+
+  // Idempotent, so a failed deletion can be retried by the account owner or the scheduled sweeper.
+  // The R2 prefix comes from the object name, not storage, so a retry after deleteAll still finds it.
   async destroy() {
     await this.ctx.blockConcurrencyWhile(async () => {
-      const owner = this.ctx.storage.kv.get<string>('owner')
+      const owner = this.ctx.id.name
       if (owner) {
         let cursor: string | undefined
         do {
