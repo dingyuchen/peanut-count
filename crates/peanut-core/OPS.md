@@ -15,9 +15,8 @@ and the CLI. The Rust types are in [src/ops.rs](src/ops.rs) and
 
 ## Format versions
 
-`peanut_core::FORMAT` and the WASM `version` function report `2`. The CLI's libSQL
-`peanut_ledger.format` is `2`. A format 2 client upgrades a format 1 libSQL ledger in
-place, and format 1 clients then stop with an "unsupported remote ledger format" error.
+`peanut_core::FORMAT` and the WASM `version` function report `2`. The CLI and edge
+write format 2 bodies and can still replay format 1 bodies.
 
 | Format | Body |
 | --- | --- |
@@ -106,7 +105,7 @@ transaction that is not a reversal and has not been reversed. Drafts are voided 
 amended, not reversed. A confirmed (`*`) transaction cannot carry
 `possible_duplicate_of`: creating one fails with `invariant`. Both rules are ledger
 rules too, so every path that builds a ledger applies them, including the CLI and
-libSQL store. The canonical body holds the booked entry: sales name their lots.
+edge. The canonical body holds the booked entry: sales name their lots.
 
 ### `amend`
 
