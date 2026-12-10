@@ -10,7 +10,9 @@ export function wrapCore(core: { call<T>(fn: string, input: unknown): T }): Ledg
   }
 }
 
-// TODO(M1-merge): build and depend on the workspace, then enable these imports:
+// TODO(M1-merge): add `"@peanut/core-wasm": "0.1.0"` to dependencies, make the edge build/test/lint tasks
+// depend on `@peanut/core-wasm#build` in turbo.json, enable these imports, return `instance` below and drop
+// the HttpError import. Verified against m1-core: all edge tests pass with the real core.
 // import { createCore } from '@peanut/core-wasm'
 // import wasm from '@peanut/core-wasm/peanut_core.wasm'
 // const instance = wrapCore(createCore(wasm))
