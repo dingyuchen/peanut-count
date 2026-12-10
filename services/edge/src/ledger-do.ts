@@ -525,8 +525,34 @@ function emailOutcomeValues(outcome: EmailOutcome) {
   ] as const
 }
 
+// A crude rendering of HTML-only mail for review cards on paths that skip the core's renderer (rate limit, core
+// fault). It drops head, style and script blocks and every tag, and decodes common entities. Each step is linear.
+export function htmlSnippetText(html: string) {
+  const source = html.slice(0, 64 * 1024)
+  const opening = /<(head|script|style)\b[^<>]*>/gi
+  let text = ''
+  let last = 0
+  for (let match = opening.exec(source); match; match = opening.exec(source)) {
+    text += source.slice(last, match.index) + ' '
+    const closing = new RegExp(`</${match[1]}\\s*>`, 'gi')
+    closing.lastIndex = opening.lastIndex
+    if (!closing.exec(source)) {
+      last = source.length
+      break
+    }
+    last = opening.lastIndex = closing.lastIndex
+  }
+  text += source.slice(last)
+  const named: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' }
+  return text.replace(/<[^<>]*>/g, ' ').replace(/&(?:#(\d{1,7})|#x([\da-f]{1,6})|([a-z]{2,6}));/gi, (entity, dec, hex, name) => {
+    if (name) return named[name.toLowerCase()] ?? entity
+    const code = dec ? Number(dec) : parseInt(hex, 16)
+    return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : ' '
+  })
+}
+
 function emailReview(email: EmailInput, reason: string): EmailOutcome {
-  const text = email.text?.trim() || email.subject
+  const text = email.text?.trim() || (email.html && htmlSnippetText(email.html).trim()) || email.subject
   const snippet = Array.from(text.slice(0, 2048).replace(/\s+/gu, ' ').replace(/\p{Cc}/gu, '')).slice(0, 240).join('')
   return { status: 'needs_review', snippet, review_reason: reason }
 }

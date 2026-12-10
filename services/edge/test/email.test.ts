@@ -8,7 +8,7 @@ import * as dkimModule from '../src/dkim'
 import { emailInput, maxEmailBytes, parseMime, rawMimeFingerprint } from '../src/email'
 import { TemporaryAuthError } from '../src/email-policy'
 import { ledgerClient } from '../src/ledger-client'
-import { migrate, schemaVersion } from '../src/ledger-do'
+import { htmlSnippetText, migrate, schemaVersion } from '../src/ledger-do'
 import { schemaV1, schemaV2 } from '../src/ledger-schema'
 import { decryptRawEmail } from '../src/raw-email'
 import { Registry } from '../src/registry'
@@ -369,7 +369,8 @@ it('replaces settings lists atomically, validates each item, and isolates users'
   expect(await (await api(user, ruleList, 'PUT', { category_rules: [
     { ...rules[0], priority: 20 }, { ...rules[0], id: 'another', account: 'Invalid' },
   ] })).json()).toMatchObject({ error: { code: 'schema' } })
-  for (const domain of ['gmail.com', 'OUTLOOK.COM', 'mail.icloud.com']) {
+  for (const domain of ['gmail.com', 'OUTLOOK.COM', 'mail.icloud.com', 'hotmail.co.uk', 'outlook.sg', 'live.com.sg',
+    'qq.com', '163.com', 'zoho.com', 'mail.com', 'yandex.ru', 'yandex.com.tr', 'duck.com']) {
     expect((await api(user, senderList, 'PUT', { allowed_senders: ['example-bank.test', domain] })).status).toBe(400)
   }
   expect((await api(user, hintList, 'PUT', { account_hints: [cashHint, cashHint] })).status).toBe(400)
@@ -420,6 +421,60 @@ it('isolates the rejected-mail budget and sends authenticated overflow to review
   expect((await post('/v1/me/inbound/rotate', {}, user.access_token)).status).toBe(200)
   expect(await deliver(await inbound(user), await dkim(purchase.replace('<purchase-1@', '<purchase-3@')))).not.toHaveBeenCalled()
   expect((await ledgerClient(ledgerFor(user.user_id)).pull(2, 10)).ops).toHaveLength(2)
+})
+
+async function spendAuthenticatedBudget(to: string, count: number) {
+  const token = to.slice(3, to.indexOf('@'))
+  await env.REGISTRY.prepare('INSERT INTO rate_limits(key,count,expires_at) VALUES(?,?,?)')
+    .bind(await hash('inbound:authenticated:' + token), count, Math.floor(Date.now() / 1000) + 3600).run()
+}
+
+const alert = (id: string) => dkim(purchase.replace('<purchase-1@', `<${id}@`)
+  .replace('Subject: Example Bank card alert', `Subject: ${id}`))
+
+it('keeps authenticated mail past the hourly ceiling without its raw copy, and never bounces it', async () => {
+  const user = await login()
+  const to = await inbound(user)
+  const stub = ledgerFor(user.user_id)
+  await configure(user)
+  await spendAuthenticatedBudget(to, 999)
+  // The 1,000th message is held for review with its raw copy; later ones are held without it.
+  for (const id of ['held', 'over', 'later']) expect(await deliver(to, await alert(id))).not.toHaveBeenCalled()
+  expect(await runInDurableObject(stub, (_, ctx) => ctx.storage.sql.exec(`SELECT subject,status,review_reason,
+      raw_r2_key IS NOT NULL AS raw FROM ingest_emails ORDER BY subject`).toArray())).toEqual([
+    { subject: 'held', status: 'needs_review', review_reason: 'rate_limited', raw: 1 },
+    { subject: 'later', status: 'needs_review', review_reason: 'rate_limited', raw: 0 },
+    { subject: 'over', status: 'needs_review', review_reason: 'rate_limited', raw: 0 },
+  ])
+  expect((await env.BACKUPS.list({ prefix: `users/${user.user_id}/emails/` })).objects).toHaveLength(1)
+  expect((await ledgerClient(stub).pull(2, 10)).head).toBe(2)
+  // Unauthenticated mail is still rejected with its reason, from the separate budget.
+  expect(await deliver(to, purchase)).toHaveBeenCalledWith('Unauthorized sender')
+})
+
+it('builds the review snippet of HTML-only mail from its stripped HTML', async () => {
+  const user = await login()
+  const to = await inbound(user)
+  await configure(user)
+  await spendAuthenticatedBudget(to, 200)
+  const html = await dkim(`From: Example Bank <alert@example-bank.test>
+To: synthetic-recipient@example.test
+Message-ID: <html-only@example-bank.test>
+Date: Wed, 09 Dec 2026 09:30:00 +0800
+Subject: Example Bank card alert
+MIME-Version: 1.0
+Content-Type: text/html; charset=UTF-8
+
+<html><head><title>Alert</title><style>p { color: red }</style></head>
+<body><p>Spent&nbsp;SGD&#160;12.50 at <b>Fictional Mart &amp; Co</b></p><script>track("<p>")</script></body></html>
+`)
+  expect(await deliver(to, html)).not.toHaveBeenCalled()
+  expect((await inbox(user)).emails).toEqual([expect.objectContaining({
+    review_reason: 'rate_limited', snippet: 'Spent SGD 12.50 at Fictional Mart & Co',
+  })])
+  expect(htmlSnippetText('<p>a</p><style>never closed <p>b</p>')).toBe(' a  ')
+  expect(htmlSnippetText('x &bogus; &#0; &#x1F600; <<<<a>>')).toBe('x &bogus;   \u{1F600} <<< >')
+  expect(htmlSnippetText('<'.repeat(100_000) + '<style' + ' '.repeat(100_000))).toBe('<'.repeat(65_536))
 })
 
 it('migrates an existing v1 ledger and retains its seen fingerprints', async () => {

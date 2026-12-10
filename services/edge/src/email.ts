@@ -82,7 +82,7 @@ export async function receiveEmail(message: ForwardableEmailMessage, env: Bindin
   const user = await registry.inboundUser(token)
   if (!user) return message.setReject('Unknown recipient')
   const reject = async (reason: string) => {
-    const allowed = await registry.allowInbound(token, 'preauth')
+    const allowed = await registry.allowInbound(token)
     message.setReject(allowed ? reason : 'Inbound rejection limit exceeded')
   }
 
@@ -101,10 +101,14 @@ export async function receiveEmail(message: ForwardableEmailMessage, env: Bindin
   if (!await senderAllowed(mail.headers, input.from, message.from, !!trust.verified, !!trust.allowlisted, raw))
     return reject('Unauthorized sender')
 
-  const rateLimited = !await registry.allowInbound(token, 'authenticated')
+  // Authenticated mail is stored even over budget, never bounced: past 200 an hour it waits for review, and past the
+  // 1,000 ceiling its encrypted raw copy is not kept either, which bounds R2 writes to 1,000 a token-hour.
+  const budget = await registry.authenticatedInbound(token)
+  if (budget === 'ceiling') console.warn(JSON.stringify({ event: 'email_inbound_ceiling', user }))
   // The attached From describes the trusted user's original. It cannot authenticate the wrapper.
   const email = (trust.verified ? await attachedOriginal(mail) : null) ?? input
   await ledgerClient(env.LEDGER.getByName(user)).ingestEmail({
-    email, raw: env.RAW_EMAIL_KEY ? raw : null, rawFingerprint: await rawMimeFingerprint(raw), rateLimited,
+    email, raw: env.RAW_EMAIL_KEY && budget !== 'ceiling' ? raw : null, rawFingerprint: await rawMimeFingerprint(raw),
+    rateLimited: budget !== 'parse',
   })
 }

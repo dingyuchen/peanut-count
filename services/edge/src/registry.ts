@@ -3,6 +3,10 @@ import { HttpError, unauthorized } from './http'
 import { isMailboxProvider } from './mailbox-domains'
 import { decode, encode, hash, now, randomToken, type Identity } from './tokens'
 
+export const inboundParsed = 200
+export const inboundCeiling = 1000
+const inboundRejections = 1000
+
 type Credential = { credential_id: string; user_id: string; public_key: string; sign_count: number; transports: string }
 type Session = { id: string; user_id: string; device_id: string }
 type Challenge = { kind: string; user_id: string | null; device_id: string; challenge: string }
@@ -155,16 +159,28 @@ export class Registry {
     return this.query(`SELECT a.user_id FROM inbound_aliases a JOIN users u ON u.id=a.user_id
       WHERE a.token=? AND a.revoked_at IS NULL AND u.deleting=0`, token).first<string>('user_id')
   }
-  async allowInbound(token: string, budget: 'preauth' | 'authenticated') {
+  // Counts one message against a per-token hourly budget. The stored count saturates at cap + 1.
+  private async countInbound(token: string, budget: 'preauth' | 'authenticated', cap: number) {
     const t = now()
-    const limit = budget === 'authenticated' ? 200 : 1000
     const key = await hash(`inbound:${budget}:${token}`)
     const [, result] = await this.db.batch<{ count: number }>([
       this.query('DELETE FROM rate_limits WHERE expires_at <= ?', t),
       this.query(`INSERT INTO rate_limits(key,count,expires_at) VALUES(?,1,?)
-        ON CONFLICT(key) DO UPDATE SET count=min(count+1, ?) RETURNING count`, key, t + 3600, limit + 1),
+        ON CONFLICT(key) DO UPDATE SET count=min(count+1, ?) RETURNING count`, key, t + 3600, cap + 1),
     ])
-    return result.results[0].count <= limit
+    return result.results[0].count
+  }
+  /** Rejected mail: up to 1,000 an hour get their reason; beyond that a generic rejection. */
+  async allowInbound(token: string) {
+    return await this.countInbound(token, 'preauth', inboundRejections) <= inboundRejections
+  }
+  /**
+   * Authenticated (DKIM-verified) mail is never bounced. Per token and hour, the first 200 are parsed, the next
+   * 800 are held for review with their raw copy, and any beyond the 1,000 ceiling are held without it.
+   */
+  async authenticatedInbound(token: string): Promise<'parse' | 'review' | 'ceiling'> {
+    const count = await this.countInbound(token, 'authenticated', inboundCeiling)
+    return count <= inboundParsed ? 'parse' : count <= inboundCeiling ? 'review' : 'ceiling'
   }
   async inboundTrust(user: string, email: string, domain: string) {
     const trust = (await this.query(`SELECT
