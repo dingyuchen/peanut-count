@@ -34,10 +34,11 @@ export interface ReviewDraft extends Draft {
 
 export type SetDraft = Dispatch<SetStateAction<Draft | null>>;
 
-export function BottomBar({ children }: { children: ReactNode }) {
+// `compact` while the keyboard is up: the home indicator is under the keyboard then.
+export function BottomBar({ children, compact }: { children: ReactNode; compact?: boolean }) {
   const { s } = useTheme();
   const insets = useSafeAreaInsets();
-  return <View style={[s.bottomBar, { paddingBottom: Math.max(insets.bottom, 12) }]}>{children}</View>;
+  return <View style={[s.bottomBar, { paddingBottom: compact ? 12 : Math.max(insets.bottom, 12) }]}>{children}</View>;
 }
 
 function Stat({ value, label }: { value: string; label: string }) {
@@ -178,4 +179,3 @@ export function ImportReviewScreen({ draft, setDraft, banner, busy, onBack, onSu
     </BottomBar>
   </KeyboardAvoidingView>;
 }
-

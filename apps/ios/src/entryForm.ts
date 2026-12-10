@@ -1,3 +1,4 @@
+import { isLedgerDate } from './dates';
 import { isDecimal, parseDecimal, sign } from './decimal';
 import { isAccount, isCommodity } from './ledger/checks';
 import { posting, transaction, type TransactionEntry } from './ops';
@@ -50,9 +51,6 @@ export function entryOf(form: EntryForm, flag: '*' | '!', base?: TransactionEntr
   });
 }
 
-const validDate = (value: string): boolean => /^\d{4}-\d{2}-\d{2}$/.test(value)
-  && new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
-
 export function formProblems(form: EntryForm): Partial<Record<keyof EntryForm, string>> {
   const problems: Partial<Record<keyof EntryForm, string>> = {};
   const amount = form.amount.trim();
@@ -60,7 +58,7 @@ export function formProblems(form: EntryForm): Partial<Record<keyof EntryForm, s
   if (!isAccount(form.category.trim())) problems.category = 'Use an account such as Expenses:Groceries.';
   if (!isAccount(form.source.trim()) || !isSourceAccount(form.source.trim())) problems.source = 'Use an Assets: or Liabilities: account.';
   else if (form.source.trim() === form.category.trim()) problems.category = 'Choose a category other than the account.';
-  if (!validDate(form.date.trim())) problems.date = 'Use YYYY-MM-DD.';
+  if (!isLedgerDate(form.date.trim())) problems.date = 'Use YYYY-MM-DD.';
   if (!isCommodity(form.currency.trim())) problems.currency = 'Use a currency code such as SGD.';
   return problems;
 }

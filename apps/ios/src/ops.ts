@@ -5,6 +5,8 @@
 // canonical body it returns in `annotated_body` and in pulls, and the app keeps it
 // verbatim.
 
+import { isCalendarDate } from './dates';
+
 export interface Amount {
   number: string;
   currency: string;
@@ -164,14 +166,9 @@ function strings(value: Json | undefined, what: string): string[] {
   return value.map((item) => string(item, what));
 }
 
-const DATE = /^\d{4}-\d{2}-\d{2}$/;
-
 function date(value: Json | undefined): string {
   const text = string(value, 'date');
-  const parsed = DATE.test(text) ? new Date(`${text}T00:00:00Z`) : null;
-  if (!parsed || !Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== text) {
-    schema(`invalid date ${JSON.stringify(text)}`);
-  }
+  if (!isCalendarDate(text)) schema(`invalid date ${JSON.stringify(text)}`);
   return text;
 }
 

@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { beforeEach, test } from 'node:test';
 import * as SecureStore from 'expo-secure-store';
 import { Account, SignedOutError, isMagicLink, linkToken, pkcePair, type Passkeys } from '../src/auth.ts';
-import { serverUrl } from '../src/net.ts';
+import { StaleSessionError, serverUrl, type Fetch } from '../src/net.ts';
 import { HttpTransport, Remote } from '../src/remote.ts';
 import { FakeServer } from './support/fake-server.ts';
 import { device } from './support/ledger.ts';
@@ -92,19 +92,85 @@ test('a 401 on refresh means signing in again; the session is forgotten', async 
   assert.deepEqual(seen, [null]);
 });
 
+// The fake server's fetch with the next refresh held until released: the server has
+// answered (or will refuse) and the answer is on its way.
+function heldRefresh(server: FakeServer) {
+  let release: (refuse: boolean) => void = () => {};
+  let arrived: () => void = () => {};
+  let hold = false;
+  const held = new Promise<void>((resolve) => { arrived = resolve; });
+  const fetch: Fetch = async (url, init) => {
+    if (hold && new URL(url).pathname === '/v1/auth/refresh') {
+      hold = false;
+      arrived();
+      const refuse = await new Promise<boolean>((resolve) => { release = resolve; });
+      if (refuse) server.revokeAll('user-Ana@Example.com');
+      return server.fetch(url, init);
+    }
+    return server.fetch(url, init);
+  };
+  return { fetch, held, hold: () => { hold = true; }, release: (refuse = false) => release(refuse) };
+}
+
+const storedSession = async () => {
+  const stored = await SecureStore.getItemAsync('peanut.session');
+  return stored ? (JSON.parse(stored) as { userId: string }).userId : null;
+};
+
+for (const outcome of ['succeeds', 'is refused'] as const) {
+  test(`a refresh that ${outcome} after sign-out does not bring the session back`, async () => {
+    const server = new FakeServer();
+    const net = heldRefresh(server);
+    const account = new Account(net.fetch, null, () => server.now);
+    await signIn(server, account);
+    const seen: (string | null)[] = [];
+    account.subscribe((session) => seen.push(session?.userId ?? null));
+    server.now += 14.5 * 60 * 1000;
+    net.hold();
+    const call = account.call('/v1/me');
+    await net.held;
+    await account.signOut();
+    net.release(outcome === 'is refused');
+    await assert.rejects(call, StaleSessionError);
+    assert.equal(account.session, null);
+    assert.equal(await storedSession(), null);
+    assert.deepEqual(seen, [null]);
+  });
+
+  test(`a refresh that ${outcome} after another sign-in leaves the new session alone`, async () => {
+    const server = new FakeServer();
+    const net = heldRefresh(server);
+    const account = new Account(net.fetch, null, () => server.now);
+    await signIn(server, account);
+    server.now += 14.5 * 60 * 1000;
+    net.hold();
+    const call = account.call('/v1/me');
+    await net.held;
+    await account.requestMagicLink(SERVER, 'bob@example.com');
+    const bob = await account.completeMagicLink(server.sent.at(-1)!.link);
+    // Bob's calls do not wait for Ana's refresh.
+    assert.deepEqual(await account.call('/v1/me'), { user_id: 'user-bob@example.com', inbound_address: 'tx+abc@ingest.example.com' });
+    net.release(outcome === 'is refused');
+    await assert.rejects(call, StaleSessionError);
+    assert.equal(account.session?.userId, 'user-bob@example.com');
+    assert.equal(account.session?.refreshToken, bob.refreshToken);
+    assert.equal(await storedSession(), 'user-bob@example.com');
+  });
+}
+
 test('sync runs over HTTP with the session\'s device id', async () => {
   const server = new FakeServer();
   const account = new Account(server.fetch, null, () => server.now);
   const session = await signIn(server, account);
   const phone = await device();
   try {
-    phone.engine.setTransport(new HttpTransport(account, session.deviceId));
+    phone.engine.setTransport(new HttpTransport(account, account.credentials()!));
     await phone.engine.sync();
     assert.equal(await phone.log.cursor(), 2);
     assert.equal(server.requests.filter((request) => request.path === '/v1/sync').length, 1, 'nothing to push');
     assert.equal(await new Remote(account).inboundAddress(), 'tx+abc@ingest.example.com');
     // A transport with another device id is refused by the server and ends the session.
-    phone.engine.setTransport(new HttpTransport(account, 'someone-else'));
+    phone.engine.setTransport(new HttpTransport(account, { ...account.credentials()!, deviceId: 'someone-else' }));
     await phone.engine.submit(() => [coffee()]);
     await assert.rejects(phone.engine.sync(), SignedOutError);
   } finally {

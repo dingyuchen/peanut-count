@@ -3,20 +3,22 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { beforeEach, test } from 'node:test';
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import * as SecureStore from 'expo-secure-store';
 import * as SQLite from 'expo-sqlite';
 import { defaultDatabaseDirectory, openDatabaseAsync } from 'expo-sqlite';
 import migrations from '../drizzle/migrations';
 import { LedgerClient, type LedgerDb } from '../src/db/client.ts';
-import { preferences } from '../src/db/schema.ts';
+import { CONFLICT, PENDING, preferences, statements as statementTable } from '../src/db/schema.ts';
 import { OpLog } from '../src/db/oplog.ts';
-import type { Op } from '../src/ops.ts';
+import { createOp, openEntry, type Op } from '../src/ops.ts';
 import * as storage from '../src/storage.ts';
 import { SyncEngine } from '../src/sync/engine.ts';
 import type { Statement } from '../src/storage.ts';
 
 const LEDGER = path.join(defaultDatabaseDirectory, 'ledger.sqlite3');
+// The test double's fault injection (tests/support/expo-sqlite.mjs).
+const crash = SQLite as unknown as { faults: { after: number; writes: number }; resetFaults(): void };
 
 const statement = (id: string, account = 'Expenses:Dining'): Statement => ({
   id, source: 'Assets:Checking', currency: 'USD',
@@ -45,33 +47,156 @@ test('stores, deduplicates, and lists statements newest first', async () => {
   assert.equal(inspect<{ body: string }>("SELECT body FROM statements WHERE id = 'b'").body, JSON.stringify(statement('b')));
 });
 
-test('statements from before the op log become create ops in the outbox, once per PDF', async () => {
-  await storage.addStatement('device', statement('a'));
-  // The same PDF uploaded to the old sync server, an archived copy, and a second PDF.
-  await storage.addStatement('server-scope', statement('a'));
-  await storage.addStatement('archive:x:1', statement('z'));
-  await storage.addStatement('server-scope', { ...statement('b', 'Expenses:Groceries'), rows: [
-    { date: '2026-11-03', description: 'Market', amount: '-30.10', account: 'Expenses:Groceries' },
-    { date: '2026-11-04', description: 'Refund', amount: '5.00', account: 'Expenses:Groceries' },
-  ] });
-  const engine = new SyncEngine(new OpLog(storage.withLedger));
-  assert.equal(await storage.migrateStatements(engine), 0);
-  assert.equal(await storage.migrateStatements(engine), 0, 'the second run does nothing');
+// What the op log holds: [statement id, narration, amount] per transaction, in order.
+async function moves(): Promise<string[]> {
   const log = await new OpLog(storage.withLedger).all();
-  const entries = log.map(({ body }) => (body as Op & { op: 'create' }).entry);
-  assert.deepEqual(entries.filter((entry) => entry.type === 'open').map((entry) => entry.type === 'open' && entry.account),
-    ['Assets:Checking', 'Expenses:Dining', 'Expenses:Groceries']);
-  const moves = entries.flatMap((entry) => (entry.type === 'transaction'
-    ? [[entry.narration, entry.meta?.statement, ...entry.postings.map((line) => `${line.account} ${line.units.number}`)]] : []));
-  assert.deepEqual(moves, [
-    ['Lunch', 'a', 'Assets:Checking -12.00', 'Expenses:Dining 12'],
-    ['Market', 'b', 'Assets:Checking -30.10', 'Expenses:Groceries 30.1'],
-    ['Refund', 'b', 'Assets:Checking 5.00', 'Expenses:Groceries -5'],
-  ]);
-  assert.ok(log.every(({ state }) => state === 'pending'));
+  return log.flatMap(({ body }) => {
+    const op = body as Op;
+    if (op.op !== 'create' || op.entry.type !== 'transaction') return [];
+    return [`${op.entry.meta?.statement} ${op.entry.narration} ${op.entry.postings[0].units.number}`];
+  });
+}
+
+const twoRows = (id: string, amount = '-30.10'): Statement => ({ ...statement(id, 'Expenses:Groceries'), rows: [
+  { date: '2026-11-03', description: 'Market', amount, account: 'Expenses:Groceries' },
+  { date: '2026-11-04', description: 'Refund', amount: '5.00', account: 'Expenses:Groceries' },
+] });
+
+const setPending = (scope: string, id: string, pending: number) => storage.withLedger(({ db }) =>
+  db.update(statementTable).set({ pending: pending as 0 }).where(and(eq(statementTable.scope, scope), eq(statementTable.id, id))).run());
+
+test('earlier ledgers stay as they were until the user links them, and unselected ones stay reachable', async () => {
+  await storage.addStatement('device', statement('a'));
+  await storage.addStatement('server-scope', twoRows('b'));
+  await setPending('server-scope', 'b', PENDING);
+  await storage.addStatement('archive:x:1', statement('z'));
+  const engine = new SyncEngine(new OpLog(storage.withLedger));
+
+  const before = await storage.earlierLedgers();
+  assert.deepEqual(before.map(({ scope, choice, label }) => [scope, choice, label]),
+    [['device', null, 'Kept on this iPhone'], ['server-scope', null, 'An account on the old sync server']]);
+  assert.deepEqual((await storage.linkEarlier(engine)), { imported: 0, failed: 0, divergent: 0 }, 'nothing is linked by default');
+  assert.deepEqual(await moves(), []);
+
+  await storage.chooseEarlierLedgers(new Map([['device', 'linked'], ['server-scope', 'kept']]));
+  assert.deepEqual(await storage.linkEarlier(engine), { imported: 1, failed: 0, divergent: 0 });
+  assert.deepEqual(await moves(), ['a Lunch -12.00']);
   assert.equal(await storage.isImported('a'), true);
-  assert.equal(await storage.isImported('z'), false, 'archived copies are not imports');
+  assert.equal(await storage.isImported('b'), false);
+  // The kept ledger is untouched, upload state included, and still listed.
+  const kept = (await storage.earlierLedgers()).find(({ scope }) => scope === 'server-scope')!;
+  assert.deepEqual([kept.choice, kept.statements.map(({ id, state, outcome }) => [id, state, outcome])], ['kept', [['b', 'not uploaded', null]]]);
+  assert.deepEqual(await storage.statements('server-scope'), [twoRows('b')]);
+  assert.deepEqual(await storage.undecidedLedgers(), []);
+
+  // Linked later, from Settings.
+  await storage.chooseEarlierLedgers(new Map([['server-scope', 'linked']]));
+  assert.deepEqual(await storage.linkEarlier(engine), { imported: 1, failed: 0, divergent: 0 });
+  assert.deepEqual(await moves(), ['a Lunch -12.00', 'b Market -30.10', 'b Refund 5.00']);
+  assert.deepEqual(await storage.linkEarlier(engine), { imported: 0, failed: 0, divergent: 0 }, 'a second run does nothing');
   await assert.rejects(storage.importStatement(engine, statement('a')), /already in this ledger/);
+});
+
+test('copies of one PDF with different rows wait in review, and the copy picked is imported once', async () => {
+  await storage.addStatement('device', twoRows('a'));
+  await storage.addStatement('old-1', twoRows('a', '-31.00'));
+  await storage.addStatement('old-2', twoRows('a'));
+  await storage.addStatement('old-1', statement('c'));
+  await setPending('old-1', 'c', CONFLICT);
+  await storage.addStatement('old-2', statement('same'));
+  await storage.addStatement('device', statement('same'));
+  const engine = new SyncEngine(new OpLog(storage.withLedger));
+  await storage.chooseEarlierLedgers(new Map([['device', 'linked'], ['old-1', 'linked'], ['old-2', 'linked']]));
+  assert.deepEqual(await storage.linkEarlier(engine), { imported: 1, failed: 0, divergent: 4 });
+  assert.deepEqual(await moves(), ['same Lunch -12.00'], 'identical copies are imported once; differing ones are not picked silently');
+
+  const review = await storage.divergentCopies();
+  assert.deepEqual(review.map(({ id, copies }) => [id, copies.map(({ scope }) => scope)]), [['a', ['device', 'old-1', 'old-2']], ['c', ['old-1']]]);
+  await storage.keepCopy(engine, 'a', 'old-1');
+  await storage.keepCopy(engine, 'c', null);
+  assert.deepEqual(await moves(), ['same Lunch -12.00', 'a Market -31.00', 'a Refund 5.00']);
+  assert.deepEqual(await storage.divergentCopies(), []);
+  const outcomes = (await storage.earlierLedgers()).flatMap(({ scope, statements }) => statements.map(({ id, outcome }) => `${scope}/${id} ${outcome}`));
+  assert.deepEqual(outcomes.sort(), ['device/a dismissed', 'device/same duplicate', 'old-1/a imported', 'old-1/c dismissed', 'old-2/a dismissed', 'old-2/same imported']);
+
+  // A copy that differs from what the ledger already imported: keeping it replaces the entries.
+  await storage.addStatement('old-3', twoRows('a', '-29.00'));
+  await storage.chooseEarlierLedgers(new Map([['old-3', 'linked']]));
+  assert.deepEqual(await storage.linkEarlier(engine), { imported: 0, failed: 0, divergent: 1 });
+  assert.deepEqual((await storage.divergentCopies())[0].copies.map(({ scope }) => scope), ['ledger', 'old-3']);
+  await storage.keepCopy(engine, 'a', 'old-3');
+  const state = await engine.state();
+  const reversed = new Set(state.directives().flatMap((directive) => (directive.entry.type === 'reverse' ? [directive.entry.target] : [])));
+  const active = state.directives().filter((directive) => directive.status === 'active' && directive.entry.type === 'transaction' && !reversed.has(directive.id))
+    .map((directive) => directive.entry.type === 'transaction' && `${directive.entry.meta?.statement} ${directive.entry.postings[0].units.number}`);
+  assert.deepEqual(active.sort(), ['a -29.00', 'a 5.00', 'same -12.00']);
+  assert.deepEqual((await storage.statements('ledger')).find(({ id }) => id === 'a'), twoRows('a', '-29.00'));
+});
+
+test('a statement that fails the checks is recorded with the reason and can be tried again', async () => {
+  const log = new OpLog(storage.withLedger);
+  const engine = new SyncEngine(log);
+  // A close made on this iPhone, which the server will refuse.
+  const [, close] = await engine.submit(() => [
+    createOp(openEntry('Expenses:Dining')), createOp({ type: 'close', date: '2026-01-01', account: 'Expenses:Dining' }),
+  ]);
+  await storage.addStatement('device', statement('a'));
+  await storage.addStatement('device', twoRows('b'));
+  await storage.chooseEarlierLedgers(new Map([['device', 'linked']]));
+  assert.deepEqual(await storage.linkEarlier(engine), { imported: 1, failed: 1, divergent: 0 });
+  const [ledger] = await storage.earlierLedgers();
+  assert.deepEqual(ledger.statements.map(({ id, outcome, reason }) => [id, outcome, reason]),
+    [['a', 'failed', 'account Expenses:Dining is closed'], ['b', 'imported', null]]);
+  assert.deepEqual(await storage.linkEarlier(engine), { imported: 0, failed: 0, divergent: 0 }, 'not retried by itself');
+  await log.applyPushed([], [{ op_id: close, code: 'invariant', reason: 'refused' }]);
+  await engine.discard([close]);
+  assert.deepEqual(await storage.retryEarlier(engine), { imported: 1, failed: 0, divergent: 0 });
+  assert.equal(await storage.isImported('a'), true);
+});
+
+// Runs `work` with the app killed at every write in turn, relaunches, runs it again to
+// completion, and checks the result is the same as a run that was never interrupted.
+async function killedAtEveryWrite(setup: () => Promise<void>, work: (engine: SyncEngine) => Promise<unknown>, result: () => Promise<unknown>) {
+  await storage.eraseLocalLedger();
+  await setup();
+  crash.resetFaults();
+  await work(new SyncEngine(new OpLog(storage.withLedger)));
+  const writes = crash.faults.writes;
+  const expected = await result();
+  assert.ok(writes > 3);
+  for (let after = 0; after <= writes; after += 1) {
+    await storage.eraseLocalLedger();
+    await setup();
+    crash.resetFaults();
+    crash.faults.after = after;
+    await work(new SyncEngine(new OpLog(storage.withLedger))).catch(() => {});
+    crash.resetFaults();
+    // Relaunch: a new connection and a new engine, then the same work again.
+    await storage.closeLedger();
+    await work(new SyncEngine(new OpLog(storage.withLedger))).catch(() => {});
+    assert.deepEqual(await result(), expected, `killed at write ${after + 1} of ${writes}`);
+  }
+}
+
+test('linking an earlier ledger survives being killed at any write, without duplicates', async () => {
+  const outcome = async () => ({
+    moves: await moves(),
+    markers: (await storage.statements('ledger')).map(({ id }) => id).sort(),
+    outcomes: (await storage.earlierLedgers()).flatMap(({ scope, statements }) => statements.map(({ id, outcome }) => `${scope}/${id} ${outcome}`)).sort(),
+  });
+  await killedAtEveryWrite(async () => {
+    await storage.addStatement('device', statement('a'));
+    await storage.addStatement('device', twoRows('b'));
+    await storage.addStatement('old', statement('a'));
+    await storage.addStatement('old', twoRows('c', '-1.00'));
+    await storage.chooseEarlierLedgers(new Map([['device', 'linked'], ['old', 'linked']]));
+  }, (engine) => storage.linkEarlier(engine), outcome);
+});
+
+test('importing a PDF survives being killed at any write: its entries are all there once, or not at all', async () => {
+  await killedAtEveryWrite(async () => {}, async (engine) => {
+    if (!(await storage.isImported('b'))) await storage.importStatement(engine, twoRows('b'));
+  }, async () => ({ moves: await moves(), markers: (await storage.statements('ledger')).map(({ id }) => id) }));
 });
 
 test('adopts a ledger created before Drizzle', async () => {
@@ -91,7 +216,7 @@ test('adopts a ledger created before Drizzle', async () => {
   assert.equal(await new OpLog(storage.withLedger).preference('mode'), 'synced');
   await storage.addStatement('device', statement('new'));
   assert.deepEqual((await storage.statements('device')).map(({ id }) => id), ['new', 'old']);
-  assert.equal(inspect<{ n: number }>('SELECT count(*) AS n FROM __drizzle_migrations').n, 2);
+  assert.equal(inspect<{ n: number }>('SELECT count(*) AS n FROM __drizzle_migrations').n, 3);
 });
 
 test('an erase waits for queued work and delays new opens until it finishes', async () => {
@@ -157,8 +282,8 @@ test('a WAL left by an interrupted erase is deleted before a new ledger is creat
 
 test('concurrent calls all complete', async () => {
   const ids = Array.from({ length: 20 }, (_, index) => `c${index}`);
-  await Promise.all(ids.map((id) => storage.addStatement('device', statement(id))));
-  const [listed, imported] = await Promise.all([storage.statements('device'), storage.isImported('c3')]);
+  await Promise.all(ids.map((id) => storage.addStatement('ledger', statement(id))));
+  const [listed, imported] = await Promise.all([storage.statements('ledger'), storage.isImported('c3')]);
   assert.deepEqual(listed.map(({ id }) => id), [...ids].reverse());
   assert.equal(imported, true);
 });

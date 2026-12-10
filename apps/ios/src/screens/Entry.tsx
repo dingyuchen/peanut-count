@@ -1,8 +1,8 @@
-import { useMemo, useState } from 'react';
-import { KeyboardAvoidingView, Modal, ScrollView, Text, View } from 'react-native';
+import { useMemo, useRef, useState } from 'react';
+import { Keyboard, Modal, ScrollView, Text, View } from 'react-native';
 import { formProblems, type EntryForm } from '../entryForm';
 import { isSourceAccount } from '../present';
-import { Banner, Button, Chips, Field, NavBar, Segmented, useTheme } from '../ui';
+import { Banner, Button, Chips, Field, NavBar, Segmented, useKeyboardOverlap, useTheme } from '../ui';
 import { BottomBar } from './Import';
 
 export function EntrySheet({ visible, title, initial, accounts, confirmLabel, draftLabel, error, onCancel, onSave }: {
@@ -15,7 +15,8 @@ export function EntrySheet({ visible, title, initial, accounts, confirmLabel, dr
   draftLabel?: string;
   error: string | null;
   onCancel: () => void;
-  onSave: (form: EntryForm, flag: '*' | '!') => void;
+  // Resolves once the entry is written (or the write failed).
+  onSave: (form: EntryForm, flag: '*' | '!') => Promise<void>;
 }) {
   const { s } = useTheme();
   const [form, setForm] = useState(initial);
@@ -33,15 +34,31 @@ export function EntrySheet({ visible, title, initial, accounts, confirmLabel, dr
   const show = (key: keyof EntryForm) => (touched || form[key] !== initial[key]) && problems[key];
   const categories = useMemo(() => accounts.filter((account) => !isSourceAccount(account)).slice(0, 6), [accounts]);
   const sources = useMemo(() => accounts.filter(isSourceAccount).slice(0, 4), [accounts]);
-  const save = (flag: '*' | '!') => {
+  // One save at a time: a second tap while the first is being written does nothing.
+  const inFlight = useRef(false);
+  const [saving, setSaving] = useState<'*' | '!' | null>(null);
+  const save = async (flag: '*' | '!') => {
     setTouched(true);
-    if (ready) onSave(form, flag);
+    if (!ready || inFlight.current) return;
+    inFlight.current = true;
+    setSaving(flag);
+    try {
+      await onSave(form, flag);
+    } finally {
+      inFlight.current = false;
+      setSaving(null);
+    }
   };
+  // The action bar stays above the keyboard, and the keyboard can always be put away:
+  // the decimal pad has no return key.
+  const body = useRef<View>(null);
+  const keyboard = useKeyboardOverlap(body);
 
   return <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onCancel}>
     <View style={[s.screen, { paddingTop: 8 }]}>
-      <NavBar left={<Button compact variant="plain" label="Cancel" onPress={onCancel} />} title={title} />
-      <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }}>
+      <NavBar left={<Button compact variant="plain" label="Cancel" onPress={onCancel} />} title={title}
+        right={keyboard > 0 ? <Button compact variant="plain" label="Done" accessibilityLabel="Hide keyboard" onPress={() => Keyboard.dismiss()} /> : undefined} />
+      <View ref={body} style={{ flex: 1, paddingBottom: keyboard }}>
         <ScrollView contentContainerStyle={[s.content, { paddingTop: 12 }]} keyboardShouldPersistTaps="handled" keyboardDismissMode="interactive">
           <Segmented value={form.kind} onChange={(kind) => update({ kind })}
             options={[{ value: 'expense', label: 'Money out' }, { value: 'income', label: 'Money in' }]} />
@@ -72,11 +89,12 @@ export function EntrySheet({ visible, title, initial, accounts, confirmLabel, dr
           <Text style={s.footnote}>Saved on this iPhone at once. New accounts are opened for you.</Text>
           {error && <Banner tone="error" text={error} />}
         </ScrollView>
-        <BottomBar>
-          <Button label={confirmLabel} disabled={touched && !ready} onPress={() => save('*')} />
-          {draftLabel && <Button variant="secondary" label={draftLabel} disabled={touched && !ready} onPress={() => save('!')} />}
+        <BottomBar compact={keyboard > 0}>
+          <Button label={confirmLabel} loading={saving === '*'} disabled={saving !== null || (touched && !ready)} onPress={() => { void save('*'); }} />
+          {draftLabel && <Button variant="secondary" label={draftLabel} loading={saving === '!'} disabled={saving !== null || (touched && !ready)}
+            onPress={() => { void save('!'); }} />}
         </BottomBar>
-      </KeyboardAvoidingView>
+      </View>
     </View>
   </Modal>;
 }

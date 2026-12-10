@@ -170,10 +170,10 @@ export class FakeServer {
     return { access_token: token, refresh_token: refresh, expires_in: 900, device_id: device, user_id: user };
   }
 
-  // Ends every session, as a revoked session family would.
-  revokeAll(): void {
-    for (const session of this.sessions.values()) session.revoked = true;
-    this.access.clear();
+  // Ends every session (or one user's), as a revoked session family would.
+  revokeAll(user?: string): void {
+    for (const session of this.sessions.values()) if (!user || session.user === user) session.revoked = true;
+    for (const [token, access] of this.access) if (!user || access.user === user) this.access.delete(token);
   }
 
   expireAccessTokens(): void {

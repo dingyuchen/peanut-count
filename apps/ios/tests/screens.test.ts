@@ -33,6 +33,25 @@ test('the entry form explains what is wrong', () => {
   ] })), null, 'three postings do not fit the form');
 });
 
+test('a full date outside the calendar is a form problem, not a crash', () => {
+  for (const date of ['2026-13-01', '2026-00-10', '2026-01-32', '2026-02-29', '2026-04-31', '0000-01-01']) {
+    assert.equal(formProblems(blankForm({ amount: '1', date })).date, 'Use YYYY-MM-DD.', date);
+  }
+  for (const date of ['2028-02-29', '2026-12-31', '0001-01-01']) assert.equal(formProblems(blankForm({ amount: '1', date })).date, undefined, date);
+  // The form accepts exactly the dates the ledger accepts.
+  for (const date of ['2026-13-01', '0000-01-01', '2028-02-29']) {
+    const valid = formProblems(blankForm({ amount: '1', date })).date === undefined;
+    const state = new LedgerState();
+    state.apply('cash', createOp(openEntry('Assets:Cash')), { check: true, pending: false });
+    state.apply('coffee', createOp(openEntry('Expenses:Uncategorized')), { check: true, pending: false });
+    let accepted = true;
+    try {
+      state.apply('entry', createOp(entryOf(blankForm({ amount: '1', date }), '*')), { check: true, pending: true });
+    } catch { accepted = false; }
+    assert.equal(accepted, valid, date);
+  }
+});
+
 test('Merge absorbs the email draft and keeps the other entry, whichever side is reviewed', () => {
   const state = new LedgerState();
   ['Assets:Cash', 'Liabilities:Card', 'Expenses:Coffee'].forEach((account, index) =>

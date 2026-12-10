@@ -6,6 +6,7 @@ import type { LedgerState } from '../ledger/state';
 import { readOp, type Entry } from '../ops';
 import { describeOp, mergePair, sourceLabel, summarizeEntry } from '../present';
 import type { UnparsedEmail } from '../remote';
+import type { StoredResolution } from '../resolutions';
 import type { Draft } from '../useLedger';
 import { Banner, Button, Pill, formatAmount, shortDate, useTheme } from '../ui';
 import { plural } from './Import';
@@ -28,8 +29,9 @@ function EntryLine({ entry, label }: { entry: Entry; label?: string }) {
   </View>;
 }
 
-export function ReviewScreen({ synced, state, drafts, conflicts, emails, emailsNote, banner, busy, onConfirm, onEdit, onVoid, onMerge, onKeepBoth,
-  onUndoMerge, onRetry, onDiscard, onEditRejected, onFillEmail, onIgnoreEmail, onReparseEmail }: {
+export function ReviewScreen({ synced, state, drafts, conflicts, emails, emailsNote, moreEmails, failedResolutions, copies, busy, banner,
+  onConfirm, onEdit, onVoid, onMerge, onKeepBoth, onUndoMerge, onRetry, onDiscard, onEditRejected, onFillEmail, onIgnoreEmail, onReparseEmail,
+  onMoreEmails, onRetryResolution, onDismissResolution }: {
   // Signed in, so unsynced changes are worth pointing out.
   synced: boolean;
   state: LedgerState | null;
@@ -37,6 +39,12 @@ export function ReviewScreen({ synced, state, drafts, conflicts, emails, emailsN
   conflicts: OpRecord[];
   emails: UnparsedEmail[];
   emailsNote: string | null;
+  // More unread emails than one load fetched.
+  moreEmails: boolean;
+  // Emails filled in here that the server refused to mark as done.
+  failedResolutions: StoredResolution[];
+  // Statements with two versions, from earlier ledgers.
+  copies: ReactElement | null;
   banner: ReactElement | null;
   busy: boolean;
   onConfirm: (draft: Draft) => void;
@@ -51,6 +59,9 @@ export function ReviewScreen({ synced, state, drafts, conflicts, emails, emailsN
   onFillEmail: (email: UnparsedEmail) => void;
   onIgnoreEmail: (email: UnparsedEmail) => void;
   onReparseEmail: (email: UnparsedEmail) => void;
+  onMoreEmails: () => void;
+  onRetryResolution: (resolution: StoredResolution) => void;
+  onDismissResolution: (resolution: StoredResolution) => void;
 }) {
   const { s } = useTheme();
   const title = (id: string) => {
@@ -59,7 +70,7 @@ export function ReviewScreen({ synced, state, drafts, conflicts, emails, emailsN
   };
   const duplicates = drafts.filter((draft) => draft.duplicates.length);
   const plain = drafts.filter((draft) => !draft.duplicates.length);
-  const total = drafts.length + conflicts.length + emails.length;
+  const total = drafts.length + conflicts.length + emails.length + failedResolutions.length;
 
   return <ScrollView contentContainerStyle={[s.content, { paddingTop: 8 }]}>
     <View style={{ gap: 4 }}>
@@ -133,6 +144,20 @@ export function ReviewScreen({ synced, state, drafts, conflicts, emails, emailsN
       })}
     </>}
 
+    {copies}
+
+    {failedResolutions.length > 0 && <Text style={s.sectionLabel}>Emails not marked as done</Text>}
+    {failedResolutions.map((resolution) => <View key={resolution.fingerprint} style={s.card}>
+      <Text style={s.headline}>{resolution.fields.merchant || 'Filled-in email'}</Text>
+      <Text style={s.footnote}>{[resolution.fields.amount && `${resolution.fields.amount} ${resolution.fields.currency ?? ''}`.trim(),
+        resolution.fields.date && shortDate(resolution.fields.date)].filter(Boolean).join(' · ')}</Text>
+      <Text style={s.secondary}>Its entry is in your ledger, but the server didn’t mark the email as done: {resolution.reason}</Text>
+      <View style={[s.row, { gap: 8, flexWrap: 'wrap' }]}>
+        <Button compact variant="secondary" label="Try again" disabled={busy} onPress={() => onRetryResolution(resolution)} />
+        <Button compact variant="plain" label="Show the email again" disabled={busy} onPress={() => onDismissResolution(resolution)} />
+      </View>
+    </View>)}
+
     {(emails.length > 0 || emailsNote) && <Text style={s.sectionLabel}>Unread emails</Text>}
     {emailsNote && <Banner text={emailsNote} />}
     {emails.map((email) => <View key={email.fingerprint} style={s.card}>
@@ -146,5 +171,6 @@ export function ReviewScreen({ synced, state, drafts, conflicts, emails, emailsN
         <Button compact variant="plain" label="Ignore" disabled={busy} onPress={() => onIgnoreEmail(email)} />
       </View>
     </View>)}
+    {moreEmails && <Button variant="secondary" label="Load more emails" disabled={busy} onPress={onMoreEmails} />}
   </ScrollView>;
 }

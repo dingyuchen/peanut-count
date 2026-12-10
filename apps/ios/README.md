@@ -73,9 +73,18 @@ JSON form the edge verifies.
 4. Review the imported rows. Edit the proposed counter-accounts or exclude rows, then choose **Add transactions**.
 
 Imported rows become ordinary transactions in the op log, tagged with the
-statement's fingerprint, and sync like any other entry. Statements imported
-by earlier builds are added to the op log once, at the first launch of this
-build.
+statement's fingerprint, and sync like any other entry. The rows' ops and the
+fingerprint are written in one transaction, so a PDF is imported fully or not
+at all, even if the app is killed part way.
+
+Statements imported by earlier builds stay where they were: the ledger kept
+without an account, and one ledger per account of the old sync server, with
+their upload state. At the first sign-in the app asks which of these belong to
+the account; only those are added (and so uploaded). The others are listed in
+**Settings** under **Earlier ledgers**, where they can be added later. Copies
+of one PDF with different rows are not picked silently: **Review** shows them
+side by side to keep one. A statement whose rows fail the checks is listed
+with the reason and **Try again**.
 
 The parser handles single-line text rows with a full date, description, and
 a two-decimal amount. Amounts need an explicit sign, parentheses for
@@ -134,7 +143,8 @@ keep.
 - **Review** collects draft (`!`) entries to confirm, edit or void;
   possible duplicates, with **Merge** (the email's details join your entry)
   or **Keep both**; forwarded emails the server could not read, to fill in;
-  and changes the server rejected, to edit, retry or discard.
+  changes the server rejected, to edit, retry or discard; and copies of one
+  statement PDF with different rows, to keep one.
 - **Budgets** sets a weekly, monthly, quarterly or yearly amount for an
   expense category. A budget covers the category and every account under
   it. Confirmed spending and spending still to review are shown separately.
@@ -173,6 +183,19 @@ chunks of at most 500 ops and 2 MiB, and pulls again to pick up the server's
 annotations and other devices' ops. A push whose response was lost is retried
 with the same op ids. Offline, changes wait in the outbox.
 
+- A round belongs to one sign-in and one ledger. Signing out, signing in as
+  someone else, or erasing the ledger cancels the round in flight. It sends
+  nothing more and stores nothing it receives. The same holds for a token
+  refresh: a late answer neither brings back a session nor ends the next one.
+- An accepted op stays staged in the outbox, with its sequence number, until
+  the pull that reaches it. Committed ops are folded in order. If one cannot
+  be read (a newer op format), the ledger keeps its last good state, and sync
+  and edits pause with a message naming the op.
+- A failed round is retried after 2 s, doubling up to 5 minutes, with jitter,
+  or after the server's `Retry-After`. That covers offline, 408, 409, 429 and
+  5xx. A refused change, or any other 4xx, waits for the user. When the
+  network comes back (`expo-network`), the app retries at once.
+
 The on-device ledger belongs to the first account it syncs with. Signing in
 to another account offers to erase it first.
 
@@ -202,8 +225,13 @@ It reads the links from `services/edge/.wrangler/tmp/email/` (override with
 The inbox, settings and activity screens use the edge's C4 API. A server
 without it answers 404, and the screens say email ingestion isn't available.
 A filled-in email is resolved on the server only after its entry has synced
-(the edge answers 409 until then), so the app keeps the resolution until the
-next sync that pushes the entry. Email ingestion (matching and auto-merge)
+(the edge answers 409 until then). The resolution is stored with the entry, in
+the same transaction, and sent after the sync that pushes the entry. If the
+entry is rejected and corrected, the resolution follows it. If the change is
+discarded, the email is back in the inbox. If the server refuses the
+resolution for good, **Review** shows it with **Try again**. A Save tapped
+twice records one entry. Inbox and activity lists longer than 20 pages show
+**Load more**. Email ingestion (matching and auto-merge)
 arrives with the M4 and M5 server work. Until then, the device ↔ email merge
 is covered by `tests/sync.test.ts` against a fake server. Once the server ingests email: forward a card alert for an
 amount you also entered on the iPhone to the inbound address, sync, and the

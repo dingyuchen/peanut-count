@@ -7,16 +7,19 @@ import { Banner, Button, Pill, shortDate, useTheme } from '../ui';
 
 // Merges (automatic ones first of all) and the server's automatic categorizations, each
 // with Undo. Undoing a merge queues an `unmerge`, which restores both entries.
-export function ActivityScreen({ synced, state, merges, remote, remoteNote, banner, busy, onUndoMerge, onUndoRemote }: {
+export function ActivityScreen({ synced, state, merges, remote, remoteNote, more, banner, busy, onUndoMerge, onUndoRemote, onMore }: {
   synced: boolean;
   state: LedgerState | null;
   merges: { record: MergeRecord; undoable: boolean }[];
   remote: ActivityItem[];
   remoteNote: string | null;
+  // More activity than one load fetched.
+  more: boolean;
   banner: ReactElement | null;
   busy: boolean;
   onUndoMerge: (record: MergeRecord) => void;
   onUndoRemote: (item: ActivityItem) => void;
+  onMore: () => void;
 }) {
   const { s } = useTheme();
   const entryOf = (id: string) => state?.get(id)?.entry;
@@ -53,6 +56,7 @@ export function ActivityScreen({ synced, state, merges, remote, remoteNote, bann
       <Text style={s.footnote}>{shortDate(item.created_at.slice(0, 10))}</Text>
       {item.undo && <Button compact variant="secondary" label="Undo" disabled={busy} onPress={() => onUndoRemote(item)} />}
     </View>)}
+    {more && <Button variant="secondary" label="Load more" disabled={busy} onPress={onMore} />}
     {remoteNote && <Banner text={remoteNote} />}
   </ScrollView>;
 }

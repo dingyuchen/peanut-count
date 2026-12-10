@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { transactions } from '../src/db/queries.ts';
-import { NetworkError } from '../src/net.ts';
+import { HttpError, NetworkError } from '../src/net.ts';
+import { ReplicaFaultError, SyncEngine } from '../src/sync/engine.ts';
 import {
   amendOp, createOp, dismissDuplicateOp, posting, transaction, unmergeOp, voidOp,
 } from '../src/ops.ts';
@@ -355,11 +356,203 @@ test('a rebuild after a restart matches the rows written incrementally', async (
     await phone.engine.sync();
     await phone.engine.submit(() => [coffee('2026-11-04', '1.00')]);
     const before = await phone.log.snapshot();
-    const { SyncEngine } = await import('../src/sync/engine.ts');
     const restarted = new SyncEngine(phone.log);
     await restarted.rebase();
     assert.deepEqual(await phone.log.snapshot(), before);
   } finally {
     await phone.finish();
+  }
+});
+
+test('an open refused because another device opened the account between pull and push is dropped, not left in review', async () => {
+  const server = new FakeServer();
+  const phone = await device();
+  const tablet = await connect(server);
+  try {
+    // The tablet pushes its open of Expenses:Coffee right after the phone's first pull.
+    let raced = false;
+    const transport = server.transport('phone');
+    phone.engine.setTransport({ ...transport, pull: async (since, limit) => {
+      const page = await transport.pull(since, limit);
+      if (!raced && since > 0) {
+        raced = true;
+        await tablet.engine.sync();
+      }
+      return page;
+    } });
+    await phone.engine.sync();
+    await tablet.engine.submit(() => [coffee('2026-11-02', '5.00')]);
+    const [phoneOpen, phoneEntry] = await phone.engine.submit(() => [coffee('2026-11-01', '3.00')]);
+    await phone.engine.sync();
+    assert.ok(raced);
+    const log = await phone.log.all();
+    assert.equal(log.some((op) => op.opId === phoneOpen), false, 'the refused open is gone');
+    assert.equal(log.find((op) => op.opId === phoneEntry)!.state, 'synced');
+    assert.equal(phone.engine.status.conflicts, 0);
+    assert.deepEqual(await phone.engine.conflicts(), []);
+  } finally {
+    phone.engine.setTransport(null);
+    await phone.close();
+    await tablet.finish();
+  }
+});
+
+test('a committed op this app cannot read stops sync and edits, and the ledger keeps its last good state', async () => {
+  const server = new FakeServer();
+  const phone = await connect(server);
+  try {
+    await phone.engine.submit(() => [coffee()]);
+    await phone.engine.sync();
+    const [local] = (await phone.engine.submit(() => [coffee('2026-11-03', '2.00')])).slice(-1);
+    const before = await rows(phone);
+    // A newer client wrote an op this one cannot read; a readable op follows it.
+    server.log.push({ seq: server.head + 1, op_id: 'from-the-future', author: 'tablet', body: { op: 'teleport' } as never });
+    server.ingestEmail({ date: '2026-11-02', merchant: 'Later', amount: '7.00' });
+    const pushes = server.pushes.length;
+
+    await assert.rejects(phone.engine.sync(), (error: unknown) => error instanceof ReplicaFaultError && error.opId === 'from-the-future');
+    assert.equal(phone.engine.status.phase, 'error');
+    assert.equal(phone.engine.status.fault?.opId, 'from-the-future');
+    assert.match(phone.engine.status.message!, /can’t read a change from the server/);
+    assert.equal(server.pushes.length, pushes, 'nothing is pushed onto a ledger this app does not know');
+    assert.deepEqual(await rows(phone), before, 'the rows keep the last good state');
+    assert.equal((await phone.log.all()).find((op) => op.opId === local)!.state, 'pending', 'the outbox is not rebased');
+    await assert.rejects(phone.engine.submit(() => [coffee('2026-11-04')]), ReplicaFaultError);
+    // A restart does not hide it either.
+    const restarted = new SyncEngine(phone.log);
+    await restarted.rebase();
+    assert.equal(restarted.status.fault?.opId, 'from-the-future');
+    assert.deepEqual(await rows(phone), before);
+  } finally {
+    await phone.finish();
+  }
+});
+
+test('an accepted op waits, staged, for the pull that reaches it; a restart in between folds nothing out of order', async () => {
+  const server = new FakeServer();
+  const phone = await device();
+  try {
+    const transport = server.transport('phone');
+    // An email lands between the phone's pull and its push, and the network drops right
+    // after the push is answered, before the gap is pulled.
+    let email: { seq: number } | null = null;
+    phone.engine.setTransport({ ...transport, push: async (request) => {
+      email ??= server.ingestEmail({ date: '2026-11-02', merchant: 'Hawker', amount: '6.00' });
+      const response = await transport.push(request);
+      server.online = false;
+      return response;
+    } });
+    await phone.engine.sync();
+    const ids = await phone.engine.submit(() => [coffee()]);
+    await assert.rejects(phone.engine.sync(), NetworkError);
+    const staged = (await phone.log.all()).filter((op) => ids.includes(op.opId));
+    assert.ok(email);
+    const { seq } = email as { seq: number };
+    assert.ok(staged.length && staged.every((op) => op.state === 'pending' && op.seq! > seq), 'accepted, with a seq after the unpulled email');
+    assert.equal(await phone.log.cursor(), seq - 1);
+
+    const restarted = new SyncEngine(phone.log);
+    await restarted.rebase();
+    assert.equal(restarted.status.fault, undefined);
+    assert.equal(restarted.status.conflicts, 0);
+    server.online = true;
+    restarted.setTransport(server.transport('phone'));
+    const report = await restarted.sync();
+    assert.equal(report.pushed, 0, 'staged ops are not pushed again');
+    assert.ok((await phone.log.all()).every((op) => op.state === 'synced'));
+    assert.equal(await phone.log.cursor(), server.head);
+    restarted.setTransport(null);
+  } finally {
+    phone.engine.setTransport(null);
+    await phone.close();
+  }
+});
+
+// Timers the test fires by hand.
+function manualTimers() {
+  const pending = new Map<number, { work: () => void; delay: number }>();
+  let next = 0;
+  return {
+    pending,
+    delays: [] as number[],
+    set(work: () => void, delay: number) {
+      pending.set(++next, { work, delay });
+      this.delays.push(delay);
+      return next;
+    },
+    clear(handle: unknown) { pending.delete(handle as number); },
+    fire() {
+      const [[handle, { work }]] = [...pending];
+      pending.delete(handle);
+      work();
+    },
+  };
+}
+
+const settled = async (engine: SyncEngine) => {
+  for (let turn = 0; turn < 200 && (engine as unknown as { running: unknown }).running; turn++) await new Promise((resolve) => setImmediate(resolve));
+};
+
+test('transient failures retry with capped, jittered backoff, honor Retry-After, and the network coming back retries at once', async () => {
+  const server = new FakeServer();
+  const timers = manualTimers();
+  let jitter = 1;
+  const phone = await device({ timers, random: () => jitter, retryBaseMs: 1000, retryMaxMs: 8000 });
+  try {
+    const transport = server.transport('phone');
+    let answer: Error | null = null;
+    phone.engine.setTransport({ ...transport, pull: async (since, limit) => {
+      if (answer) throw answer;
+      return transport.pull(since, limit);
+    } });
+    const ids = await phone.engine.submit(() => [coffee()]);
+    timers.pending.clear();
+    server.online = false;
+    await assert.rejects(phone.engine.sync(), NetworkError);
+    for (let attempt = 0; attempt < 5; attempt++) {
+      timers.fire();
+      await settled(phone.engine);
+    }
+    assert.deepEqual(timers.delays.slice(-6), [1000, 2000, 4000, 8000, 8000, 8000], 'doubling up to the cap');
+    jitter = 0;
+    timers.fire();
+    await settled(phone.engine);
+    assert.equal(timers.delays.at(-1), 4000, 'jittered down to half');
+    assert.equal(phone.engine.status.phase, 'offline');
+    assert.ok(phone.engine.status.retryAt);
+
+    // The network comes back: the outbox goes now, with the same op ids.
+    server.online = true;
+    phone.engine.nudge();
+    await settled(phone.engine);
+    assert.equal(phone.engine.status.phase, 'idle');
+    const pushed = server.pushes.flatMap((push) => push.ops.map((op) => op.op_id));
+    assert.deepEqual(pushed, ids.filter((id) => pushed.includes(id)));
+    assert.ok(pushed.includes(ids.at(-1)!), 'the entry went with the id it was given offline');
+    assert.equal(timers.pending.size, 0, 'nothing left to retry');
+
+    // 429 and 503 are retried, the server's Retry-After first; a 400 is not.
+    answer = new HttpError(429, 'rate_limited', 'Slow down.', 30_000);
+    await assert.rejects(phone.engine.sync(), HttpError);
+    assert.equal(timers.delays.at(-1), 30_000);
+    answer = new HttpError(503, 'unavailable', 'Try later.');
+    timers.fire();
+    await settled(phone.engine);
+    assert.equal(timers.pending.size, 1);
+    answer = new HttpError(400, 'bad_request', 'No.');
+    timers.fire();
+    await settled(phone.engine);
+    assert.equal(timers.pending.size, 0, 'a permanent failure waits for the user');
+    assert.equal(phone.engine.status.message, 'No.');
+
+    // Signing out cancels a scheduled retry.
+    answer = new HttpError(503, 'unavailable', 'Try later.');
+    await assert.rejects(phone.engine.sync(), HttpError);
+    assert.equal(timers.pending.size, 1);
+    await phone.engine.detach();
+    assert.equal(timers.pending.size, 0);
+  } finally {
+    phone.engine.setTransport(null);
+    await phone.close();
   }
 });

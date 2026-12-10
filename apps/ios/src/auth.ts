@@ -7,10 +7,15 @@
 // - Access tokens last 15 minutes. Each refresh returns a new refresh token, which is
 //   stored before it is used. A 401 on refresh means the session family was revoked:
 //   the user must sign in again. Their ledger stays on the device.
+// - Every sign-in and sign-out starts a new credential generation. Work started under
+//   one generation (a refresh, a retried call, a sync request) never sends or stores
+//   anything once the generation has changed: a late refresh cannot bring back a session
+//   after sign-out, and a late 401 cannot end the next account's session.
 
 import * as Crypto from 'expo-crypto';
 import * as SecureStore from 'expo-secure-store';
-import { HttpError, request, serverUrl, type Fetch } from './net';
+import { SerialQueue } from './db/client';
+import { HttpError, StaleSessionError, request, serverUrl, type Fetch, type RequestOptions } from './net';
 
 export interface Session {
   server: string;
@@ -45,6 +50,16 @@ export interface Passkeys {
   register(options: string): Promise<string>;
   authenticate(options: string): Promise<string>;
 }
+
+// The account a credential generation belongs to. Sync binds to one and stops when it ends.
+export interface Credentials {
+  readonly generation: number;
+  readonly server: string;
+  readonly userId: string;
+  readonly deviceId: string;
+}
+
+export type CallOptions = Omit<RequestOptions, 'token'>;
 
 export class SignedOutError extends Error {
   constructor(message = 'Your session has ended. Sign in again to keep syncing.') {
@@ -96,7 +111,11 @@ export class Account {
   private readonly passkeys: Passkeys | null;
   private readonly now: () => number;
   private current: Session | null = null;
-  private refreshing: Promise<Session> | null = null;
+  // Bumped synchronously by every sign-in, sign-out and revocation.
+  private generation = 0;
+  // Keychain writes of the session, one at a time, each checked against the generation.
+  private readonly keychainQueue = new SerialQueue();
+  private refreshing: { generation: number; promise: Promise<Session> } | null = null;
   private readonly listeners = new Set<(session: Session | null) => void>();
 
   constructor(fetch: Fetch, passkeys: Passkeys | null, now: () => number = Date.now) {
@@ -109,14 +128,26 @@ export class Account {
     return this.current;
   }
 
+  // The current generation's account, for binding sync to it. Null when signed out.
+  credentials(): Credentials | null {
+    const session = this.current;
+    return session && { generation: this.generation, server: session.server, userId: session.userId, deviceId: session.deviceId };
+  }
+
   subscribe(listener: (session: Session | null) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }
 
+  private publish(): void {
+    for (const listener of this.listeners) listener(this.current);
+  }
+
   async load(): Promise<Session | null> {
+    const generation = this.generation;
     const stored = await SecureStore.getItemAsync(SESSION_ITEM, keychain);
-    this.current = stored ? JSON.parse(stored) as Session : null;
+    // A sign-in or sign-out while the Keychain was read wins over what was stored.
+    if (generation === this.generation) this.current = stored ? JSON.parse(stored) as Session : null;
     return this.current;
   }
 
@@ -129,22 +160,51 @@ export class Account {
     return id;
   }
 
-  private async save(session: Session | null): Promise<void> {
-    if (session) await SecureStore.setItemAsync(SESSION_ITEM, JSON.stringify(session), keychain);
-    else await SecureStore.deleteItemAsync(SESSION_ITEM, keychain);
+  // Replaces the session with a new generation (sign-in, sign-out, revocation). The
+  // generation changes at once, so in-flight work of the old one stops at its next check.
+  private async replace(session: Session | null): Promise<void> {
+    const generation = ++this.generation;
+    this.refreshing = null;
     this.current = session;
-    for (const listener of this.listeners) listener(session);
+    this.publish();
+    await this.keychainQueue.run(async () => {
+      if (generation !== this.generation) return;
+      if (session) await SecureStore.setItemAsync(SESSION_ITEM, JSON.stringify(session), keychain);
+      else await SecureStore.deleteItemAsync(SESSION_ITEM, keychain);
+    });
   }
 
-  private async started(server: string, tokens: TokenResponse, email?: string): Promise<Session> {
-    const session: Session = {
+  // Stores refreshed tokens, only if their generation is still the current one.
+  private async renew(generation: number, session: Session): Promise<Session> {
+    return this.keychainQueue.run(async () => {
+      if (generation !== this.generation) throw new StaleSessionError();
+      await SecureStore.setItemAsync(SESSION_ITEM, JSON.stringify(session), keychain);
+      this.current = session;
+      this.publish();
+      return session;
+    });
+  }
+
+  // Ends the session of `generation` after the server refused it, unless the user has
+  // already signed out or in again.
+  private async revoke(generation: number): Promise<never> {
+    if (generation !== this.generation) throw new StaleSessionError();
+    await this.replace(null);
+    throw new SignedOutError();
+  }
+
+  private sessionFrom(tokens: TokenResponse, server: string, email?: string): Session {
+    return {
       server, userId: tokens.user_id, deviceId: tokens.device_id, email: tokens.email ?? email,
       accessToken: tokens.access_token, accessExpiresAt: this.now() + tokens.expires_in * 1000, refreshToken: tokens.refresh_token,
     };
-    await this.save(session);
-    return session;
   }
 
+  private async started(server: string, tokens: TokenResponse, email?: string): Promise<Session> {
+    const session = this.sessionFrom(tokens, server, email);
+    await this.replace(session);
+    return session;
+  }
   // Emails a sign-in link. The verifier stays in the Keychain until the link comes back.
   async requestMagicLink(address: string, email: string): Promise<void> {
     const server = serverUrl(address);
@@ -206,12 +266,13 @@ export class Account {
   // Adds a passkey to the signed-in account (for example after a magic-link sign-in).
   async addPasskey(): Promise<void> {
     const passkeys = this.requirePasskeys();
-    const session = this.requireSession();
-    const { challenge_id, options } = await this.call<{ challenge_id: string; options: unknown }>('/v1/auth/passkey/register/options',
+    const generation = this.generation;
+    const session = this.sessionOf(generation);
+    const { challenge_id, options } = await this.callAs<{ challenge_id: string; options: unknown }>(generation, '/v1/auth/passkey/register/options',
       { method: 'POST', body: { device_id: session.deviceId } });
     const response = JSON.parse(await passkeys.register(JSON.stringify(options))) as unknown;
-    const tokens = await this.call<TokenResponse>('/v1/auth/passkey/register/verify', { method: 'POST', body: { challenge_id, response } });
-    await this.started(session.server, tokens, session.email);
+    const tokens = await this.callAs<TokenResponse>(generation, '/v1/auth/passkey/register/verify', { method: 'POST', body: { challenge_id, response } });
+    await this.renew(generation, this.sessionFrom(tokens, session.server, session.email));
   }
 
   private requirePasskeys(): Passkeys {
@@ -219,40 +280,57 @@ export class Account {
     return this.passkeys;
   }
 
-  private requireSession(): Session {
+  // The session of `generation`: SignedOutError when there is none, StaleSessionError
+  // when another sign-in or a sign-out has replaced it.
+  private sessionOf(generation: number): Session {
+    if (generation !== this.generation) throw new StaleSessionError();
     if (!this.current) throw new SignedOutError('Sign in to sync.');
     return this.current;
   }
 
-  // A valid access token, refreshed when it is about to expire. Concurrent callers
-  // share one refresh, so a rotated refresh token is never presented twice.
-  async accessToken(force = false): Promise<string> {
-    const session = this.requireSession();
+  // A valid access token, refreshed when it is about to expire. Concurrent callers of one
+  // generation share one refresh, so a rotated refresh token is never presented twice.
+  async accessToken(force = false, generation = this.generation): Promise<string> {
+    const session = this.sessionOf(generation);
     if (!force && session.accessExpiresAt - REFRESH_MARGIN_MS > this.now()) return session.accessToken;
-    this.refreshing ??= this.refresh(session).finally(() => { this.refreshing = null; });
-    return (await this.refreshing).accessToken;
+    if (this.refreshing?.generation !== generation) {
+      const promise: Promise<Session> = this.refresh(generation, session).finally(() => {
+        if (this.refreshing?.promise === promise) this.refreshing = null;
+      });
+      this.refreshing = { generation, promise };
+    }
+    return (await this.refreshing.promise).accessToken;
   }
 
-  private async refresh(session: Session): Promise<Session> {
+  private async refresh(generation: number, session: Session): Promise<Session> {
     let tokens: TokenResponse;
     try {
       tokens = await request<TokenResponse>(this.fetch, session.server, '/v1/auth/refresh',
         { method: 'POST', body: { refresh_token: session.refreshToken } });
     } catch (error) {
-      if (error instanceof HttpError && error.status === 401) {
-        await this.save(null);
-        throw new SignedOutError();
-      }
+      if (error instanceof HttpError && error.status === 401) return this.revoke(generation);
       throw error;
     }
-    return this.started(session.server, tokens, session.email);
+    return this.renew(generation, this.sessionFrom(tokens, session.server, session.email));
   }
 
-  // An authorized API call. A 401 gets one forced refresh and retry; a second 401 or a
-  // device mismatch ends the session.
-  async call<T>(path: string, options: { method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; body?: unknown } = {}): Promise<T> {
-    const session = this.requireSession();
-    const attempt = async (force: boolean) => request<T>(this.fetch, session.server, path, { ...options, token: await this.accessToken(force) });
+  // An authorized API call for the current session.
+  call<T>(path: string, options: CallOptions = {}): Promise<T> {
+    return this.callAs<T>(this.generation, path, options);
+  }
+
+  // An authorized API call for one credential generation. A 401 gets one forced refresh
+  // and retry; a second 401 or a device mismatch ends that session. Nothing is sent, and
+  // no answer is returned, once the generation has been replaced.
+  async callAs<T>(generation: number, path: string, options: CallOptions = {}): Promise<T> {
+    const session = this.sessionOf(generation);
+    const attempt = async (force: boolean) => {
+      const token = await this.accessToken(force, generation);
+      this.sessionOf(generation);
+      const result = await request<T>(this.fetch, session.server, path, { ...options, token });
+      this.sessionOf(generation);
+      return result;
+    };
     try {
       return await attempt(false);
     } catch (error) {
@@ -264,13 +342,12 @@ export class Account {
           if (!(retry instanceof HttpError) || retry.status !== 401) throw retry;
         }
       }
-      await this.save(null);
-      throw new SignedOutError();
+      return this.revoke(generation);
     }
   }
 
   // Forgets the session on this device. The ledger stays, and so does the server's copy.
   async signOut(): Promise<void> {
-    await this.save(null);
+    await this.replace(null);
   }
 }

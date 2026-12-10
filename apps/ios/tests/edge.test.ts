@@ -44,7 +44,7 @@ async function signedIn(email: string) {
   await account.requestMagicLink(server!, email);
   const session = await account.completeMagicLink(await linkFor(since));
   const ledger = await device();
-  ledger.engine.setTransport(new HttpTransport(account, session.deviceId));
+  ledger.engine.setTransport(new HttpTransport(account, account.credentials()!));
   return { account, session, ledger };
 }
 
@@ -68,7 +68,7 @@ test('two devices sync one account through the edge Worker, offline stretch incl
   assert.notEqual((await phone.account.load())!.refreshToken, before.refreshToken);
 
   // Airplane mode: every request fails. Entries are saved, and the round ends offline.
-  const online = new HttpTransport(phone.account, phone.session.deviceId);
+  const online = new HttpTransport(phone.account, phone.account.credentials()!);
   const airplane: Transport = {
     deviceId: online.deviceId,
     pull: () => Promise.reject(new NetworkError('offline')),

@@ -108,6 +108,8 @@ export function SettingsScreen(props: {
   onHints: (hints: AccountHint[]) => void;
   onRules: (rules: CategoryRule[]) => void;
   onConfirmationDone: (confirmation: GmailConfirmation) => void;
+  // Ledgers from before the op log.
+  earlier: ReactElement | null;
 }) {
   const { c, s } = useTheme();
   const { session, remote, busy } = props;
@@ -218,6 +220,7 @@ export function SettingsScreen(props: {
         <Button variant="destructive" label="Sign out" disabled={busy} onPress={props.onSignOut} />
       </> : <SignIn server={props.server} setServer={props.setServer} pendingEmail={props.pendingEmail} passkeys={props.passkeys} busy={busy}
         onPasskeySignIn={props.onPasskeySignIn} onPasskeySignUp={props.onPasskeySignUp} onRequestLink={props.onRequestLink} onUseLink={props.onUseLink} />}
+      {props.earlier}
       <Text style={[s.footnote, { color: c.faint, textAlign: 'center' }]}>PDF statements are read on-device and are never uploaded.</Text>
     </ScrollView>
   </KeyboardAvoidingView>;

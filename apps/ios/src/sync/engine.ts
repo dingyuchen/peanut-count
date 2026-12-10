@@ -5,14 +5,24 @@
 // in chunks within the server's limits, records each accepted or rejected op, and then
 // pulls the gap, which includes this device's own accepted ops and anything the server
 // added alongside them (a duplicate hint or an auto-merge).
+//
+// - A round belongs to the transport it started with. Changing the transport (sign-out,
+//   another account, an erase) cancels it: its requests are aborted and nothing it
+//   receives afterwards is stored.
+// - An accepted op stays staged in the outbox, with its seq, until a pull reaches it, so
+//   the committed ops this device folds are always a prefix of the server's log.
+// - If a committed op cannot be folded, the ledger keeps its last good state, and sync
+//   and local edits stop until an update of the app can read that op.
+// - Transient failures (offline, 408, 409, 429, 5xx) are retried with capped, jittered
+//   backoff, honoring Retry-After; `nudge` retries at once when the network comes back.
 
 import { SerialQueue } from '../db/client';
-import { OpLog, rowKey, type Accepted, type OpRecord, type Rejected, type RowChanges } from '../db/oplog';
+import { OpLog, rowKey, type Accepted, type OpRecord, type Rejected, type RowChanges, type Within } from '../db/oplog';
 import { materialize } from '../ledger/rows';
 import { replay, type Replayed } from '../ledger/replay';
 import type { Effect, LedgerState } from '../ledger/state';
-import { HttpError, NetworkError } from '../net';
-import { createOp, openEntry, type Op, type OpCode } from '../ops';
+import { HttpError, NetworkError, StaleSessionError } from '../net';
+import { createOp, openEntry, readOp, type Op, type OpCode } from '../ops';
 import { uuidv7 } from '../uuid';
 
 export interface PulledOp {
@@ -40,11 +50,11 @@ export interface PushResponse {
 }
 
 // The server side of the sync protocol (C2). Errors: NetworkError when unreachable,
-// HttpError for an HTTP error response.
+// HttpError for an HTTP error response, StaleSessionError once `signal` is aborted.
 export interface Transport {
   readonly deviceId: string;
-  pull(since: number, limit: number): Promise<PullPage>;
-  push(request: PushRequest): Promise<PushResponse>;
+  pull(since: number, limit: number, signal?: AbortSignal): Promise<PullPage>;
+  push(request: PushRequest, signal?: AbortSignal): Promise<PushResponse>;
 }
 
 export type SyncPhase = 'idle' | 'syncing' | 'offline' | 'error';
@@ -55,6 +65,10 @@ export interface SyncStatus {
   lastSyncedAt?: number;
   pending: number;
   conflicts: number;
+  // When the next automatic retry is due, after a transient failure.
+  retryAt?: number;
+  // A committed op this app cannot fold: sync and edits are paused.
+  fault?: { opId: string; message: string };
 }
 
 export interface SyncReport {
@@ -64,14 +78,34 @@ export interface SyncReport {
   conflicts: number;
 }
 
+export interface Timers {
+  set(work: () => void, delay: number): unknown;
+  clear(handle: unknown): void;
+}
+
 export interface EngineOptions {
   pullLimit?: number;
   // Push limits from the C2 amendments: 500 ops and 2 MiB per request.
   maxPushOps?: number;
   maxPushBytes?: number;
   debounceMs?: number;
+  // Backoff after transient failures: the first delay and the cap.
+  retryBaseMs?: number;
+  retryMaxMs?: number;
+  random?: () => number;
+  timers?: Timers;
   newId?: () => string;
   log?: (message: string) => void;
+}
+
+// A committed op this client cannot fold, so it cannot know the ledger past it.
+export class ReplicaFaultError extends Error {
+  readonly opId: string;
+
+  constructor(opId: string, reason: string) {
+    super(`This iPhone can’t read a change from the server (${opId}): ${reason} Sync and edits are paused until an update of the app can read it.`);
+    this.opId = opId;
+  }
 }
 
 const KNOWN_CODES: readonly string[] = ['invariant', 'schema', 'stale_target', 'merged', 'internal', 'too_large'];
@@ -89,6 +123,16 @@ const utf8Length = (text: string): number => {
 
 // Room for the request envelope around the ops: device_id, base_seq and brackets.
 const ENVELOPE_BYTES = 512;
+// The longest Retry-After honored.
+const MAX_RETRY_AFTER_MS = 60 * 60 * 1000;
+
+// A failure that may pass if the same request is sent again later.
+export function isTransient(error: unknown): boolean {
+  if (error instanceof NetworkError) return true;
+  return error instanceof HttpError && (error.status === 408 || error.status === 409 || error.status === 429 || error.status >= 500);
+}
+
+const defaultTimers: Timers = { set: (work, delay) => setTimeout(work, delay), clear: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>) };
 
 export class SyncEngine {
   private readonly log: OpLog;
@@ -97,15 +141,21 @@ export class SyncEngine {
   private readonly options: Required<Omit<EngineOptions, 'log'>> & Pick<EngineOptions, 'log'>;
   private replayed: Replayed | null = null;
   private transport: Transport | null = null;
+  // Bumped by every transport change. A round stops as soon as it no longer matches.
+  private epoch = 0;
+  private abort: AbortController | null = null;
   private running: Promise<SyncReport> | null = null;
   private again = false;
-  private timer: ReturnType<typeof setTimeout> | null = null;
+  private timer: unknown = null;
+  private attempt = 0;
   status: SyncStatus = { phase: 'idle', pending: 0, conflicts: 0 };
 
   constructor(log: OpLog, options: EngineOptions = {}) {
     this.log = log;
     this.options = {
-      pullLimit: 500, maxPushOps: 500, maxPushBytes: 2 * 1024 * 1024, debounceMs: 2000, newId: () => uuidv7(), ...options,
+      pullLimit: 500, maxPushOps: 500, maxPushBytes: 2 * 1024 * 1024, debounceMs: 2000,
+      retryBaseMs: 2000, retryMaxMs: 5 * 60 * 1000, random: Math.random, timers: defaultTimers,
+      newId: () => uuidv7(), ...options,
     };
   }
 
@@ -120,9 +170,23 @@ export class SyncEngine {
   }
 
   // With a transport, sync is on; without one, ops stay in the outbox on this device.
+  // A round of the previous transport is cancelled: use `detach` to also wait for it.
   setTransport(transport: Transport | null): void {
+    this.epoch += 1;
+    this.abort?.abort();
+    this.abort = null;
     this.transport = transport;
-    if (!transport) this.cancelSchedule();
+    this.cancelSchedule();
+    this.attempt = 0;
+    if (this.status.retryAt) this.status = { ...this.status, retryAt: undefined };
+  }
+
+  // Stops sync and waits until a running round has stopped. Call before signing out,
+  // switching accounts or erasing the ledger.
+  async detach(): Promise<void> {
+    this.setTransport(null);
+    await this.running?.catch(() => {});
+    if (this.status.phase === 'syncing' || this.status.phase === 'offline') this.setPhase('idle');
   }
 
   get online(): boolean {
@@ -148,13 +212,28 @@ export class SyncEngine {
     const all = await this.log.all();
     const synced = all.filter((op) => op.state === 'synced');
     const pending = all.filter((op) => op.state === 'pending').sort((a, b) => a.position - b.position);
-    const replayed = replay(synced.map(stored), pending.map(stored));
-    for (const fault of replayed.faults) this.options.log?.(`Skipped synced op ${fault.opId}: ${fault.message}`);
+    const replayed = replay(synced.map(stored), pending.map(staged));
+    if (replayed.fault) {
+      // Keep the rows and the outbox as they were: the ledger past this op is unknown.
+      const { opId, message } = replayed.fault;
+      this.options.log?.(`Cannot fold synced op ${opId}: ${message}`);
+      this.replayed ??= replayed;
+      this.status = { ...this.status, phase: 'error', message: new ReplicaFaultError(opId, message).message, fault: { opId, message } };
+      this.emit();
+      return;
+    }
     const conflicts = new Map<string, { code: OpCode; reason: string }>();
     const redundant: string[] = [];
     for (const [opId, outcome] of replayed.outcomes) {
       if (outcome.kind === 'conflict') conflicts.set(opId, outcome);
       if (outcome.kind === 'redundant') redundant.push(opId);
+    }
+    // An open the server refused because another device opened the account first: the
+    // account is open now, so the open is dropped instead of waiting in review.
+    for (const op of all) {
+      if (op.state !== 'conflict') continue;
+      const body = readable(op.body);
+      if (body?.op === 'create' && body.entry.type === 'open' && replayed.state.isOpen(body.entry.account)) redundant.push(op.opId);
     }
     const existing = await this.log.snapshot();
     const changes: RowChanges = { upsert: [], remove: [] };
@@ -167,6 +246,7 @@ export class SyncEngine {
     for (const id of existing.keys()) if (!seen.has(id)) changes.remove.push(id);
     await this.log.settle(conflicts, redundant, changes);
     this.replayed = replayed;
+    if (this.status.fault) this.status = { ...this.status, phase: 'idle', message: undefined, fault: undefined };
     await this.refreshCounts();
   }
 
@@ -176,12 +256,24 @@ export class SyncEngine {
     this.emit();
   }
 
+  private requireHealthy(): void {
+    const { fault } = this.status;
+    if (fault) throw new ReplicaFaultError(fault.opId, fault.message);
+  }
+
   // Checks and applies new local ops optimistically, queues them in the outbox, and
   // schedules a sync. `build` sees the current state; opens for accounts that are not
   // open yet are added in front of the ops that need them. Returns the op ids, in order.
-  submit(build: (state: LedgerState) => Op[]): Promise<string[]> {
+  //
+  // `within` runs in the same transaction as the queued ops, with their ids: a record
+  // that must exist exactly when the ops do (an import marker, an email resolution) is
+  // written there. If it throws, nothing is queued. `replaces` are conflict ops that the
+  // new ops stand in for; they are dropped in the same transaction.
+  submit(build: (state: LedgerState) => Op[], { within, replaces = [] }: { within?: Within; replaces?: readonly string[] } = {}): Promise<string[]> {
     return this.queue.run(async () => {
-      const { state } = await this.current();
+      if (!this.replayed) await this.rebuild();
+      this.requireHealthy();
+      const { state } = this.replayed!;
       const ops = withOpens(state, build(state));
       const added: { opId: string; body: Op }[] = [];
       const touched = new Set<string>();
@@ -202,11 +294,12 @@ export class SyncEngine {
         upsert: [...touched].map((id) => materialize(state, state.get(id)!)), remove: [],
       };
       try {
-        await this.log.append(added, changes);
+        await this.log.append(added, changes, { within, replaces });
       } catch (error) {
         this.replayed = null;
         throw error;
       }
+      if (replaces.length) this.replayed = null;
       await this.refreshCounts();
       this.schedule();
       return added.map(({ opId }) => opId);
@@ -238,15 +331,25 @@ export class SyncEngine {
   schedule(delay = this.options.debounceMs): void {
     if (!this.transport) return;
     this.cancelSchedule();
-    this.timer = setTimeout(() => {
+    this.timer = this.options.timers.set(() => {
       this.timer = null;
       this.sync().catch(() => {});
     }, delay);
   }
 
   private cancelSchedule(): void {
-    if (this.timer) clearTimeout(this.timer);
+    if (this.timer !== null) this.options.timers.clear(this.timer);
     this.timer = null;
+  }
+
+  // The network came back (or the app returned to the foreground): retry now instead of
+  // waiting out the backoff.
+  nudge(): void {
+    if (!this.transport || this.status.fault) return;
+    if (this.status.phase !== 'offline' && this.status.phase !== 'error' && !this.status.pending && this.timer === null) return;
+    this.attempt = 0;
+    this.cancelSchedule();
+    this.sync().catch(() => {});
   }
 
   // One sync round. Calls during a round share it and run one more round after it, so
@@ -272,27 +375,72 @@ export class SyncEngine {
     const transport = this.transport;
     const report: SyncReport = { pulled: 0, pushed: 0, rejected: 0, conflicts: 0 };
     if (!transport) return report;
+    const epoch = this.epoch;
+    const abort = new AbortController();
+    this.abort = abort;
+    // Throws once the transport this round started with has been replaced.
+    const live = () => {
+      if (epoch !== this.epoch) throw new StaleSessionError();
+    };
+    const run: Round = { transport, signal: abort.signal, live };
     this.cancelSchedule();
+    this.status = { ...this.status, retryAt: undefined };
     this.setPhase('syncing');
     try {
-      report.pulled += await this.pull(transport);
-      await this.rebase();
-      const pushed = await this.push(transport);
+      report.pulled += await this.pull(run);
+      await this.rebaseIn(run);
+      const pushed = await this.push(run);
       report.pushed = pushed.accepted;
       report.rejected = pushed.rejected;
       if (pushed.accepted || pushed.rejected) {
-        report.pulled += await this.pull(transport);
-        await this.rebase();
+        report.pulled += await this.pull(run);
+        await this.rebaseIn(run);
       }
       report.conflicts = this.status.conflicts;
+      this.attempt = 0;
       this.status = { ...this.status, phase: 'idle', message: undefined, lastSyncedAt: Date.now() };
       this.emit();
       return report;
     } catch (error) {
+      if (epoch !== this.epoch || error instanceof StaleSessionError) {
+        // Cancelled: whoever replaced the transport owns the status now.
+        if (epoch === this.epoch) this.setPhase('idle');
+        throw error instanceof StaleSessionError ? error : new StaleSessionError();
+      }
+      if (error instanceof ReplicaFaultError) {
+        this.emit();
+        throw error;
+      }
       if (error instanceof NetworkError) this.setPhase('offline', error.message);
       else this.setPhase('error', error instanceof Error ? error.message : String(error));
+      if (isTransient(error)) this.retryLater(error);
       throw error;
+    } finally {
+      if (this.abort === abort) this.abort = null;
     }
+  }
+
+  // Rebases, unless the round was cancelled; stops the round on a fold fault.
+  private async rebaseIn(run: Round): Promise<void> {
+    run.live();
+    await this.queue.run(async () => {
+      run.live();
+      await this.rebuild();
+    });
+    this.requireHealthy();
+  }
+
+  // Schedules the next round after a transient failure: exponential backoff from
+  // retryBaseMs up to retryMaxMs, with jitter, or the server's Retry-After.
+  private retryLater(error: unknown): void {
+    const exponential = Math.min(this.options.retryMaxMs, this.options.retryBaseMs * 2 ** this.attempt);
+    const jittered = Math.round(exponential * (0.5 + this.options.random() / 2));
+    const asked = error instanceof HttpError && error.retryAfterMs !== undefined ? Math.min(error.retryAfterMs, MAX_RETRY_AFTER_MS) : undefined;
+    const delay = asked ?? jittered;
+    this.attempt += 1;
+    this.schedule(delay);
+    this.status = { ...this.status, retryAt: Date.now() + delay };
+    this.emit();
   }
 
   private setPhase(phase: SyncPhase, message?: string): void {
@@ -301,17 +449,22 @@ export class SyncEngine {
   }
 
   // Pulls every page after the cursor. Returns the number of ops received.
-  private async pull(transport: Transport): Promise<number> {
+  private async pull({ transport, signal, live }: Round): Promise<number> {
     let cursor = await this.log.cursor();
     let received = 0;
     for (;;) {
-      const page = await transport.pull(cursor, this.options.pullLimit);
+      live();
+      const page = await transport.pull(cursor, this.options.pullLimit, signal);
+      live();
       let last = cursor;
       for (const op of page.ops) {
         if (!Number.isSafeInteger(op.seq) || op.seq <= last) throw new Error('The server returned ops out of order.');
         last = op.seq;
       }
-      if (page.ops.length) await this.log.applyPulled(page.ops, last);
+      if (page.ops.length) await this.queue.run(async () => {
+        live();
+        await this.log.applyPulled(page.ops, last);
+      });
       received += page.ops.length;
       if (!page.more) return received;
       if (!page.ops.length) throw new Error('The server returned an empty page with more to come.');
@@ -319,10 +472,11 @@ export class SyncEngine {
     }
   }
 
-  private async push(transport: Transport): Promise<{ accepted: number; rejected: number }> {
-    const outbox = (await this.log.all()).filter((op) => op.state === 'pending').sort((a, b) => a.position - b.position);
+  private async push(run: Round): Promise<{ accepted: number; rejected: number }> {
+    // Ops the server already accepted wait, staged, for the pull that reaches them.
+    const outbox = (await this.log.all()).filter((op) => op.state === 'pending' && op.seq === null).sort((a, b) => a.position - b.position);
     const result = { accepted: 0, rejected: 0 };
-    for (const chunk of this.chunks(outbox)) await this.pushChunk(transport, chunk, result);
+    for (const chunk of this.chunks(outbox)) await this.pushChunk(run, chunk, result);
     return result;
   }
 
@@ -346,21 +500,27 @@ export class SyncEngine {
     return chunks;
   }
 
-  private async pushChunk(transport: Transport, ops: { op_id: string; body: unknown }[], result: { accepted: number; rejected: number }): Promise<void> {
+  private async pushChunk(run: Round, ops: { op_id: string; body: unknown }[], result: { accepted: number; rejected: number }): Promise<void> {
+    const { transport, signal, live } = run;
     let response: PushResponse;
     try {
-      response = await transport.push({ device_id: transport.deviceId, base_seq: await this.log.cursor(), ops });
+      const base = await this.log.cursor();
+      live();
+      response = await transport.push({ device_id: transport.deviceId, base_seq: base, ops }, signal);
     } catch (error) {
       // The server's limits may be lower than this client's: halve and try again. A
       // single op that is still too large can never be pushed.
       if (error instanceof HttpError && error.status === 413) {
         if (ops.length > 1) {
           const middle = Math.ceil(ops.length / 2);
-          await this.pushChunk(transport, ops.slice(0, middle), result);
-          await this.pushChunk(transport, ops.slice(middle), result);
+          await this.pushChunk(run, ops.slice(0, middle), result);
+          await this.pushChunk(run, ops.slice(middle), result);
           return;
         }
-        await this.log.applyPushed([], [{ op_id: ops[0].op_id, code: 'too_large', reason: 'This change is too large to sync.' }]);
+        await this.queue.run(async () => {
+          live();
+          await this.log.applyPushed([], [{ op_id: ops[0].op_id, code: 'too_large', reason: 'This change is too large to sync.' }]);
+        });
         result.rejected += 1;
         return;
       }
@@ -371,13 +531,32 @@ export class SyncEngine {
     const rejected = response.rejected.filter(({ op_id }) => sent.has(op_id)).map((rejection) => ({
       ...rejection, code: KNOWN_CODES.includes(rejection.code) ? rejection.code : 'invariant',
     }));
-    await this.log.applyPushed(accepted, rejected);
+    await this.queue.run(async () => {
+      live();
+      await this.log.applyPushed(accepted, rejected);
+    });
     result.accepted += accepted.length;
     result.rejected += rejected.length;
   }
 }
 
+interface Round {
+  transport: Transport;
+  signal: AbortSignal;
+  live(): void;
+}
+
 const stored = ({ opId, body }: OpRecord) => ({ opId, body });
+// A pending op, and whether the server has already accepted it (it has a seq).
+const staged = ({ opId, body, seq }: OpRecord) => ({ opId, body, accepted: seq !== null });
+
+function readable(body: unknown): Op | null {
+  try {
+    return readOp(body);
+  } catch {
+    return null;
+  }
+}
 
 // Opens for the accounts the ops post to that are not open yet, in front of the first op
 // that needs each. The server provisions only Assets:Cash and Expenses:Uncategorized.

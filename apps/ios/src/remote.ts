@@ -2,26 +2,32 @@
 // settings and activity endpoints (C4). A server without C4 answers 404, which the screens
 // show as "not available on this server" instead of an error.
 
-import type { Account } from './auth';
+import type { Account, Credentials } from './auth';
+import type { ResolutionFields } from './db/schema';
 import { HttpError } from './net';
 import type { Op } from './ops';
 import type { PullPage, PushRequest, PushResponse, Transport } from './sync/engine';
 
+// Sync for one credential generation: once that account signs out or another signs in,
+// every request fails with StaleSessionError before it is sent, and a late answer is
+// dropped, so one account's outbox never travels with another account's token.
 export class HttpTransport implements Transport {
   readonly deviceId: string;
-  private readonly account: Account;
+  readonly credentials: Credentials;
+  private readonly account: Pick<Account, 'callAs'>;
 
-  constructor(account: Account, deviceId: string) {
+  constructor(account: Pick<Account, 'callAs'>, credentials: Credentials) {
     this.account = account;
-    this.deviceId = deviceId;
+    this.credentials = credentials;
+    this.deviceId = credentials.deviceId;
   }
 
-  pull(since: number, limit: number): Promise<PullPage> {
-    return this.account.call<PullPage>(`/v1/sync?since=${since}&limit=${limit}`);
+  pull(since: number, limit: number, signal?: AbortSignal): Promise<PullPage> {
+    return this.account.callAs<PullPage>(this.credentials.generation, `/v1/sync?since=${since}&limit=${limit}`, { signal });
   }
 
-  push(body: PushRequest): Promise<PushResponse> {
-    return this.account.call<PushResponse>('/v1/sync', { method: 'POST', body });
+  push(body: PushRequest, signal?: AbortSignal): Promise<PushResponse> {
+    return this.account.callAs<PushResponse>(this.credentials.generation, '/v1/sync', { method: 'POST', body, signal });
   }
 }
 
@@ -68,6 +74,8 @@ export interface GmailConfirmation {
 export interface Inbox {
   emails: UnparsedEmail[];
   gmail_confirmations: GmailConfirmation[];
+  // Where to continue when there are more pages than one load follows.
+  next_cursor: string | null;
 }
 
 export interface ActivityItem {
@@ -81,22 +89,28 @@ export interface ActivityItem {
 
 // Fields the user filled in for an unparsed email. Sent so the server can mark the
 // email resolved (and, with the user's opt-in, keep it as a labelled example).
-export interface Resolution {
+export interface Resolution extends ResolutionFields {
   op_id: string;
-  date?: string;
-  amount?: string;
-  currency?: string;
-  merchant?: string;
-  account?: string;
-  category?: string;
+}
+
+export interface ActivityPage {
+  items: ActivityItem[];
+  next_cursor: string | null;
+}
+
+// The server sent a page cursor it had already sent: following it would loop.
+export class RepeatedCursorError extends Error {
+  constructor() {
+    super('The server sent the same page twice. Try again later.');
+  }
 }
 
 // What Remote needs from the signed-in account (Account.call).
 export interface Caller {
-  call<T>(path: string, options?: { method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; body?: unknown }): Promise<T>;
+  call<T>(path: string, options?: { method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; body?: unknown; signal?: AbortSignal }): Promise<T>;
 }
 
-// Pages followed before giving up, so a server bug can't loop forever.
+// Pages followed in one load. Past them, the result carries a cursor to load more.
 const MAX_PAGES = 20;
 
 // An endpoint this server does not have yet.
@@ -142,10 +156,11 @@ export class Remote {
       { method: 'PUT', body: { category_rules: rules } }).then((value) => value.category_rules);
   }
 
-  // Every open inbox item, page by page.
-  async inbox(): Promise<Inbox> {
-    const inbox: Inbox = { emails: [], gmail_confirmations: [] };
-    await this.pages<{ emails?: UnparsedEmail[]; gmail_confirmations?: GmailConfirmation[]; next_cursor?: string | null }>('/v1/inbox?limit=200', (page) => {
+  // Open inbox items, page by page from `cursor` (the first page when null). Stops after
+  // MAX_PAGES pages; `next_cursor` is then where to continue.
+  async inbox(cursor: string | null = null): Promise<Inbox> {
+    const inbox: Inbox = { emails: [], gmail_confirmations: [], next_cursor: null };
+    inbox.next_cursor = await this.pages<{ emails?: UnparsedEmail[]; gmail_confirmations?: GmailConfirmation[]; next_cursor?: string | null }>('/v1/inbox?limit=200', cursor, (page) => {
       inbox.emails.push(...(page.emails ?? []));
       inbox.gmail_confirmations.push(...(page.gmail_confirmations ?? []));
     });
@@ -153,7 +168,7 @@ export class Remote {
   }
 
   // Marks an email resolved by the entry `op_id`. The op must already be on the server,
-  // otherwise this fails with 409 stale_target (see ResolutionQueue).
+  // otherwise this fails with 409 stale_target (see Resolutions).
   resolveEmail(fingerprint: string, resolution: Resolution): Promise<void> {
     return this.account.call(`/v1/inbox/${encodeURIComponent(fingerprint)}/resolve`, { method: 'POST', body: resolution });
   }
@@ -168,73 +183,30 @@ export class Remote {
     return this.account.call(`/v1/inbox/${encodeURIComponent(fingerprint)}/reparse`, { method: 'POST' });
   }
 
-  async activity(): Promise<ActivityItem[]> {
-    const items: ActivityItem[] = [];
-    await this.pages<{ items?: ActivityItem[]; next_cursor?: string | null }>('/v1/activity', (page) => { items.push(...(page.items ?? [])); });
-    return items;
+  async activity(cursor: string | null = null): Promise<ActivityPage> {
+    const result: ActivityPage = { items: [], next_cursor: null };
+    result.next_cursor = await this.pages<{ items?: ActivityItem[]; next_cursor?: string | null }>('/v1/activity', cursor,
+      (page) => { result.items.push(...(page.items ?? [])); });
+    return result;
   }
 
-  private async pages<T extends { next_cursor?: string | null }>(path: string, take: (page: T) => void): Promise<void> {
-    let cursor: string | null | undefined = null;
+  // Follows next_cursor from `start`. Returns the cursor to continue from, or null after
+  // the last page. A cursor the server already sent would repeat pages: that is an error,
+  // not the end of the list.
+  private async pages<T extends { next_cursor?: string | null }>(path: string, start: string | null, take: (page: T) => void): Promise<string | null> {
+    const seen = new Set<string>();
+    let cursor = start;
+    if (cursor) seen.add(cursor);
     for (let page = 0; page < MAX_PAGES; page += 1) {
       const separator = path.includes('?') ? '&' : '?';
       const value: T = await this.account.call<T>(cursor ? `${path}${separator}cursor=${encodeURIComponent(cursor)}` : path);
+      const next = value.next_cursor ?? null;
+      if (next !== null && seen.has(next)) throw new RepeatedCursorError();
       take(value);
-      cursor = value.next_cursor;
-      if (!cursor) return;
+      if (next === null) return null;
+      seen.add(next);
+      cursor = next;
     }
-  }
-}
-
-// Email resolutions waiting for their entry to reach the server. C4's resolve answers
-// 409 stale_target until the entry's op is synced, so a filled-in email is resolved after
-// the sync that pushes it, and kept across restarts until then.
-export interface Store {
-  get(): Promise<string | undefined>;
-  set(value: string | null): Promise<void>;
-}
-
-export class ResolutionQueue {
-  private readonly store: Store;
-  private readonly remote: Pick<Remote, 'resolveEmail'>;
-  private flushing: Promise<void> | null = null;
-
-  constructor(store: Store, remote: Pick<Remote, 'resolveEmail'>) {
-    this.store = store;
-    this.remote = remote;
-  }
-
-  async waiting(): Promise<Record<string, Resolution>> {
-    const value = await this.store.get();
-    return value ? JSON.parse(value) as Record<string, Resolution> : {};
-  }
-
-  async add(fingerprint: string, resolution: Resolution): Promise<void> {
-    await this.store.set(JSON.stringify({ ...(await this.waiting()), [fingerprint]: resolution }));
-  }
-
-  // Sends each resolution whose op is synced. A 409 (not there yet) or a network failure
-  // keeps it for the next sync; any other refusal drops it, since retrying can't help.
-  flush(synced: (opId: string) => Promise<boolean>): Promise<void> {
-    this.flushing ??= this.send(synced).finally(() => { this.flushing = null; });
-    return this.flushing;
-  }
-
-  private async send(synced: (opId: string) => Promise<boolean>): Promise<void> {
-    const waiting = await this.waiting();
-    const done: string[] = [];
-    for (const [fingerprint, resolution] of Object.entries(waiting)) {
-      if (!(await synced(resolution.op_id))) continue;
-      try {
-        await this.remote.resolveEmail(fingerprint, resolution);
-        done.push(fingerprint);
-      } catch (error) {
-        if (error instanceof HttpError && error.status !== 409 && error.status < 500) done.push(fingerprint);
-      }
-    }
-    if (!done.length) return;
-    const rest = await this.waiting();
-    for (const fingerprint of done) delete rest[fingerprint];
-    await this.store.set(Object.keys(rest).length ? JSON.stringify(rest) : null);
+    return cursor;
   }
 }

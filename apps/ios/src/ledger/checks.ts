@@ -5,6 +5,7 @@
 // booked ledger (lots, balance assertions, export precision). Each failure is an
 // `invariant` error, as the core reports it.
 
+import { isLedgerDate } from '../dates';
 import { add, formatDecimal, isDecimal, isZero, multiply, parseDecimal, sign, ZERO, type Decimal } from '../decimal';
 import { OpError, type Amount, type Posting, type TransactionEntry } from '../ops';
 
@@ -83,8 +84,7 @@ export function checkMetaKey(key: string): void {
 }
 
 export function checkDate(date: string): void {
-  const year = Number(date.slice(0, 4));
-  if (!(year >= 1 && year <= 9999)) invariant('date must have a four-digit positive year');
+  if (!isLedgerDate(date)) invariant('date must have a four-digit positive year');
 }
 
 // A posting's weight: units at cost or price, else the units themselves. A sale books
@@ -135,4 +135,3 @@ export function checkTransaction(entry: TransactionEntry): void {
     if (!isZero(total)) invariant(`transaction is out of balance by ${formatDecimal(total)} ${currency}`);
   }
 }
-

@@ -1,6 +1,6 @@
-import type { ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import {
-  ActivityIndicator, Pressable, StyleSheet, Text, TextInput, View, useColorScheme,
+  ActivityIndicator, Keyboard, Pressable, StyleSheet, Text, TextInput, View, useColorScheme, type KeyboardEvent,
   type StyleProp, type TextInputProps, type TextStyle, type ViewStyle,
 } from 'react-native';
 
@@ -117,8 +117,10 @@ export function useTheme(): Theme {
 
 type ButtonVariant = 'primary' | 'secondary' | 'plain' | 'destructive';
 
-export function Button({ label, onPress, variant = 'primary', disabled, loading, compact }: {
+export function Button({ label, onPress, variant = 'primary', disabled, loading, compact, accessibilityLabel }: {
   label: string;
+  // What VoiceOver reads, when the visible label alone is not clear enough.
+  accessibilityLabel?: string;
   onPress?: () => void;
   variant?: ButtonVariant;
   disabled?: boolean;
@@ -135,6 +137,7 @@ export function Button({ label, onPress, variant = 'primary', disabled, loading,
   const [background, foreground] = tones[variant];
   return <Pressable
     accessibilityRole="button"
+    accessibilityLabel={accessibilityLabel}
     accessibilityState={{ disabled: !!(disabled || loading), busy: !!loading }}
     disabled={disabled || loading}
     onPress={onPress}
@@ -147,6 +150,33 @@ export function Button({ label, onPress, variant = 'primary', disabled, loading,
     {loading && <ActivityIndicator color={foreground} />}
     <Text style={[s.buttonLabel, { color: foreground }, compact && { fontSize: 17, fontWeight: variant === 'plain' ? '400' : '600' }]}>{label}</Text>
   </Pressable>;
+}
+
+// How far the keyboard covers a view, measured in window coordinates. Unlike
+// KeyboardAvoidingView this is right inside a page sheet, which sits below the top of the
+// screen. Zero when the keyboard is hidden.
+export function useKeyboardOverlap(view: RefObject<View | null>): number {
+  const [overlap, setOverlap] = useState(0);
+  const keyboardTop = useRef<number | null>(null);
+  useEffect(() => {
+    const update = (event: KeyboardEvent | null) => {
+      keyboardTop.current = event ? event.endCoordinates.screenY : null;
+      if (keyboardTop.current === null || !view.current) {
+        setOverlap(0);
+        return;
+      }
+      const top = keyboardTop.current;
+      // Padding inside the view does not move its frame, so this is stable as it changes.
+      view.current.measureInWindow((_x, y, _width, height) => setOverlap(Math.max(0, Math.round(y + height - top))));
+    };
+    const subscriptions = [
+      Keyboard.addListener('keyboardWillShow', update),
+      Keyboard.addListener('keyboardWillChangeFrame', update),
+      Keyboard.addListener('keyboardWillHide', () => update(null)),
+    ];
+    return () => subscriptions.forEach((subscription) => subscription.remove());
+  }, [view]);
+  return overlap;
 }
 
 export function NavBar({ left, title, right }: { left?: ReactNode; title: string; right?: ReactNode }) {

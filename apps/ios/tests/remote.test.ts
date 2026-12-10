@@ -1,8 +1,7 @@
 // The C4 inbox, settings and activity client against a scripted server.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { HttpError, NetworkError } from '../src/net.ts';
-import { Remote, ResolutionQueue, type Caller, type Resolution } from '../src/remote.ts';
+import { Remote, RepeatedCursorError, type Caller } from '../src/remote.ts';
 
 type Call = { path: string; method: string; body?: unknown };
 
@@ -36,7 +35,31 @@ test('the inbox and activity follow next_cursor until the last page', async () =
   const inbox = await remote.inbox();
   assert.deepEqual(inbox.emails.map((item) => item.fingerprint), ['a', 'b']);
   assert.deepEqual(inbox.gmail_confirmations.map((item) => item.fingerprint), ['g']);
-  assert.deepEqual((await remote.activity()).map((item) => item.id), ['1']);
+  assert.equal(inbox.next_cursor, null);
+  assert.deepEqual((await remote.activity()).items.map((item) => item.id), ['1']);
+});
+
+test('a long inbox stops after 20 pages with a cursor to load the rest, and a repeated cursor is an error', async () => {
+  // 25 pages, one email each.
+  const pages = server(({ path }) => {
+    const page = Number(/cursor=p(\d+)/.exec(path)?.[1] ?? 0);
+    return { emails: [email(`e${page}`)], gmail_confirmations: [], next_cursor: page < 24 ? `p${page + 1}` : null };
+  });
+  const remote = new Remote(pages);
+  const first = await remote.inbox();
+  assert.equal(first.emails.length, 20);
+  assert.equal(first.next_cursor, 'p20', 'the 20th page still had a next_cursor');
+  const rest = await remote.inbox(first.next_cursor);
+  assert.deepEqual(rest.emails.map((item) => item.fingerprint), ['e20', 'e21', 'e22', 'e23', 'e24']);
+  assert.equal(rest.next_cursor, null);
+
+  const looping = server(({ path }) => (path.endsWith('cursor=b')
+    ? { items: [{ id: 'b', kind: 'auto_merge', summary: 'b', created_at: '2026-12-01T10:00:00Z' }], next_cursor: 'a' }
+    : { items: [{ id: 'a', kind: 'auto_merge', summary: 'a', created_at: '2026-12-01T10:00:00Z' }], next_cursor: path.endsWith('cursor=a') ? 'b' : 'a' }));
+  await assert.rejects(new Remote(looping).activity(), RepeatedCursorError);
+  assert.equal(looping.calls.length, 3, 'stops at the first cursor it has seen before');
+  const self = server(() => ({ items: [], next_cursor: 'same' }));
+  await assert.rejects(new Remote(self).activity('same'), RepeatedCursorError, 'a page that points back at itself');
 });
 
 test('settings lists are replaced whole and the stored list is returned', async () => {
@@ -51,35 +74,4 @@ test('settings lists are replaced whole and the stored list is returned', async 
   assert.deepEqual(await remote.reparseEmail('f/1'), { status: 'resolved' });
   await remote.setAutoMerge(false);
   assert.deepEqual(fake.calls.at(-1), { path: '/v1/settings', method: 'PATCH', body: { auto_merge: false } });
-});
-
-test('a resolution waits until its entry is synced, survives 409 and network failures, and is dropped on other refusals', async () => {
-  let stored: string | undefined;
-  const store = { get: async () => stored, set: async (value: string | null) => { stored = value ?? undefined; } };
-  const synced = new Set<string>();
-  const answers = new Map<string, () => void>();
-  const sent: string[] = [];
-  const queue = new ResolutionQueue(store, {
-    resolveEmail: async (fingerprint: string, resolution: Resolution) => {
-      sent.push(`${fingerprint}:${resolution.op_id}`);
-      answers.get(fingerprint)?.();
-    },
-  });
-  for (const fingerprint of ['ok', 'early', 'offline', 'gone']) await queue.add(fingerprint, { op_id: `op-${fingerprint}`, amount: '4.50' });
-
-  await queue.flush(async (opId) => synced.has(opId));
-  assert.equal(sent.length, 0, 'nothing is sent before its entry is on the server');
-
-  for (const fingerprint of ['ok', 'early', 'offline', 'gone']) synced.add(`op-${fingerprint}`);
-  answers.set('early', () => { throw new HttpError(409, 'stale_target', 'push first'); });
-  answers.set('offline', () => { throw new NetworkError('offline'); });
-  answers.set('gone', () => { throw new HttpError(404, 'not_found', 'no such email'); });
-  await queue.flush(async (opId) => synced.has(opId));
-  assert.deepEqual(Object.keys(await queue.waiting()).sort(), ['early', 'offline']);
-
-  answers.clear();
-  await Promise.all([queue.flush(async () => true), queue.flush(async () => true)]);
-  assert.deepEqual(await queue.waiting(), {});
-  assert.equal(stored, undefined);
-  assert.equal(sent.filter((item) => item.startsWith('early')).length, 2, 'concurrent flushes share one pass');
 });

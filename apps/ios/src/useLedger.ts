@@ -5,7 +5,7 @@ import { budgetInputs, recentAccounts, transactions, type LedgerTransaction } fr
 import type { LedgerState, MergeRecord } from './ledger/state';
 import { duplicateCandidates, type TransactionEntry } from './ops';
 import { today } from './present';
-import { withLedger } from './storage';
+import { ledgerRunner, withLedger } from './storage';
 import { SyncEngine, type SyncStatus } from './sync/engine';
 
 export interface Draft {
@@ -26,7 +26,9 @@ export interface LedgerData {
   status: SyncStatus;
 }
 
-export const createEngine = (): SyncEngine => new SyncEngine(new OpLog(withLedger), {
+// An engine for the ledger as it is now. After an erase it refuses to read or write, so
+// nothing late lands in the new ledger; boot creates a new one.
+export const createEngine = (): SyncEngine => new SyncEngine(new OpLog(ledgerRunner()), {
   log: (message) => console.warn(message),
 });
 

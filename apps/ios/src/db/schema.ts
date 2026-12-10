@@ -91,3 +91,47 @@ export const postings = sqliteTable('postings', {
   primaryKey({ columns: [table.directiveId, table.idx] }),
   index('postings_account').on(table.account),
 ]);
+
+// What the user filled in for an unparsed email (C4 resolve, without the op id).
+export interface ResolutionFields {
+  date?: string;
+  amount?: string;
+  currency?: string;
+  merchant?: string;
+  account?: string;
+  category?: string;
+}
+
+// Filled-in emails to resolve on the server once their entry is synced, one per email.
+// Each is written in the same transaction as its entry's op, follows the entry when a
+// rejected op is replaced, and goes away with the op when it is discarded (the email
+// then shows in the inbox again). `failed`: the server refused it for good.
+export const emailResolutions = sqliteTable('email_resolutions', {
+  fingerprint: text().primaryKey(),
+  opId: text('op_id').notNull(),
+  fields: text({ mode: 'json' }).$type<ResolutionFields>().notNull(),
+  state: text().$type<'waiting' | 'failed'>().notNull(),
+  reason: text(),
+}, (table) => [index('email_resolutions_op').on(table.opId)]);
+
+// Statement scopes from before the op log (the device ledger and each account of the old
+// sync server) and what the user chose: `linked` scopes are added to this ledger, `kept`
+// ones stay as they are. A scope without a row has not been decided yet.
+export type LegacyChoice = 'linked' | 'kept';
+export const legacyScopes = sqliteTable('legacy_scopes', {
+  scope: text().primaryKey(),
+  choice: text().$type<LegacyChoice>().notNull(),
+});
+
+// What happened to each statement of a linked scope. `imported`: its ops were queued in
+// the same transaction as this row and the ledger's marker. `duplicate`: the same PDF,
+// with the same rows, is already in the ledger. `divergent`: another copy of the PDF has
+// different rows, so the user picks one in review. `failed`: its rows fail the checks.
+// `dismissed`: the user kept another copy.
+export type LegacyOutcome = 'imported' | 'duplicate' | 'divergent' | 'failed' | 'dismissed';
+export const legacyImports = sqliteTable('legacy_imports', {
+  scope: text().notNull(),
+  id: text().notNull(),
+  outcome: text().$type<LegacyOutcome>().notNull(),
+  reason: text(),
+}, (table) => [primaryKey({ columns: [table.scope, table.id] })]);

@@ -2,12 +2,15 @@ import { and, asc, eq, inArray, isNotNull, max, sql } from 'drizzle-orm';
 import type { DirectiveRow, PostingRow } from '../ledger/rows';
 import type { OpCode } from '../ops';
 import type { LedgerClient, LedgerDb } from './client';
-import { cursors, directives, ops, postings, preferences, type OpState } from './schema';
+import { cursors, directives, emailResolutions, ops, postings, preferences, type OpState } from './schema';
 
 // The scope of the `cursors` row that holds the last contiguous seq pulled.
 export const SYNC_CURSOR = 'last_synced_seq';
 
 export type Runner = <T>(work: (ledger: LedgerClient) => Promise<T>) => Promise<T>;
+
+// Work that commits or rolls back with a batch of queued ops; it gets their ids.
+export type Within = (tx: LedgerDb, opIds: readonly string[]) => Promise<void>;
 
 export interface OpRecord {
   opId: string;
@@ -84,8 +87,11 @@ export class OpLog {
     });
   }
 
-  // Queues new local ops and writes the rows they changed, in one transaction.
-  append(added: readonly { opId: string; body: unknown }[], changes: RowChanges): Promise<void> {
+  // Queues new local ops and writes the rows they changed, in one transaction, with
+  // `within`. Conflict ops in `replaces` are dropped in it, and email resolutions that
+  // waited for them move to the last new op, which stands in for them.
+  append(added: readonly { opId: string; body: unknown }[], changes: RowChanges,
+    { within, replaces = [] }: { within?: Within; replaces?: readonly string[] } = {}): Promise<void> {
     return this.run((ledger) => ledger.transaction(async (tx) => {
       const last = await tx.select({ position: max(ops.position) }).from(ops).get();
       let position = last?.position ?? 0;
@@ -94,6 +100,16 @@ export class OpLog {
         await tx.insert(ops).values(part.map(({ opId, body }) => ({ opId, body, state: 'pending' as const, position: ++position, createdAt }))).run();
       }
       await writeRows(tx, changes);
+      const successor = added.at(-1)?.opId;
+      for (const part of chunks(replaces)) {
+        const gone = await tx.delete(ops).where(and(inArray(ops.opId, part), eq(ops.state, 'conflict'))).returning({ opId: ops.opId }).all();
+        if (gone.length !== part.length) throw new Error('This change was already resolved.');
+        if (successor) {
+          await tx.update(emailResolutions).set({ opId: successor, state: 'waiting', reason: null })
+            .where(inArray(emailResolutions.opId, part)).run();
+        }
+      }
+      await within?.(tx, added.map(({ opId }) => opId));
     }));
   }
 
@@ -107,9 +123,14 @@ export class OpLog {
     }));
   }
 
+  // Records the server's answer to a push. Accepted ops stay in the outbox, staged with
+  // their seq and canonical body, until a pull reaches them: the ops in front of them may
+  // not be here yet, and folding them out of order could give a ledger the server never had.
   applyPushed(accepted: readonly Accepted[], rejected: readonly Rejected[]): Promise<void> {
     return this.run((ledger) => ledger.transaction(async (tx) => {
-      await this.commit(tx, accepted);
+      for (const { op_id, seq, annotated_body } of accepted) {
+        await tx.update(ops).set({ seq, body: annotated_body }).where(and(eq(ops.opId, op_id), eq(ops.state, 'pending'))).run();
+      }
       for (const { op_id, code, reason } of rejected) {
         await tx.update(ops).set({ state: 'conflict', code, reason })
           .where(and(eq(ops.opId, op_id), eq(ops.state, 'pending'))).run();
@@ -139,7 +160,7 @@ export class OpLog {
         await tx.update(ops).set({ state: 'conflict', code, reason }).where(and(eq(ops.opId, opId), eq(ops.state, 'pending'))).run();
       }
       for (const part of chunks(redundant)) {
-        await tx.delete(ops).where(and(inArray(ops.opId, part), eq(ops.state, 'pending'))).run();
+        await tx.delete(ops).where(and(inArray(ops.opId, part), inArray(ops.state, ['pending', 'conflict']))).run();
       }
       await writeRows(tx, changes);
     }));
@@ -157,10 +178,15 @@ export class OpLog {
     }));
   }
 
+  // Discarding an op also forgets the email resolution that waited for it, so the email
+  // is back in the inbox.
   discard(opIds: readonly string[]): Promise<void> {
-    return this.run(async ({ db }) => {
-      for (const part of chunks(opIds)) await db.delete(ops).where(and(inArray(ops.opId, part), eq(ops.state, 'conflict'))).run();
-    });
+    return this.run((ledger) => ledger.transaction(async (tx) => {
+      for (const part of chunks(opIds)) {
+        const gone = await tx.delete(ops).where(and(inArray(ops.opId, part), eq(ops.state, 'conflict'))).returning({ opId: ops.opId }).all();
+        if (gone.length) await tx.delete(emailResolutions).where(inArray(emailResolutions.opId, gone.map(({ opId }) => opId))).run();
+      }
+    }));
   }
 
   // Every materialized row, keyed by directive id, as the JSON the diff compares.
