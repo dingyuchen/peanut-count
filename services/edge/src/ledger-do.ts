@@ -3,11 +3,13 @@ import type { Bindings } from './env'
 import type { AccountHint, Applied, CategoryRule, EmailLookups, EmailParse, GmailConfirmation, Json, Matched, MatchRequest,
   MerchantAlias, Op, ParsedEmailFields } from './core'
 import { ledgerCore } from './core-wasm'
-import { attachedOriginal, emailInput, maxEmailBytes, parseMime, type EmailDelivery, type EmailInput } from './email'
+import { attachedOriginal, emailInput, maxEmailBytes, parseMime, signedInput, type EmailDelivery, type EmailInput } from './email'
 import type { ReviewCorrection } from './inbox'
-import { schemaV1, schemaV2, schemaV3, schemaV4, schemaV5 } from './ledger-schema'
+import { authPolicyVersion } from './email-policy'
+import { schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7 } from './ledger-schema'
 import { errorCode, uuid } from './http'
 import { decryptRawEmail, encryptRawEmail, rawEmailKeys, rawEmailTtl } from './raw-email'
+import { readRawMessage } from './raw-message'
 import { Registry } from './registry'
 import { encode } from './tokens'
 
@@ -31,7 +33,12 @@ const uncategorized = 'Expenses:Uncategorized'
 export type ExportResult = { beancount: string } | { error: { code: string; message: string } }
 const backupDelay = 10 * 60_000
 export const dailySnapshots = 30
-export const schemaVersion = 5
+export const schemaVersion = 7
+// Authenticated mail per inbound token and hour: the first 200 distinct messages are parsed, the next 800 are held
+// for review with their raw copy, and any beyond the 1,000 ceiling are held without it. Mail is never bounced.
+export const intakeParsed = 200
+export const intakeCeiling = 1000
+type IntakeWindow = { ends: number; count: number }
 
 type EmailOutcome =
   | { status: 'parsed'; directive_id: string; parsed_fields?: ParsedEmailFields }
@@ -62,6 +69,8 @@ export function migrate(storage: DurableObjectStorage) {
     if (version < 3) storage.sql.exec(schemaV3)
     if (version < 4) storage.sql.exec(schemaV4)
     if (version < 5) storage.sql.exec(schemaV5)
+    if (version < 6) storage.sql.exec(schemaV6)
+    if (version < 7) storage.sql.exec(schemaV7)
     storage.kv.put('user_version', schemaVersion)
     if (pragma !== null && pragma !== schemaVersion) storage.sql.exec(`PRAGMA user_version = ${schemaVersion}`)
     return version
@@ -524,15 +533,19 @@ export class UserLedger extends DurableObject<Bindings> {
   }
 
   // Sender trust is decided once, at intake: only mail that passed the sender policy (DKIM aligned with an
-  // allowlisted or verified From) is stored, and `attached_original` records whether the verified-forward path
-  // chose the attached message. Reparse re-runs parsing and mapping with current settings only. It does not
+  // allowlisted or verified From) is stored. The row records which policy version admitted it, whether it may book
+  // (`auth_outcome`), whether its Message-ID was signed, and whether the verified-forward path chose the attached
+  // message. Reparse honours that decision and re-runs parsing and mapping with current settings only. It does not
   // re-verify DKIM (keys may have rotated and x= may have passed since) or re-read the allowlist and verified
-  // addresses, and it does not reapply the rate-limit hold: the user asked for this item to be parsed.
+  // addresses, and it does not reapply the rate-limit hold: the user asked for this item to be parsed. A row admitted
+  // under another policy version than the current one stays in review: what it was checked for is not known.
   reparseEmail(fingerprint: string): Promise<ReparseResult> {
     return this.ctx.blockConcurrencyWhile(async () => {
       const row = this.sql.exec<{
         status: ReviewStatus; raw_r2_key: string | null; expires_at: string | null; attached_original: number
-      }>('SELECT status,raw_r2_key,expires_at,attached_original FROM ingest_emails WHERE fingerprint=?', fingerprint).toArray()[0]
+        auth_version: number | null; auth_outcome: string | null; auth_message_id: number; auth_date: number
+      }>(`SELECT status,raw_r2_key,expires_at,attached_original,auth_version,auth_outcome,auth_message_id,auth_date
+        FROM ingest_emails WHERE fingerprint=?`, fingerprint).toArray()[0]
       if (!row?.raw_r2_key || !row.expires_at || row.expires_at <= new Date().toISOString())
         return { error: 'not_found' }
       const raw = await this.env.BACKUPS.get(row.raw_r2_key)
@@ -544,20 +557,25 @@ export class UserLedger extends DurableObject<Bindings> {
         const keys = rawEmailKeys(this.env.RAW_EMAIL_KEY, this.env.RAW_EMAIL_PREVIOUS_KEYS)
         const plaintext = await decryptRawEmail(ciphertext, row.raw_r2_key, keys)
         if (plaintext.byteLength > maxEmailBytes) return { error: 'raw_unreadable' }
-        const mail = await parseMime(plaintext)
+        // The same reading of the bytes as at intake.
+        const message = readRawMessage(plaintext)
+        if (message.ambiguity) return { error: 'raw_unreadable' }
+        const mail = await parseMime(message.bytes)
         const original = row.attached_original ? await attachedOriginal(mail) : emailInput(mail)
         if (!original) return { error: 'raw_unreadable' }
-        email = original
+        email = signedInput(original, { messageIdSigned: !!row.auth_message_id, dateSigned: !!row.auth_date })
       } catch {
         return { error: 'raw_unreadable' }
       }
-      const result = this.ctx.storage.transactionSync(() => this.reparseStored(fingerprint, email))
+      const review = row.auth_version !== authPolicyVersion ? 'legacy_intake'
+        : row.auth_outcome !== 'bookable' ? row.auth_outcome ?? 'legacy_intake' : undefined
+      const result = this.ctx.storage.transactionSync(() => this.reparseStored(fingerprint, email, review))
       if ('status' in result && result.status === 'parsed') await this.scheduleBackup()
       return result
     })
   }
 
-  private reparseStored(fingerprint: string, email: EmailInput): ReparseResult {
+  private reparseStored(fingerprint: string, email: EmailInput, review: string | undefined): ReparseResult {
     const status = this.recordedEmailStatus(fingerprint)
     if (!status) return { error: 'not_found' }
     if (!isOpenEmail(status)) return { status }
@@ -574,7 +592,8 @@ export class UserLedger extends DurableObject<Bindings> {
       this.sql.exec(`UPDATE ingest_emails SET status='duplicate',gmail_code=NULL,gmail_link=NULL WHERE fingerprint=?`, fingerprint)
       return { status: 'duplicate' }
     }
-    const outcome = reason ? emailReview(email, reason) : this.applyEmail(email, Date.now())
+    const outcome = reason ? emailReview(email, reason)
+      : review ? this.reviewOnly(email, review) : this.applyEmail(email, Date.now())
     // Keep the inbox ID stable if the first fingerprint was a raw-hash fallback.
     this.sql.exec(`UPDATE ingest_emails SET status=?,directive_id=?,snippet=coalesce(?,snippet),gmail_code=?,gmail_link=?,
         review_reason=?,parsed_fields=coalesce(?,parsed_fields),canonical_fingerprint=coalesce(?,canonical_fingerprint)
@@ -582,7 +601,7 @@ export class UserLedger extends DurableObject<Bindings> {
     return { status: outcome.status }
   }
 
-  ingestEmail({ email, raw, rawFingerprint, rateLimited }: EmailDelivery) {
+  ingestEmail({ email, raw, rawFingerprint, token, auth }: EmailDelivery) {
     // Serialize the optional R2 write with alarm and destroy so deletion cannot leave a new object behind.
     return this.ctx.blockConcurrencyWhile(async () => {
       const owner = this.ctx.storage.kv.get<string>('owner')
@@ -591,25 +610,35 @@ export class UserLedger extends DurableObject<Bindings> {
       const received = Date.now()
       const result = this.ctx.storage.transactionSync(() => {
         let fingerprint = rawFingerprint
-        let reason = rateLimited ? 'rate_limited' : undefined
+        let fault: string | undefined
         try {
           fingerprint = ledgerCore().fingerprint(email).fingerprint
         } catch (err) {
-          reason = errorCode(err) ?? 'internal'
+          fault = errorCode(err) ?? 'internal'
         }
         const seen = this.sql.exec(`SELECT 1 FROM ingest_emails WHERE fingerprint=? OR canonical_fingerprint=? OR raw_fingerprint=?`,
           fingerprint, fingerprint, rawFingerprint).toArray()
         if (seen.length) return { status: 'duplicate' as const, fingerprint }
-        const outcome = reason ? emailReview(email, reason) : this.applyEmail(email, received)
+        // One debit per distinct message, in the same serialized transaction as deduplication: redeliveries are free.
+        const budget = this.debitIntake(token, received)
+        if (budget === 'ceiling') console.warn(JSON.stringify({ event: 'email_inbound_ceiling', user: owner }))
+        const bookable = auth.outcome === 'bookable'
+        // Over budget, mail is held without running the parser. Mail that may not book is parsed for the review
+        // card only.
+        const reason = fault ?? (budget === 'parse' ? undefined : bookable ? 'rate_limited' : auth.outcome)
+        const outcome = reason ? emailReview(email, reason)
+          : bookable ? this.applyEmail(email, received) : this.reviewOnly(email, auth.outcome)
         const { status } = outcome
-        const expires = raw && key ? received + rawEmailTtl : null
+        const expires = raw && key && budget !== 'ceiling' ? received + rawEmailTtl : null
         const path = expires === null ? null : `users/${owner}/emails/${fingerprint}.mime.enc`
         const expiresAt = expires === null ? null : new Date(expires).toISOString()
         this.sql.exec(`INSERT INTO ingest_emails(fingerprint,received_at,sender,subject,raw_r2_key,expires_at,
-            raw_fingerprint,attached_original,status,directive_id,snippet,gmail_code,gmail_link,review_reason,parsed_fields)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+            raw_fingerprint,attached_original,auth_version,auth_outcome,auth_message_id,auth_date,
+            status,directive_id,snippet,gmail_code,gmail_link,review_reason,parsed_fields)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         fingerprint, new Date(received).toISOString(), email.from, email.subject.slice(0, 512), path, expiresAt,
-        rawFingerprint, Number(email.forwarded), ...emailOutcomeValues(outcome))
+        rawFingerprint, Number(email.forwarded), auth.version, auth.outcome, Number(auth.messageIdSigned), Number(auth.dateSigned),
+        ...emailOutcomeValues(outcome))
         return { status, fingerprint, path, expires, expiresAt }
       })
       if (result.status === 'parsed') await this.scheduleBackup()
@@ -628,6 +657,34 @@ export class UserLedger extends DurableObject<Bindings> {
       }
       return { status: result.status, fingerprint: result.fingerprint }
     })
+  }
+
+  // Counts one distinct message against the token's hourly budget. Called only inside ingestEmail's transaction.
+  private debitIntake(token: string, received: number): 'parse' | 'review' | 'ceiling' {
+    const kv = this.ctx.storage.kv
+    const key = `intake:${token}`
+    let window = kv.get<IntakeWindow>(key)
+    if (!window || window.ends <= received) {
+      // A new hour. Drop every expired window, those of rotated tokens included.
+      for (const [name, stale] of kv.list<IntakeWindow>({ prefix: 'intake:' })) if (stale.ends <= received) kv.delete(name)
+      window = { ends: received + 3_600_000, count: 0 }
+    }
+    window.count = Math.min(window.count + 1, intakeCeiling + 1)
+    kv.put(key, window)
+    return window.count <= intakeParsed ? 'parse' : window.count <= intakeCeiling ? 'review' : 'ceiling'
+  }
+
+  // Parses mail that may not book, for the review card. It never creates a ledger entry, and a Gmail confirmation
+  // read from such mail is not offered.
+  private reviewOnly(email: EmailInput, reason: string): EmailOutcome {
+    let parsed: EmailParse
+    try {
+      parsed = ledgerCore().parseEmail(email, this.emailLookups())
+    } catch {
+      return emailReview(email, reason)
+    }
+    if (parsed.status === 'gmail_confirmation') return emailReview(email, reason)
+    return { status: 'needs_review', snippet: parsed.snippet, review_reason: reason, parsed_fields: parsed.parsed_fields }
   }
 
   private applyEmail(email: EmailInput, received: number): EmailOutcome {

@@ -5,7 +5,8 @@ import { runInDurableObject } from 'cloudflare:test'
 import { env } from 'cloudflare:workers'
 import { afterAll, expect, it, vi } from 'vitest'
 import worker from '../src/index'
-import { UserLedger } from '../src/ledger-do'
+import { migrate, schemaVersion, UserLedger } from '../src/ledger-do'
+import { schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6 } from '../src/ledger-schema'
 import type { Json, Op } from '../src/core'
 import type { EmailDelivery } from '../src/email'
 import { ledgerCore } from '../src/core-wasm'
@@ -51,10 +52,12 @@ async function deliver(user: Login, mime: string) {
   expect(setReject).not.toHaveBeenCalled()
 }
 
-// A bank alert signed by the bank, as an auto-forward delivers it.
-function alert({ id = crypto.randomUUID(), kind = 'purchase', date = '2026-12-09', merchant = 'Fictional Mart',
+// A bank alert signed by the bank, as an auto-forward delivers it. It books only when its signed To names one of the
+// user's verified addresses (M4 intake policy); the signer's default h= also covers Content-Transfer-Encoding.
+function alert(user: Login, { id = crypto.randomUUID(), kind = 'purchase', date = '2026-12-09', merchant = 'Fictional Mart',
   amount = '1,234.50' } = {}) {
-  return signMessage(purchase.replace('<purchase-1@', `<${id}@`).replace('Kind: purchase', `Kind: ${kind}`)
+  return signMessage(purchase.replace('synthetic-recipient@example.test', user.email!)
+    .replace('<purchase-1@', `<${id}@`).replace('Kind: purchase', `Kind: ${kind}`)
     .replace('Date: 2026-12-09', `Date: ${date}`).replace('Merchant: Fictional Mart', `Merchant: ${merchant}`)
     .replace('1,234.50', amount), { domain: 'example-bank.test', selector: 'bank', key: dkimKey })
 }
@@ -115,7 +118,7 @@ it('merges an email that arrives after the manual entry it records', async () =>
   const entry = manual()
   const pushed = await push(user, [entry])
   expect(pushed.accepted[0].auto_merge).toBeUndefined()
-  await deliver(user, await alert())
+  await deliver(user, await alert(user))
 
   const { merges, emails, rows, aliases, summary } = await state(user)
   expect(emails).toHaveLength(1)
@@ -139,7 +142,7 @@ it('merges an email that arrives after the manual entry it records', async () =>
 
 it('merges a manual entry pushed after the email, and reports the merge with the acknowledgment', async () => {
   const user = await setUp()
-  await deliver(user, await alert())
+  await deliver(user, await alert(user))
   const [email] = (await state(user)).emails
   // Pushed with a different payee spelling, a day later and with the postings in device order.
   const entry = manual({ payee: 'FICTIONAL MART PTE LTD', date: '2026-12-10' })
@@ -166,8 +169,8 @@ it('merges a manual entry pushed after the email, and reports the merge with the
 it('only hints two identical coffees and never merges them', async () => {
   const user = await setUp()
   const coffee = { merchant: 'SQ *BLUE BOTTLE', amount: '4.50' }
-  await deliver(user, await alert(coffee))
-  await deliver(user, await alert(coffee))
+  await deliver(user, await alert(user, coffee))
+  await deliver(user, await alert(user, coffee))
   const { emails } = await state(user)
   expect(emails).toHaveLength(2)
   // The second alert could be a forwarded copy of the first.
@@ -196,7 +199,7 @@ it('undoes an auto-merge with the activity undo op, restoring both entries and f
   await push(user, [entry])
   const before = await runInDurableObject(ledgerFor(user.user_id), (_, ctx) =>
     ctx.storage.sql.exec('SELECT * FROM directives ORDER BY id').toArray())
-  await deliver(user, await alert())
+  await deliver(user, await alert(user))
   const email = (await state(user)).emails[0]
   const merged = await runInDurableObject(ledgerFor(user.user_id), (_, ctx) => ({
     email: ctx.storage.sql.exec('SELECT * FROM directives WHERE id=?', email.op_id).one(),
@@ -231,7 +234,7 @@ it('undoes an auto-merge with the activity undo op, restoring both entries and f
 it('rejects a merge that races a void, or an auto-merge, with merged', async () => {
   const user = await setUp()
   expect((await api(user, '/v1/settings', 'PATCH', { auto_merge: false })).status).toBe(204)
-  await deliver(user, await alert())
+  await deliver(user, await alert(user))
   const email = (await state(user)).emails[0]
   const entry = manual()
   await push(user, [entry])
@@ -243,7 +246,7 @@ it('rejects a merge that races a void, or an auto-merge, with merged', async () 
 
   // A manual Merge tapped after the matcher already merged the pair.
   const other = await setUp()
-  await deliver(other, await alert())
+  await deliver(other, await alert(other))
   const otherEmail = (await state(other)).emails[0]
   const otherEntry = manual()
   expect((await push(other, [otherEntry])).accepted[0].auto_merge).toBeDefined()
@@ -278,7 +281,7 @@ function gate() {
 // Review finding 9: each arrival order is forced while both calls are in flight.
 it('merges once when a push lands while the email is on its way to the ledger', async () => {
   const user = await setUp()
-  const [mail, entry, door] = [await alert(), manual(), gate()]
+  const [mail, entry, door] = [await alert(user), manual(), gate()]
   const ingest = UserLedger.prototype.ingestEmail
   const held = vi.spyOn(UserLedger.prototype, 'ingestEmail').mockImplementationOnce(async function (this: UserLedger,
     delivery: EmailDelivery) {
@@ -299,7 +302,7 @@ it('merges once when a push lands while the email is on its way to the ledger', 
 
 it('merges once when a push arrives while the email is being committed', async () => {
   const user = await setUp()
-  const [mail, entry, door] = [await alert(), manual(), gate()]
+  const [mail, entry, door] = [await alert(user), manual(), gate()]
   // Hold the ledger inside the intake's blockConcurrencyWhile, after the email op committed.
   const ledgerPrototype = UserLedger.prototype as unknown as { scheduleBackup(): Promise<void> }
   const backup = ledgerPrototype.scheduleBackup
@@ -330,7 +333,7 @@ it('serializes staggered concurrent pushes and email intakes into one merge each
   const users: Login[] = []
   for (let n = 0; n < 6; n++) users.push(await setUp())
   await Promise.all(users.map(async (user, n) => {
-    const mail = await alert()
+    const mail = await alert(user)
     const entry = manual()
     const intake = deliver(user, mail)
     await new Promise(resolve => setTimeout(resolve, [0, 2, 5, 10, 20, 60][n]))
@@ -343,8 +346,8 @@ it('serializes staggered concurrent pushes and email intakes into one merge each
 it('settles a hold automatically only through a known alias', async () => {
   const user = await setUp()
   const fuel = { merchant: 'Fictional Fuel', amount: '150.00' }
-  await deliver(user, await alert({ ...fuel, kind: 'auth_hold' }))
-  await deliver(user, await alert({ ...fuel, amount: '165.00' }))
+  await deliver(user, await alert(user, { ...fuel, kind: 'auth_hold' }))
+  await deliver(user, await alert(user, { ...fuel, amount: '165.00' }))
   let { emails, merges } = await state(user)
   const [hold, settled] = emails
   // Within 25%, but no alias links the merchant yet: only a hint.
@@ -357,8 +360,8 @@ it('settles a hold automatically only through a known alias', async () => {
   expect((await state(user)).aliases).toEqual([{ pattern: 'Fictional Fuel', payee: 'Fictional Fuel', account: 'Expenses:Uncategorized' }])
 
   // The next hold and its settlement, three days later, merge on their own.
-  await deliver(user, await alert({ ...fuel, kind: 'auth_hold', date: '2026-12-12' }))
-  await deliver(user, await alert({ ...fuel, amount: '172.50', date: '2026-12-12' }))
+  await deliver(user, await alert(user, { ...fuel, kind: 'auth_hold', date: '2026-12-12' }))
+  await deliver(user, await alert(user, { ...fuel, amount: '172.50', date: '2026-12-12' }))
   ;({ emails, merges } = await state(user))
   const [, , nextHold, nextSettled] = emails
   expect(entryOf(nextHold.body).meta?.possible_duplicate_of).toBeUndefined()
@@ -377,7 +380,7 @@ it('settles a hold automatically only through a known alias', async () => {
 it('hints instead of merging when auto-merge is off, and merges again once it is back on', async () => {
   const user = await setUp()
   expect((await api(user, '/v1/settings', 'PATCH', { auto_merge: false })).status).toBe(204)
-  await deliver(user, await alert())
+  await deliver(user, await alert(user))
   const first = manual()
   const [ack] = (await push(user, [first])).accepted
   expect(ack.auto_merge).toBeUndefined()
@@ -388,13 +391,13 @@ it('hints instead of merging when auto-merge is off, and merges again once it is
   expect((await api(user, '/v1/settings', 'PATCH', { auto_merge: true })).status).toBe(204)
   const second = manual({ amount: '20.00', date: '2026-12-11' })
   await push(user, [second])
-  await deliver(user, await alert({ amount: '20.00', date: '2026-12-11' }))
+  await deliver(user, await alert(user, { amount: '20.00', date: '2026-12-11' }))
   expect((await state(user)).merges).toHaveLength(1)
 })
 
 it('hints, never merges, a manual forward of an alert that was also auto-forwarded', async () => {
   const user = await setUp()
-  await deliver(user, await alert({ id: 'purchase-1' }))
+  await deliver(user, await alert(user, { id: 'purchase-1' }))
   // The same alert forwarded by hand from the user's verified address: the inline forward drops the original
   // Message-ID and reformats the date, so the hard fingerprint differs.
   const forwarded = gmailForward.replace('tester@example.test', user.email!)
@@ -414,7 +417,7 @@ it('hints, never merges, a manual forward of an alert that was also auto-forward
 
 it('lists automatic categorizations with an amend that undoes them, and pages the feed', async () => {
   const user = await setUp([{ id: 'shopping', priority: 1, match: 'fictional mart', account: 'Expenses:Shopping' }])
-  for (const date of ['2026-12-01', '2026-12-03', '2026-12-05']) await deliver(user, await alert({ date }))
+  for (const date of ['2026-12-01', '2026-12-03', '2026-12-05']) await deliver(user, await alert(user, { date }))
   const { emails } = await state(user)
   const first = await activity(user, '?limit=2')
   expect(first.items.map(item => item.id)).toEqual([emails[2].op_id, emails[1].op_id])
@@ -439,7 +442,7 @@ it('lists automatic categorizations with an amend that undoes them, and pages th
 // erase that edit, so it is refused once anything else touched the entry, and it works once.
 it('refuses a stale auto-categorization undo and accepts each undo once', async () => {
   const user = await setUp([{ id: 'shopping', priority: 1, match: 'fictional mart', account: 'Expenses:Shopping' }])
-  await deliver(user, await alert())
+  await deliver(user, await alert(user))
   const [item] = (await activity(user)).items
   const undo = item.undo as { op: string; target: string; entry: Entry }
   expect(undo).toMatchObject({ op: 'amend', target: item.id })
@@ -458,7 +461,7 @@ it('refuses a stale auto-categorization undo and accepts each undo once', async 
   expect(after).toEqual({ directive: { payee: 'Team lunch' }, counter: { account: 'Expenses:Fuel' } })
 
   // An untouched draft is undone once; the same undo pushed again under a new op_id is refused.
-  await deliver(user, await alert({ date: '2026-12-05' }))
+  await deliver(user, await alert(user, { date: '2026-12-05' }))
   const fresh = (await activity(user)).items.find(entry => entry.id !== item.id && entry.undo)!
   expect((await push(user, [{ op_id: crypto.randomUUID(), body: fresh.undo! }])).rejected).toEqual([])
   const again = await push(user, [{ op_id: crypto.randomUUID(), body: fresh.undo! }])
@@ -467,4 +470,29 @@ it('refuses a stale auto-categorization undo and accepts each undo once', async 
   const reordered = Object.fromEntries(Object.entries(item.undo as Record<string, Json>).reverse())
   expect((await push(user, [{ op_id: crypto.randomUUID(), body: reordered }])).rejected.map(op => op.code))
     .toEqual(['stale_target'])
+})
+
+// The matcher's tables are schema v7, after M4's intake columns (v5, v6). A ledger already at v6 must gain them.
+it('migrates a v6 ledger to v7 with the activity and merge-stats tables, keeping its history', async () => {
+  const stub = ledgerFor(crypto.randomUUID())
+  await runInDurableObject(stub, async (instance: UserLedger, ctx) => {
+    await ctx.storage.deleteAll()
+    for (const schema of [schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6]) ctx.storage.sql.exec(schema)
+    ctx.storage.kv.put('user_version', 6)
+    ctx.storage.sql.exec(`INSERT INTO ledger_ops(op_id,author,body,created_at) VALUES(?,?,?,?)`, crypto.randomUUID(),
+      'system', JSON.stringify({ op: 'create', entry: { type: 'open', date: '2026-01-01', account: 'Assets:Cash' } }),
+      '2026-12-09T02:00:00.000Z')
+    const tables = () => ctx.storage.sql.exec<{ name: string }>(`SELECT name FROM sqlite_master
+      WHERE type='table' AND name IN ('activity','merge_stats') ORDER BY name`).toArray().map(row => row.name)
+    expect(tables()).toEqual([])
+    expect(schemaVersion).toBe(7)
+    expect(migrate(ctx.storage)).toBe(6)
+    expect(ctx.storage.kv.get('user_version')).toBe(7)
+    expect(tables()).toEqual(['activity', 'merge_stats'])
+    expect(ctx.storage.sql.exec('SELECT count(*) AS n FROM ledger_ops').one().n).toBe(1)
+    expect(instance.activity(50, null)).toEqual({ items: [], next_cursor: null, unmerge_stats: [] })
+    // Running it again changes nothing.
+    expect(migrate(ctx.storage)).toBe(7)
+    expect(tables()).toEqual(['activity', 'merge_stats'])
+  })
 })
