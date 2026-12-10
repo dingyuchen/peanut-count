@@ -4,6 +4,9 @@ import { queueDailyExports } from './export-cron'
 import { ledgerClient } from './ledger-client'
 import type { Json } from './core'
 import { auth, authenticate } from './auth'
+import { receiveEmail } from './email'
+import { emailSettings } from './email-settings'
+import { emailInbox } from './inbox'
 import type { Bindings } from './env'
 import { deviceId, HttpError, invalid, json, maxPushBytes, maxPushOps, object, readBody, tooLarge } from './http'
 import { Registry } from './registry'
@@ -64,6 +67,10 @@ async function route(request: Request, env: Bindings) {
     return json({ user_id: user, inbound_address: 'tx+' + await registry.alias(user) + '@' + env.INGEST_DOMAIN })
   if (method === 'POST' && path === '/v1/me/inbound/rotate')
     return json({ inbound_address: 'tx+' + await registry.rotateAlias(user) + '@' + env.INGEST_DOMAIN })
+  if (path === '/v1/settings' || path.startsWith('/v1/settings/'))
+    return emailSettings(request, path, registry, user, ledger)
+  if (path === '/v1/inbox' || path.startsWith('/v1/inbox/')) return emailInbox(request, url, ledger)
+  if (method === 'GET' && path === '/v1/activity') return json({ items: [], next_cursor: null })
   if (method === 'GET' && path === '/v1/export.beancount') return downloadBeancount(request, ledger)
   if (path === '/v1/sync' && method === 'GET') {
     const limit = cursor(url, 'limit', 500)
@@ -103,8 +110,5 @@ export default {
     const failed = results.find(result => result.status === 'rejected')
     if (failed) throw failed.reason
   },
-  email(message) {
-    // TODO(M4): verify the sender and pass the message to UserLedger.ingestEmail.
-    message.setReject('Email ingestion is not available')
-  },
+  email: receiveEmail,
 } satisfies ExportedHandler<Bindings>

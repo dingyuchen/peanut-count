@@ -59,5 +59,8 @@ jobs:
           PEANUT_TEST_EDGE_CLI: '1'
         run: npx turbo run test --filter='!peanut-count-rust' --filter='!peanut-count' --filter='!peanut-core' --filter='!peanut-core-wasm'
 
+      - name: Report email-capable WASM size
+        run: wc -c crates/peanut-core-wasm/dist/peanut_core.wasm
+
       - name: Typecheck TypeScript workspaces
         run: npx turbo run typecheck

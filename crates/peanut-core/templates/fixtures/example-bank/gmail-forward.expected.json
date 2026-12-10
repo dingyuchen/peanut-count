@@ -1,0 +1,72 @@
+{
+  "lookups": {
+    "account_hints": [
+      {
+        "bank": "example-bank",
+        "card_last4": "4242",
+        "account": "Liabilities:Card"
+      }
+    ],
+    "category_rules": [
+      {
+        "id": "shopping",
+        "priority": 10,
+        "match": "fictional mart",
+        "account": "Expenses:Shopping"
+      }
+    ]
+  },
+  "result": {
+    "status": "parsed",
+    "fingerprint": "a666c16ea1b9712c1431bb4c332829fb8340c26ba19ede38fd801882a915af12",
+    "snippet": "Kind: purchase Date: 2026-12-09 Merchant: Fictional Mart Amount: SGD 1,234.50 Card: ****4242",
+    "op_body": {
+      "op": "create",
+      "entry": {
+        "type": "transaction",
+        "date": "2026-12-09",
+        "flag": "!",
+        "payee": "Fictional Mart",
+        "narration": "Email purchase",
+        "links": [
+          "email-a666c16ea1b9"
+        ],
+        "meta": {
+          "source": "email",
+          "email_fingerprint": "a666c16ea1b9712c1431bb4c332829fb8340c26ba19ede38fd801882a915af12",
+          "card_last4": "4242",
+          "bank_merchant": "Fictional Mart",
+          "extractor_id": "template:example-bank:v1",
+          "confidence": "1",
+          "kind": "purchase"
+        },
+        "postings": [
+          {
+            "account": "Liabilities:Card",
+            "units": {
+              "number": "-1234.50",
+              "currency": "SGD"
+            }
+          },
+          {
+            "account": "Expenses:Shopping",
+            "units": {
+              "number": "1234.50",
+              "currency": "SGD"
+            }
+          }
+        ]
+      }
+    },
+    "parsed_fields": {
+      "bank": "example-bank",
+      "date": "2026-12-09",
+      "amount": "1234.50",
+      "currency": "SGD",
+      "merchant": "Fictional Mart",
+      "card_last4": "4242",
+      "kind": "purchase",
+      "outflow": true
+    }
+  }
+}

@@ -1,5 +1,6 @@
 use peanut_core::{
     FORMAT,
+    email::{self, EmailInput, Lookups},
     ops::{LedgerState, Op, OpError, Status},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -144,6 +145,20 @@ fn dispatch(name: &[u8], input: &[u8]) -> Result<Value, CallError> {
                 "aliases": state.learned_aliases().into_values().collect::<Vec<_>>(),
                 "merges": state.merges(),
             }))
+        }
+        "email.fingerprint" => {
+            let email: EmailInput = decode(input)?;
+            Ok(json!({ "fingerprint": email::normalize(&email).fingerprint() }))
+        }
+        "email.parse" => {
+            #[derive(Deserialize)]
+            struct ParseEmail {
+                email: EmailInput,
+                #[serde(default)]
+                lookups: Lookups,
+            }
+            let ParseEmail { email, lookups } = decode(input)?;
+            Ok(json!(email::parse(&email, &lookups)))
         }
         _ => Err(CallError::schema(format!("unknown core function {name:?}"))),
     }

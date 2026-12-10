@@ -1,0 +1,31 @@
+From: Test User <verified-forwarder@example.org>
+To: synthetic-recipient@example.test
+Message-ID: <attached-forward@example.test>
+Date: Thu, 10 Dec 2026 10:30:00 +0800
+Subject: Fwd: Example Bank card alert
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=fixture-original
+
+--fixture-original
+Content-Type: text/plain; charset=UTF-8
+
+The original alert is attached.
+--fixture-original
+Content-Type: message/rfc822; name="alert.eml"
+Content-Disposition: attachment; filename="alert.eml"
+
+From: Example Bank <alert@example-bank.test>
+To: synthetic-recipient@example.test
+Message-ID: <purchase-1@example-bank.test>
+Date: Wed, 09 Dec 2026 09:30:00 +0800
+Subject: Example Bank card alert
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+
+Kind: purchase
+Date: 2026-12-09
+Merchant: Fictional Mart
+Amount: SGD 1,234.50
+Card: ****4242
+
+--fixture-original--
