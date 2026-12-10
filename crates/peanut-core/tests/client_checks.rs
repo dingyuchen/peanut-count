@@ -1,42 +1,52 @@
-//! Runs the shared fixture of ledger rules that the iOS client checks locally
+//! Runs the shared fixture of rules that the iOS client checks locally
 //! (`fixtures/client-checks.json`) through the core. `apps/ios/tests/client-checks.test.ts`
-//! runs the same fixture through the client's TypeScript checks.
+//! runs the same fixture through the client's TypeScript port.
 
-use peanut_core::ledger::{Entry, Ledger, Record};
+use peanut_core::ops::{LedgerState, Op};
 use serde_json::Value;
+
+fn outcome(case: &Value) -> String {
+    let name = case["name"].as_str().unwrap();
+    let history = case["history"].as_array().unwrap().iter().map(|item| {
+        let id = item[0].as_str().unwrap().to_string();
+        let op = Op::from_body(item[1].clone())
+            .unwrap_or_else(|error| panic!("{name}: history op {id} is invalid: {error}"));
+        (id, op)
+    });
+    let mut state = LedgerState::replay(history)
+        .unwrap_or_else(|error| panic!("{name}: history is invalid: {error}"));
+    state
+        .ledger()
+        .unwrap_or_else(|error| panic!("{name}: history does not build: {error:#}"));
+    match Op::from_body(case["op"].clone()).and_then(|op| state.commit("case", op)) {
+        Ok(_) => "ok".into(),
+        Err(error) => error.code.as_str().into(),
+    }
+}
 
 #[test]
 fn client_check_fixture_matches_the_core() {
-    let text = include_str!("../fixtures/client-checks.json");
-    let fixture: Value = serde_json::from_str(text).unwrap();
+    let fixture: Value =
+        serde_json::from_str(include_str!("../fixtures/client-checks.json")).unwrap();
     let cases = fixture["cases"].as_array().unwrap();
-    assert!(cases.len() >= 20);
+    assert!(cases.len() >= 50);
+    let mismatches: Vec<String> = cases
+        .iter()
+        .filter_map(|case| {
+            let actual = outcome(case);
+            let expected = case["core"].as_str().unwrap();
+            (actual != expected)
+                .then(|| format!("{}: core says {actual}, fixture {expected}", case["name"]))
+        })
+        .collect();
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     for case in cases {
-        let name = case["name"].as_str().unwrap();
-        let mut records = Vec::new();
-        for (index, entry) in case["history"].as_array().unwrap().iter().enumerate() {
-            let entry: Entry = serde_json::from_value(entry.clone()).unwrap();
-            records.push(Record {
-                id: format!("h{index}"),
-                entry,
-            });
+        if case.get("gap").is_none() {
+            assert_eq!(
+                case["client"], case["core"],
+                "{}: only a gap may differ",
+                case["name"]
+            );
         }
-        Ledger::build(records.clone())
-            .unwrap_or_else(|error| panic!("{name}: history is invalid: {error:#}"));
-        let outcome = match serde_json::from_value::<Entry>(case["entry"].clone()) {
-            Err(_) => "invariant",
-            Ok(entry) => {
-                records.push(Record {
-                    id: "case".into(),
-                    entry,
-                });
-                if Ledger::build(records).is_ok() {
-                    "ok"
-                } else {
-                    "invariant"
-                }
-            }
-        };
-        assert_eq!(outcome, case["core"].as_str().unwrap(), "{name}");
     }
 }

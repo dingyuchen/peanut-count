@@ -1,41 +1,59 @@
 {
- "description": "Ledger rules the iOS client checks locally (apps/ios/src/ledger/checks.ts and state.ts), run through both peanut-core (tests/client_checks.rs) and the client (apps/ios/tests/client-checks.test.ts). `history` entries are committed first, then `entry` is checked. `core` and `client` are the expected outcomes; they differ only in the listed gaps, where the server is the authority.",
+ "description": "Op rules and ledger rules the iOS client checks locally (apps/ios/src/ledger/checks.ts and state.ts), run through both peanut-core (tests/client_checks.rs) and the client (apps/ios/tests/client-checks.test.ts). Each history op is applied with its id, then op is committed with the id \"case\". core and client are the expected outcomes: ok or the error code. They differ only where gap says why; the server is the authority.",
  "cases": [
   {
    "name": "balanced",
    "history": [
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Cash"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Brokerage"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Coffee"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Food"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:7Eleven"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Income:Salary"
-    }
+    [
+     "h0",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Cash"
+     }
+    ],
+    [
+     "h1",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Brokerage"
+     }
+    ],
+    [
+     "h2",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Coffee"
+     }
+    ],
+    [
+     "h3",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Food"
+     }
+    ],
+    [
+     "h4",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:7Eleven"
+     }
+    ],
+    [
+     "h5",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Income:Salary"
+     }
+    ]
    ],
-   "entry": {
+   "op": {
     "type": "transaction",
     "date": "2026-01-05",
     "narration": "Fixture",
@@ -62,38 +80,56 @@
   {
    "name": "trailing zeros compare equal",
    "history": [
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Cash"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Brokerage"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Coffee"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Food"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:7Eleven"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Income:Salary"
-    }
+    [
+     "h0",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Cash"
+     }
+    ],
+    [
+     "h1",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Brokerage"
+     }
+    ],
+    [
+     "h2",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Coffee"
+     }
+    ],
+    [
+     "h3",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Food"
+     }
+    ],
+    [
+     "h4",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:7Eleven"
+     }
+    ],
+    [
+     "h5",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Income:Salary"
+     }
+    ]
    ],
-   "entry": {
+   "op": {
     "type": "transaction",
     "date": "2026-01-05",
     "narration": "Fixture",
@@ -120,38 +156,56 @@
   {
    "name": "three postings",
    "history": [
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Cash"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Brokerage"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Coffee"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Food"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:7Eleven"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Income:Salary"
-    }
+    [
+     "h0",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Cash"
+     }
+    ],
+    [
+     "h1",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Brokerage"
+     }
+    ],
+    [
+     "h2",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Coffee"
+     }
+    ],
+    [
+     "h3",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Food"
+     }
+    ],
+    [
+     "h4",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:7Eleven"
+     }
+    ],
+    [
+     "h5",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Income:Salary"
+     }
+    ]
    ],
-   "entry": {
+   "op": {
     "type": "transaction",
     "date": "2026-01-05",
     "narration": "Fixture",
@@ -185,38 +239,56 @@
   {
    "name": "unbalanced by one cent",
    "history": [
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Cash"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Brokerage"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Coffee"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Food"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:7Eleven"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Income:Salary"
-    }
+    [
+     "h0",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Cash"
+     }
+    ],
+    [
+     "h1",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Brokerage"
+     }
+    ],
+    [
+     "h2",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Coffee"
+     }
+    ],
+    [
+     "h3",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Food"
+     }
+    ],
+    [
+     "h4",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:7Eleven"
+     }
+    ],
+    [
+     "h5",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Income:Salary"
+     }
+    ]
    ],
-   "entry": {
+   "op": {
     "type": "transaction",
     "date": "2026-01-05",
     "narration": "Fixture",
@@ -243,38 +315,56 @@
   {
    "name": "each currency balances",
    "history": [
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Cash"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Brokerage"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Coffee"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Food"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:7Eleven"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Income:Salary"
-    }
+    [
+     "h0",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Cash"
+     }
+    ],
+    [
+     "h1",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Brokerage"
+     }
+    ],
+    [
+     "h2",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Coffee"
+     }
+    ],
+    [
+     "h3",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Food"
+     }
+    ],
+    [
+     "h4",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:7Eleven"
+     }
+    ],
+    [
+     "h5",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Income:Salary"
+     }
+    ]
    ],
-   "entry": {
+   "op": {
     "type": "transaction",
     "date": "2026-01-05",
     "narration": "Fixture",
@@ -315,38 +405,56 @@
   {
    "name": "one currency of two unbalanced",
    "history": [
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Cash"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Brokerage"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Coffee"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Food"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:7Eleven"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Income:Salary"
-    }
+    [
+     "h0",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Cash"
+     }
+    ],
+    [
+     "h1",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Brokerage"
+     }
+    ],
+    [
+     "h2",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Coffee"
+     }
+    ],
+    [
+     "h3",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Food"
+     }
+    ],
+    [
+     "h4",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:7Eleven"
+     }
+    ],
+    [
+     "h5",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Income:Salary"
+     }
+    ]
    ],
-   "entry": {
+   "op": {
     "type": "transaction",
     "date": "2026-01-05",
     "narration": "Fixture",
@@ -387,38 +495,56 @@
   {
    "name": "a price weighs in the price currency",
    "history": [
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Cash"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Brokerage"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Coffee"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Food"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:7Eleven"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Income:Salary"
-    }
+    [
+     "h0",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Cash"
+     }
+    ],
+    [
+     "h1",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Brokerage"
+     }
+    ],
+    [
+     "h2",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Coffee"
+     }
+    ],
+    [
+     "h3",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Food"
+     }
+    ],
+    [
+     "h4",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:7Eleven"
+     }
+    ],
+    [
+     "h5",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Income:Salary"
+     }
+    ]
    ],
-   "entry": {
+   "op": {
     "type": "transaction",
     "date": "2026-01-05",
     "narration": "Fixture",
@@ -449,38 +575,56 @@
   {
    "name": "a price that does not balance",
    "history": [
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Cash"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Brokerage"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Coffee"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Food"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:7Eleven"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Income:Salary"
-    }
+    [
+     "h0",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Cash"
+     }
+    ],
+    [
+     "h1",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Brokerage"
+     }
+    ],
+    [
+     "h2",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Coffee"
+     }
+    ],
+    [
+     "h3",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Food"
+     }
+    ],
+    [
+     "h4",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:7Eleven"
+     }
+    ],
+    [
+     "h5",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Income:Salary"
+     }
+    ]
    ],
-   "entry": {
+   "op": {
     "type": "transaction",
     "date": "2026-01-05",
     "narration": "Fixture",
@@ -511,38 +655,56 @@
   {
    "name": "an acquisition weighs at cost",
    "history": [
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Cash"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Brokerage"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Coffee"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Food"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:7Eleven"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Income:Salary"
-    }
+    [
+     "h0",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Cash"
+     }
+    ],
+    [
+     "h1",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Brokerage"
+     }
+    ],
+    [
+     "h2",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Coffee"
+     }
+    ],
+    [
+     "h3",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Food"
+     }
+    ],
+    [
+     "h4",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:7Eleven"
+     }
+    ],
+    [
+     "h5",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Income:Salary"
+     }
+    ]
    ],
-   "entry": {
+   "op": {
     "type": "transaction",
     "date": "2026-01-05",
     "narration": "Fixture",
@@ -573,38 +735,56 @@
   {
    "name": "a single posting",
    "history": [
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Cash"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Brokerage"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Coffee"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Food"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:7Eleven"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Income:Salary"
-    }
+    [
+     "h0",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Cash"
+     }
+    ],
+    [
+     "h1",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Brokerage"
+     }
+    ],
+    [
+     "h2",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Coffee"
+     }
+    ],
+    [
+     "h3",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Food"
+     }
+    ],
+    [
+     "h4",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:7Eleven"
+     }
+    ],
+    [
+     "h5",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Income:Salary"
+     }
+    ]
    ],
-   "entry": {
+   "op": {
     "type": "transaction",
     "date": "2026-01-05",
     "narration": "Fixture",
@@ -624,38 +804,56 @@
   {
    "name": "lowercase account part",
    "history": [
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Cash"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Brokerage"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Coffee"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Food"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:7Eleven"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Income:Salary"
-    }
+    [
+     "h0",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Cash"
+     }
+    ],
+    [
+     "h1",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Brokerage"
+     }
+    ],
+    [
+     "h2",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Coffee"
+     }
+    ],
+    [
+     "h3",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Food"
+     }
+    ],
+    [
+     "h4",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:7Eleven"
+     }
+    ],
+    [
+     "h5",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Income:Salary"
+     }
+    ]
    ],
-   "entry": {
+   "op": {
     "type": "transaction",
     "date": "2026-01-05",
     "narration": "Fixture",
@@ -682,38 +880,56 @@
   {
    "name": "unknown root",
    "history": [
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Cash"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Brokerage"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Coffee"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Food"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:7Eleven"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Income:Salary"
-    }
+    [
+     "h0",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Cash"
+     }
+    ],
+    [
+     "h1",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Brokerage"
+     }
+    ],
+    [
+     "h2",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Coffee"
+     }
+    ],
+    [
+     "h3",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Food"
+     }
+    ],
+    [
+     "h4",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:7Eleven"
+     }
+    ],
+    [
+     "h5",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Income:Salary"
+     }
+    ]
    ],
-   "entry": {
+   "op": {
     "type": "transaction",
     "date": "2026-01-05",
     "narration": "Fixture",
@@ -740,38 +956,56 @@
   {
    "name": "underscore in an account",
    "history": [
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Cash"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Brokerage"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Coffee"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Food"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:7Eleven"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Income:Salary"
-    }
+    [
+     "h0",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Cash"
+     }
+    ],
+    [
+     "h1",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Brokerage"
+     }
+    ],
+    [
+     "h2",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Coffee"
+     }
+    ],
+    [
+     "h3",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Food"
+     }
+    ],
+    [
+     "h4",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:7Eleven"
+     }
+    ],
+    [
+     "h5",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Income:Salary"
+     }
+    ]
    ],
-   "entry": {
+   "op": {
     "type": "transaction",
     "date": "2026-01-05",
     "narration": "Fixture",
@@ -798,38 +1032,56 @@
   {
    "name": "an account part may start with a digit",
    "history": [
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Cash"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Brokerage"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Coffee"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Food"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:7Eleven"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Income:Salary"
-    }
+    [
+     "h0",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Cash"
+     }
+    ],
+    [
+     "h1",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Brokerage"
+     }
+    ],
+    [
+     "h2",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Coffee"
+     }
+    ],
+    [
+     "h3",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Food"
+     }
+    ],
+    [
+     "h4",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:7Eleven"
+     }
+    ],
+    [
+     "h5",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Income:Salary"
+     }
+    ]
    ],
-   "entry": {
+   "op": {
     "type": "transaction",
     "date": "2026-01-05",
     "narration": "Fixture",
@@ -856,38 +1108,56 @@
   {
    "name": "account not open",
    "history": [
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Cash"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Brokerage"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Coffee"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Food"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:7Eleven"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Income:Salary"
-    }
+    [
+     "h0",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Cash"
+     }
+    ],
+    [
+     "h1",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Brokerage"
+     }
+    ],
+    [
+     "h2",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Coffee"
+     }
+    ],
+    [
+     "h3",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Food"
+     }
+    ],
+    [
+     "h4",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:7Eleven"
+     }
+    ],
+    [
+     "h5",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Income:Salary"
+     }
+    ]
    ],
-   "entry": {
+   "op": {
     "type": "transaction",
     "date": "2026-01-05",
     "narration": "Fixture",
@@ -914,43 +1184,64 @@
   {
    "name": "account opened after the entry",
    "history": [
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Cash"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Brokerage"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Coffee"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Food"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:7Eleven"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Income:Salary"
-    },
-    {
-     "type": "open",
-     "date": "2026-02-01",
-     "account": "Expenses:Travel"
-    }
+    [
+     "h0",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Cash"
+     }
+    ],
+    [
+     "h1",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Brokerage"
+     }
+    ],
+    [
+     "h2",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Coffee"
+     }
+    ],
+    [
+     "h3",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Food"
+     }
+    ],
+    [
+     "h4",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:7Eleven"
+     }
+    ],
+    [
+     "h5",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Income:Salary"
+     }
+    ],
+    [
+     "h6",
+     {
+      "type": "open",
+      "date": "2026-02-01",
+      "account": "Expenses:Travel"
+     }
+    ]
    ],
-   "entry": {
+   "op": {
     "type": "transaction",
     "date": "2026-01-05",
     "narration": "Fixture",
@@ -977,43 +1268,64 @@
   {
    "name": "account opened on the entry's date",
    "history": [
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Cash"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Brokerage"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Coffee"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Food"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:7Eleven"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Income:Salary"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-05",
-     "account": "Expenses:Travel"
-    }
+    [
+     "h0",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Cash"
+     }
+    ],
+    [
+     "h1",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Brokerage"
+     }
+    ],
+    [
+     "h2",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Coffee"
+     }
+    ],
+    [
+     "h3",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Food"
+     }
+    ],
+    [
+     "h4",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:7Eleven"
+     }
+    ],
+    [
+     "h5",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Income:Salary"
+     }
+    ],
+    [
+     "h6",
+     {
+      "type": "open",
+      "date": "2026-01-05",
+      "account": "Expenses:Travel"
+     }
+    ]
    ],
-   "entry": {
+   "op": {
     "type": "transaction",
     "date": "2026-01-05",
     "narration": "Fixture",
@@ -1040,43 +1352,64 @@
   {
    "name": "account closed before the entry",
    "history": [
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Cash"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Brokerage"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Coffee"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Food"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:7Eleven"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Income:Salary"
-    },
-    {
-     "type": "close",
-     "date": "2026-01-04",
-     "account": "Expenses:Food"
-    }
+    [
+     "h0",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Cash"
+     }
+    ],
+    [
+     "h1",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Brokerage"
+     }
+    ],
+    [
+     "h2",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Coffee"
+     }
+    ],
+    [
+     "h3",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Food"
+     }
+    ],
+    [
+     "h4",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:7Eleven"
+     }
+    ],
+    [
+     "h5",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Income:Salary"
+     }
+    ],
+    [
+     "h6",
+     {
+      "type": "close",
+      "date": "2026-01-04",
+      "account": "Expenses:Food"
+     }
+    ]
    ],
-   "entry": {
+   "op": {
     "type": "transaction",
     "date": "2026-01-05",
     "narration": "Fixture",
@@ -1103,43 +1436,64 @@
   {
    "name": "account closed on the entry's date",
    "history": [
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Cash"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Brokerage"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Coffee"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Food"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:7Eleven"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Income:Salary"
-    },
-    {
-     "type": "close",
-     "date": "2026-01-05",
-     "account": "Expenses:Food"
-    }
+    [
+     "h0",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Cash"
+     }
+    ],
+    [
+     "h1",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Brokerage"
+     }
+    ],
+    [
+     "h2",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Coffee"
+     }
+    ],
+    [
+     "h3",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Food"
+     }
+    ],
+    [
+     "h4",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:7Eleven"
+     }
+    ],
+    [
+     "h5",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Income:Salary"
+     }
+    ],
+    [
+     "h6",
+     {
+      "type": "close",
+      "date": "2026-01-05",
+      "account": "Expenses:Food"
+     }
+    ]
    ],
-   "entry": {
+   "op": {
     "type": "transaction",
     "date": "2026-01-05",
     "narration": "Fixture",
@@ -1166,46 +1520,67 @@
   {
    "name": "currency not allowed in the account",
    "history": [
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Cash"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Brokerage"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Coffee"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Food"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:7Eleven"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Income:Salary"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Wallet",
-     "currencies": [
-      "SGD"
-     ]
-    }
+    [
+     "h0",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Cash"
+     }
+    ],
+    [
+     "h1",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Brokerage"
+     }
+    ],
+    [
+     "h2",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Coffee"
+     }
+    ],
+    [
+     "h3",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Food"
+     }
+    ],
+    [
+     "h4",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:7Eleven"
+     }
+    ],
+    [
+     "h5",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Income:Salary"
+     }
+    ],
+    [
+     "h6",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Wallet",
+      "currencies": [
+       "SGD"
+      ]
+     }
+    ]
    ],
-   "entry": {
+   "op": {
     "type": "transaction",
     "date": "2026-01-05",
     "narration": "Fixture",
@@ -1232,46 +1607,67 @@
   {
    "name": "currency allowed in the account",
    "history": [
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Cash"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Brokerage"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Coffee"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Food"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:7Eleven"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Income:Salary"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Wallet",
-     "currencies": [
-      "SGD"
-     ]
-    }
+    [
+     "h0",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Cash"
+     }
+    ],
+    [
+     "h1",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Brokerage"
+     }
+    ],
+    [
+     "h2",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Coffee"
+     }
+    ],
+    [
+     "h3",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Food"
+     }
+    ],
+    [
+     "h4",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:7Eleven"
+     }
+    ],
+    [
+     "h5",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Income:Salary"
+     }
+    ],
+    [
+     "h6",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Wallet",
+      "currencies": [
+       "SGD"
+      ]
+     }
+    ]
    ],
-   "entry": {
+   "op": {
     "type": "transaction",
     "date": "2026-01-05",
     "narration": "Fixture",
@@ -1298,38 +1694,56 @@
   {
    "name": "lowercase currency",
    "history": [
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Cash"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Brokerage"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Coffee"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Food"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:7Eleven"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Income:Salary"
-    }
+    [
+     "h0",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Cash"
+     }
+    ],
+    [
+     "h1",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Brokerage"
+     }
+    ],
+    [
+     "h2",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Coffee"
+     }
+    ],
+    [
+     "h3",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Food"
+     }
+    ],
+    [
+     "h4",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:7Eleven"
+     }
+    ],
+    [
+     "h5",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Income:Salary"
+     }
+    ]
    ],
-   "entry": {
+   "op": {
     "type": "transaction",
     "date": "2026-01-05",
     "narration": "Fixture",
@@ -1356,38 +1770,56 @@
   {
    "name": "grouped digits",
    "history": [
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Cash"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Brokerage"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Coffee"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Food"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:7Eleven"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Income:Salary"
-    }
+    [
+     "h0",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Cash"
+     }
+    ],
+    [
+     "h1",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Brokerage"
+     }
+    ],
+    [
+     "h2",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Coffee"
+     }
+    ],
+    [
+     "h3",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Food"
+     }
+    ],
+    [
+     "h4",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:7Eleven"
+     }
+    ],
+    [
+     "h5",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Income:Salary"
+     }
+    ]
    ],
-   "entry": {
+   "op": {
     "type": "transaction",
     "date": "2026-01-05",
     "narration": "Fixture",
@@ -1414,38 +1846,56 @@
   {
    "name": "a plus sign",
    "history": [
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Cash"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Brokerage"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Coffee"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Food"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:7Eleven"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Income:Salary"
-    }
+    [
+     "h0",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Cash"
+     }
+    ],
+    [
+     "h1",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Brokerage"
+     }
+    ],
+    [
+     "h2",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Coffee"
+     }
+    ],
+    [
+     "h3",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Food"
+     }
+    ],
+    [
+     "h4",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:7Eleven"
+     }
+    ],
+    [
+     "h5",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Income:Salary"
+     }
+    ]
    ],
-   "entry": {
+   "op": {
     "type": "transaction",
     "date": "2026-01-05",
     "narration": "Fixture",
@@ -1472,38 +1922,56 @@
   {
    "name": "a point without fraction digits",
    "history": [
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Cash"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Brokerage"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Coffee"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Food"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:7Eleven"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Income:Salary"
-    }
+    [
+     "h0",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Cash"
+     }
+    ],
+    [
+     "h1",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Brokerage"
+     }
+    ],
+    [
+     "h2",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Coffee"
+     }
+    ],
+    [
+     "h3",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Food"
+     }
+    ],
+    [
+     "h4",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:7Eleven"
+     }
+    ],
+    [
+     "h5",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Income:Salary"
+     }
+    ]
    ],
-   "entry": {
+   "op": {
     "type": "transaction",
     "date": "2026-01-05",
     "narration": "Fixture",
@@ -1530,38 +1998,56 @@
   {
    "name": "control character in the narration",
    "history": [
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Cash"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Brokerage"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Coffee"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Food"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:7Eleven"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Income:Salary"
-    }
+    [
+     "h0",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Cash"
+     }
+    ],
+    [
+     "h1",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Brokerage"
+     }
+    ],
+    [
+     "h2",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Coffee"
+     }
+    ],
+    [
+     "h3",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Food"
+     }
+    ],
+    [
+     "h4",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:7Eleven"
+     }
+    ],
+    [
+     "h5",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Income:Salary"
+     }
+    ]
    ],
-   "entry": {
+   "op": {
     "type": "transaction",
     "date": "2026-01-05",
     "narration": "a\u0007b",
@@ -1588,38 +2074,56 @@
   {
    "name": "a sale beyond the lots held",
    "history": [
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Cash"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Brokerage"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Coffee"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Food"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:7Eleven"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Income:Salary"
-    }
+    [
+     "h0",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Cash"
+     }
+    ],
+    [
+     "h1",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Brokerage"
+     }
+    ],
+    [
+     "h2",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Coffee"
+     }
+    ],
+    [
+     "h3",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Food"
+     }
+    ],
+    [
+     "h4",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:7Eleven"
+     }
+    ],
+    [
+     "h5",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Income:Salary"
+     }
+    ]
    ],
-   "entry": {
+   "op": {
     "type": "transaction",
     "date": "2026-01-05",
     "narration": "Fixture",
@@ -1652,59 +2156,80 @@
   {
    "name": "a balance assertion that fails",
    "history": [
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Cash"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Assets:Brokerage"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Coffee"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:Food"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Expenses:7Eleven"
-    },
-    {
-     "type": "open",
-     "date": "2026-01-01",
-     "account": "Income:Salary"
-    },
-    {
-     "type": "transaction",
-     "date": "2026-01-02",
-     "narration": "Fixture",
-     "postings": [
-      {
-       "account": "Assets:Cash",
-       "units": {
-        "number": "-1",
-        "currency": "SGD"
+    [
+     "h0",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Cash"
+     }
+    ],
+    [
+     "h1",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Assets:Brokerage"
+     }
+    ],
+    [
+     "h2",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Coffee"
+     }
+    ],
+    [
+     "h3",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:Food"
+     }
+    ],
+    [
+     "h4",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Expenses:7Eleven"
+     }
+    ],
+    [
+     "h5",
+     {
+      "type": "open",
+      "date": "2026-01-01",
+      "account": "Income:Salary"
+     }
+    ],
+    [
+     "h6",
+     {
+      "type": "transaction",
+      "date": "2026-01-02",
+      "narration": "Fixture",
+      "postings": [
+       {
+        "account": "Assets:Cash",
+        "units": {
+         "number": "-1",
+         "currency": "SGD"
+        }
+       },
+       {
+        "account": "Expenses:Coffee",
+        "units": {
+         "number": "1",
+         "currency": "SGD"
+        }
        }
-      },
-      {
-       "account": "Expenses:Coffee",
-       "units": {
-        "number": "1",
-        "currency": "SGD"
-       }
-      }
-     ]
-    }
+      ]
+     }
+    ]
    ],
-   "entry": {
+   "op": {
     "type": "balance",
     "date": "2026-01-06",
     "account": "Assets:Cash",
@@ -1716,6 +2241,5872 @@
    "core": "invariant",
    "client": "ok",
    "gap": "Balance assertions need every balance, which the client does not keep."
+  },
+  {
+   "name": "a draft with tags, links and metadata",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "create",
+    "entry": {
+     "type": "transaction",
+     "date": "2026-01-05",
+     "flag": "!",
+     "payee": "Blue Bottle",
+     "narration": "Coffee",
+     "tags": [
+      "travel"
+     ],
+     "links": [
+      "trip-2026"
+     ],
+     "meta": {
+      "bank_merchant": "SQ *BLUE BOTTLE",
+      "kind": "purchase",
+      "source": "email"
+     },
+     "postings": [
+      {
+       "account": "Liabilities:Card",
+       "units": {
+        "number": "-4.50",
+        "currency": "SGD"
+       }
+      },
+      {
+       "account": "Expenses:Coffee",
+       "units": {
+        "number": "4.50",
+        "currency": "SGD"
+       }
+      }
+     ]
+    }
+   },
+   "core": "ok",
+   "client": "ok"
+  },
+  {
+   "name": "a link written with a caret",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "create",
+    "entry": {
+     "type": "transaction",
+     "date": "2026-01-05",
+     "flag": "!",
+     "payee": "Blue Bottle",
+     "narration": "Coffee",
+     "links": [
+      "^trip"
+     ],
+     "postings": [
+      {
+       "account": "Liabilities:Card",
+       "units": {
+        "number": "-4.50",
+        "currency": "SGD"
+       }
+      },
+      {
+       "account": "Expenses:Coffee",
+       "units": {
+        "number": "4.50",
+        "currency": "SGD"
+       }
+      }
+     ]
+    }
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "a tag with a space",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "create",
+    "entry": {
+     "type": "transaction",
+     "date": "2026-01-05",
+     "flag": "!",
+     "payee": "Blue Bottle",
+     "narration": "Coffee",
+     "tags": [
+      "two words"
+     ],
+     "postings": [
+      {
+       "account": "Liabilities:Card",
+       "units": {
+        "number": "-4.50",
+        "currency": "SGD"
+       }
+      },
+      {
+       "account": "Expenses:Coffee",
+       "units": {
+        "number": "4.50",
+        "currency": "SGD"
+       }
+      }
+     ]
+    }
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "a confirmed entry with a duplicate hint",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "create",
+    "entry": {
+     "type": "transaction",
+     "date": "2026-01-05",
+     "payee": "Blue Bottle",
+     "narration": "Coffee",
+     "meta": {
+      "possible_duplicate_of": "manual"
+     },
+     "postings": [
+      {
+       "account": "Liabilities:Card",
+       "units": {
+        "number": "-4.50",
+        "currency": "SGD"
+       }
+      },
+      {
+       "account": "Expenses:Coffee",
+       "units": {
+        "number": "4.50",
+        "currency": "SGD"
+       }
+      }
+     ]
+    }
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "a draft with a duplicate hint",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "create",
+    "entry": {
+     "type": "transaction",
+     "date": "2026-01-05",
+     "flag": "!",
+     "payee": "Blue Bottle",
+     "narration": "Coffee",
+     "meta": {
+      "bank_merchant": "SQ *BLUE BOTTLE",
+      "kind": "purchase",
+      "possible_duplicate_of": "manual",
+      "source": "email"
+     },
+     "postings": [
+      {
+       "account": "Liabilities:Card",
+       "units": {
+        "number": "-4.50",
+        "currency": "SGD"
+       }
+      },
+      {
+       "account": "Expenses:Coffee",
+       "units": {
+        "number": "4.50",
+        "currency": "SGD"
+       }
+      }
+     ]
+    }
+   },
+   "core": "ok",
+   "client": "ok"
+  },
+  {
+   "name": "an unknown flag",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "create",
+    "entry": {
+     "type": "transaction",
+     "date": "2026-01-05",
+     "payee": "Blue Bottle",
+     "narration": "Coffee",
+     "postings": [
+      {
+       "account": "Liabilities:Card",
+       "units": {
+        "number": "-4.50",
+        "currency": "SGD"
+       }
+      },
+      {
+       "account": "Expenses:Coffee",
+       "units": {
+        "number": "4.50",
+        "currency": "SGD"
+       }
+      }
+     ],
+     "flag": "?"
+    }
+   },
+   "core": "schema",
+   "client": "schema"
+  },
+  {
+   "name": "a body with both op and type",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "create",
+    "type": "transaction",
+    "entry": {
+     "type": "transaction",
+     "date": "2026-01-05",
+     "payee": "Blue Bottle",
+     "narration": "Coffee",
+     "postings": [
+      {
+       "account": "Liabilities:Card",
+       "units": {
+        "number": "-4.50",
+        "currency": "SGD"
+       }
+      },
+      {
+       "account": "Expenses:Coffee",
+       "units": {
+        "number": "4.50",
+        "currency": "SGD"
+       }
+      }
+     ]
+    }
+   },
+   "core": "schema",
+   "client": "schema"
+  },
+  {
+   "name": "an unknown op",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "rename",
+    "target": "draft"
+   },
+   "core": "schema",
+   "client": "schema"
+  },
+  {
+   "name": "confirming a draft",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "amend",
+    "target": "draft",
+    "entry": {
+     "type": "transaction",
+     "date": "2026-01-05",
+     "payee": "Blue Bottle",
+     "narration": "Coffee",
+     "meta": {
+      "bank_merchant": "SQ *BLUE BOTTLE",
+      "kind": "purchase",
+      "source": "email"
+     },
+     "postings": [
+      {
+       "account": "Liabilities:Card",
+       "units": {
+        "number": "-4.50",
+        "currency": "SGD"
+       }
+      },
+      {
+       "account": "Expenses:Coffee",
+       "units": {
+        "number": "4.50",
+        "currency": "SGD"
+       }
+      }
+     ]
+    }
+   },
+   "core": "ok",
+   "client": "ok"
+  },
+  {
+   "name": "confirming a draft keeps no duplicate hint",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ],
+    [
+     "dup",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "possible_duplicate_of": "manual",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "amend",
+    "target": "dup",
+    "entry": {
+     "type": "transaction",
+     "date": "2026-01-05",
+     "payee": "Blue Bottle",
+     "narration": "Coffee",
+     "meta": {
+      "bank_merchant": "SQ *BLUE BOTTLE",
+      "kind": "purchase",
+      "possible_duplicate_of": "manual",
+      "source": "email"
+     },
+     "postings": [
+      {
+       "account": "Liabilities:Card",
+       "units": {
+        "number": "-4.50",
+        "currency": "SGD"
+       }
+      },
+      {
+       "account": "Expenses:Coffee",
+       "units": {
+        "number": "4.50",
+        "currency": "SGD"
+       }
+      }
+     ]
+    }
+   },
+   "core": "ok",
+   "client": "ok"
+  },
+  {
+   "name": "amending a draft out of balance",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "amend",
+    "target": "draft",
+    "entry": {
+     "type": "transaction",
+     "date": "2026-01-05",
+     "flag": "!",
+     "payee": "Blue Bottle",
+     "narration": "Coffee",
+     "meta": {
+      "bank_merchant": "SQ *BLUE BOTTLE",
+      "kind": "purchase",
+      "source": "email"
+     },
+     "postings": [
+      {
+       "account": "Liabilities:Card",
+       "units": {
+        "number": "-4.50",
+        "currency": "SGD"
+       }
+      },
+      {
+       "account": "Expenses:Coffee",
+       "units": {
+        "number": "4.00",
+        "currency": "SGD"
+       }
+      }
+     ]
+    }
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "amending a confirmed entry",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "amend",
+    "target": "manual",
+    "entry": {
+     "type": "transaction",
+     "date": "2026-01-05",
+     "payee": "Blue Bottle",
+     "narration": "Coffee",
+     "postings": [
+      {
+       "account": "Liabilities:Card",
+       "units": {
+        "number": "-5.00",
+        "currency": "SGD"
+       }
+      },
+      {
+       "account": "Expenses:Coffee",
+       "units": {
+        "number": "5.00",
+        "currency": "SGD"
+       }
+      }
+     ]
+    }
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "amending a missing entry",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "amend",
+    "target": "nowhere",
+    "entry": {
+     "type": "transaction",
+     "date": "2026-01-05",
+     "payee": "Blue Bottle",
+     "narration": "Coffee",
+     "postings": [
+      {
+       "account": "Liabilities:Card",
+       "units": {
+        "number": "-4.50",
+        "currency": "SGD"
+       }
+      },
+      {
+       "account": "Expenses:Coffee",
+       "units": {
+        "number": "4.50",
+        "currency": "SGD"
+       }
+      }
+     ]
+    }
+   },
+   "core": "stale_target",
+   "client": "stale_target"
+  },
+  {
+   "name": "amending a draft with an open",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "amend",
+    "target": "draft",
+    "entry": {
+     "type": "open",
+     "date": "2026-01-01",
+     "account": "Expenses:Tea"
+    }
+   },
+   "core": "schema",
+   "client": "schema"
+  },
+  {
+   "name": "amending a budget",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "amend",
+    "target": "budget",
+    "entry": {
+     "type": "budget",
+     "date": "2026-01-01",
+     "account": "Expenses:Food",
+     "period": "monthly",
+     "amount": {
+      "number": "120",
+      "currency": "SGD"
+     }
+    }
+   },
+   "core": "ok",
+   "client": "ok"
+  },
+  {
+   "name": "amending a budget with a transaction",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "amend",
+    "target": "budget",
+    "entry": {
+     "type": "transaction",
+     "date": "2026-01-05",
+     "flag": "!",
+     "payee": "Blue Bottle",
+     "narration": "Coffee",
+     "postings": [
+      {
+       "account": "Liabilities:Card",
+       "units": {
+        "number": "-4.50",
+        "currency": "SGD"
+       }
+      },
+      {
+       "account": "Expenses:Coffee",
+       "units": {
+        "number": "4.50",
+        "currency": "SGD"
+       }
+      }
+     ]
+    }
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "amending a draft with a budget",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "amend",
+    "target": "draft",
+    "entry": {
+     "type": "budget",
+     "date": "2026-01-01",
+     "account": "Expenses:Food",
+     "period": "monthly",
+     "amount": {
+      "number": "100",
+      "currency": "SGD"
+     }
+    }
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "voiding a draft",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "void",
+    "target": "draft"
+   },
+   "core": "ok",
+   "client": "ok"
+  },
+  {
+   "name": "voiding a budget",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "void",
+    "target": "budget"
+   },
+   "core": "ok",
+   "client": "ok"
+  },
+  {
+   "name": "voiding a confirmed entry",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "void",
+    "target": "manual"
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "voiding twice",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ],
+    [
+     "v",
+     {
+      "op": "void",
+      "target": "draft"
+     }
+    ]
+   ],
+   "op": {
+    "op": "void",
+    "target": "draft"
+   },
+   "core": "merged",
+   "client": "merged"
+  },
+  {
+   "name": "reversing a confirmed entry",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "create",
+    "entry": {
+     "type": "reverse",
+     "date": "2026-01-06",
+     "target": "manual"
+    }
+   },
+   "core": "ok",
+   "client": "ok"
+  },
+  {
+   "name": "reversing a draft",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "create",
+    "entry": {
+     "type": "reverse",
+     "date": "2026-01-06",
+     "target": "draft"
+    }
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "reversing twice",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ],
+    [
+     "rev",
+     {
+      "op": "create",
+      "entry": {
+       "type": "reverse",
+       "date": "2026-01-06",
+       "target": "manual"
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "create",
+    "entry": {
+     "type": "reverse",
+     "date": "2026-01-07",
+     "target": "manual"
+    }
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "merging an email draft into an entry",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "merge",
+    "keep": "manual",
+    "absorb": "draft"
+   },
+   "core": "ok",
+   "client": "ok"
+  },
+  {
+   "name": "merging an entry into an email draft",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "merge",
+    "keep": "draft",
+    "absorb": "manual"
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "merging into a reversed entry",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ],
+    [
+     "rev",
+     {
+      "op": "create",
+      "entry": {
+       "type": "reverse",
+       "date": "2026-01-06",
+       "target": "manual"
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "merge",
+    "keep": "manual",
+    "absorb": "draft"
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "merging into itself",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "merge",
+    "keep": "draft",
+    "absorb": "draft"
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "amending an absorbed draft",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ],
+    [
+     "m1",
+     {
+      "op": "merge",
+      "keep": "manual",
+      "absorb": "draft"
+     }
+    ]
+   ],
+   "op": {
+    "op": "amend",
+    "target": "draft",
+    "entry": {
+     "type": "transaction",
+     "date": "2026-01-05",
+     "flag": "!",
+     "payee": "Blue Bottle",
+     "narration": "Coffee",
+     "meta": {
+      "bank_merchant": "SQ *BLUE BOTTLE",
+      "kind": "purchase",
+      "source": "email"
+     },
+     "postings": [
+      {
+       "account": "Liabilities:Card",
+       "units": {
+        "number": "-4.50",
+        "currency": "SGD"
+       }
+      },
+      {
+       "account": "Expenses:Coffee",
+       "units": {
+        "number": "4.50",
+        "currency": "SGD"
+       }
+      }
+     ]
+    }
+   },
+   "core": "merged",
+   "client": "merged"
+  },
+  {
+   "name": "undoing a merge",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ],
+    [
+     "m1",
+     {
+      "op": "merge",
+      "keep": "manual",
+      "absorb": "draft"
+     }
+    ]
+   ],
+   "op": {
+    "op": "unmerge",
+    "merge_op": "m1"
+   },
+   "core": "ok",
+   "client": "ok"
+  },
+  {
+   "name": "undoing a merge twice",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ],
+    [
+     "m1",
+     {
+      "op": "merge",
+      "keep": "manual",
+      "absorb": "draft"
+     }
+    ],
+    [
+     "u1",
+     {
+      "op": "unmerge",
+      "merge_op": "m1"
+     }
+    ]
+   ],
+   "op": {
+    "op": "unmerge",
+    "merge_op": "m1"
+   },
+   "core": "stale_target",
+   "client": "stale_target"
+  },
+  {
+   "name": "undoing a missing merge",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "unmerge",
+    "merge_op": "nowhere"
+   },
+   "core": "stale_target",
+   "client": "stale_target"
+  },
+  {
+   "name": "a draft that absorbed a hold can be confirmed",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ],
+    [
+     "mine",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-40.00",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "40.00",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "hold",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "auth_hold",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-40.00",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "40.00",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "m-hold",
+     {
+      "op": "merge",
+      "keep": "mine",
+      "absorb": "hold"
+     }
+    ]
+   ],
+   "op": {
+    "op": "amend",
+    "target": "mine",
+    "entry": {
+     "type": "transaction",
+     "date": "2026-01-05",
+     "payee": "Blue Bottle",
+     "narration": "Coffee",
+     "meta": {
+      "bank_merchant": "SQ *BLUE BOTTLE",
+      "kind": "auth_hold",
+      "source": "email"
+     },
+     "postings": [
+      {
+       "account": "Liabilities:Card",
+       "units": {
+        "number": "-40.00",
+        "currency": "SGD"
+       }
+      },
+      {
+       "account": "Expenses:Coffee",
+       "units": {
+        "number": "40.00",
+        "currency": "SGD"
+       }
+      }
+     ]
+    }
+   },
+   "core": "ok",
+   "client": "ok"
+  },
+  {
+   "name": "voiding a draft that absorbed a hold",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ],
+    [
+     "mine",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-40.00",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "40.00",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "hold",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "auth_hold",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-40.00",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "40.00",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "m-hold",
+     {
+      "op": "merge",
+      "keep": "mine",
+      "absorb": "hold"
+     }
+    ]
+   ],
+   "op": {
+    "op": "void",
+    "target": "mine"
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "undoing a hold merge after an edit of keep",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ],
+    [
+     "mine",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-40.00",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "40.00",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "hold",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "auth_hold",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-40.00",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "40.00",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "m-hold",
+     {
+      "op": "merge",
+      "keep": "mine",
+      "absorb": "hold"
+     }
+    ],
+    [
+     "edit",
+     {
+      "op": "amend",
+      "target": "mine",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "auth_hold",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-41.00",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "41.00",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "unmerge",
+    "merge_op": "m-hold"
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "keeping both of a possible duplicate",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ],
+    [
+     "dup",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "possible_duplicate_of": "manual",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "dismiss_duplicate",
+    "target": "dup"
+   },
+   "core": "ok",
+   "client": "ok"
+  },
+  {
+   "name": "keeping both without a duplicate hint",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "dismiss_duplicate",
+    "target": "draft"
+   },
+   "core": "invariant",
+   "client": "invariant"
+  },
+  {
+   "name": "a budget on an account that is not open",
+   "history": [
+    [
+     "open-Assets:Cash",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Assets:Cash"
+      }
+     }
+    ],
+    [
+     "open-Liabilities:Card",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Liabilities:Card"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Coffee",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Coffee"
+      }
+     }
+    ],
+    [
+     "open-Expenses:Food",
+     {
+      "op": "create",
+      "entry": {
+       "type": "open",
+       "date": "2026-01-01",
+       "account": "Expenses:Food"
+      }
+     }
+    ],
+    [
+     "manual",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "draft",
+     {
+      "op": "create",
+      "entry": {
+       "type": "transaction",
+       "date": "2026-01-05",
+       "flag": "!",
+       "payee": "Blue Bottle",
+       "narration": "Coffee",
+       "meta": {
+        "bank_merchant": "SQ *BLUE BOTTLE",
+        "kind": "purchase",
+        "source": "email"
+       },
+       "postings": [
+        {
+         "account": "Liabilities:Card",
+         "units": {
+          "number": "-4.50",
+          "currency": "SGD"
+         }
+        },
+        {
+         "account": "Expenses:Coffee",
+         "units": {
+          "number": "4.50",
+          "currency": "SGD"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    [
+     "budget",
+     {
+      "op": "create",
+      "entry": {
+       "type": "budget",
+       "date": "2026-01-01",
+       "account": "Expenses:Food",
+       "period": "monthly",
+       "amount": {
+        "number": "100",
+        "currency": "SGD"
+       }
+      }
+     }
+    ]
+   ],
+   "op": {
+    "op": "create",
+    "entry": {
+     "type": "budget",
+     "date": "2026-01-01",
+     "account": "Expenses:Tea",
+     "period": "monthly",
+     "amount": {
+      "number": "100",
+      "currency": "SGD"
+     }
+    }
+   },
+   "core": "invariant",
+   "client": "invariant"
   }
  ]
 }

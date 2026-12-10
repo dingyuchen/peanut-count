@@ -100,6 +100,10 @@ export class LedgerState {
       }
       case 'void': {
         const directive = this.editable(op.target, 'target');
+        // A draft hold that absorbed an email is still a draft. Voiding it would drop the
+        // absorbed entry with no way back, so the merge must go first.
+        const keeping = this.mergeKeeping(op.target);
+        if (keeping) invariant(`target ${op.target} is the keep of merge ${keeping}; unmerge first`);
         directive.status = 'voided';
         this.touch(directive, pending);
         effect = { changed: [], statusChanges: [[op.target, 'voided']] };
@@ -339,12 +343,26 @@ export class LedgerState {
     return { changed: [record.keep], statusChanges: [[record.absorb, 'active']] };
   }
 
+  // The latest merge in effect whose keep is `id`.
+  mergeKeeping(id: string): string | null {
+    for (let index = this.mergeOrder.length - 1; index >= 0; index -= 1) {
+      const record = this.mergeRecords.get(this.mergeOrder[index])!;
+      if (!record.undone && record.keep === id) return record.opId;
+    }
+    return null;
+  }
+
+  // Why a merge can no longer be undone exactly, if it cannot (the core's wording).
   private unmergeConflict(record: MergeRecord): string | null {
     const keep = this.entries.get(record.keep);
     const absorb = this.entries.get(record.absorb);
     if (!keep || !absorb) return 'an entry of the merge is missing';
-    if (keep.status !== 'active' || keep.version !== record.keepVersionAfter) {
-      return `keep ${record.keep} changed after the merge (it was reversed or merged again)`;
+    if (keep.status !== 'active') {
+      return `keep ${record.keep} was ${keep.status === 'merged' ? 'absorbed by a later merge' : 'voided'} after the merge; undo that first`;
+    }
+    if (keep.version !== record.keepVersionAfter) {
+      return `keep ${record.keep} changed after the merge: it was amended, reversed or kept in a later merge. `
+        + 'Undo a later merge first; an amend or reversal stays';
     }
     return absorb.status !== 'merged' ? `absorb ${record.absorb} is no longer merged` : null;
   }
