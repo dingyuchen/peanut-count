@@ -186,6 +186,19 @@ to another account offers to erase it first.
 4. Add a transaction. It syncs within seconds; `GET /v1/export.beancount`
    shows it.
 
+`tests/edge.test.ts` runs the same client code against a running Worker
+without the simulator: two devices sign in with emailed links, one works in
+airplane mode and then merges a card alert into an entry, and the other
+undoes the merge. It is skipped unless `PEANUT_EDGE_URL` is set:
+
+```sh
+cd apps/ios
+PEANUT_EDGE_URL=http://127.0.0.1:8787 npm test -- tests/edge.test.ts
+```
+
+It reads the links from `services/edge/.wrangler/tmp/email/` (override with
+`PEANUT_EDGE_MAIL`).
+
 Email ingestion (the inbound address, matching and auto-merge) arrives with
 the M4 and M5 server work. Until then **Settings** says it isn't available,
 and the device ↔ email merge is covered by `tests/sync.test.ts` against a
