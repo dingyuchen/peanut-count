@@ -25,6 +25,15 @@
       "dependsOn": ["build"]
     },
     "@peanut/core-wasm#typecheck": {},
+    "peanut-count-edge#build": {
+      "dependsOn": ["^build"]
+    },
+    "peanut-count-edge#test": {
+      "dependsOn": ["^build"]
+    },
+    "peanut-count-edge#lint": {
+      "dependsOn": ["^build"]
+    },
     "peanut-count-mobile#typecheck": {},
     "peanut-count#build": {
       "env": ["LIBSQLITE3_FLAGS", "SQLITE_MAX_*"]

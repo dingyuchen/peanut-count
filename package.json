@@ -3,7 +3,8 @@
   "private": true,
   "workspaces": [
     "apps/*",
-    "crates/peanut-core-wasm"
+    "crates/peanut-core-wasm",
+    "services/edge"
   ],
   "devEngines": {
     "packageManager": {
