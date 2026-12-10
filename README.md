@@ -9,7 +9,8 @@ the shared history. Beancount text is generated on demand.
 
 | Directory | Component |
 | --- | --- |
-| [services/server](services/server) | Rust CLI, ledger, sync, and MCP server |
+| [services/server](services/server) | Rust CLI, sync, and MCP server |
+| [crates/peanut-core](crates/peanut-core) | Ledger validation, booking, and Beancount export |
 | [apps/ios](apps/ios) | React Native iOS client with PDF statement import |
 | [training/statement-parser](training/statement-parser) | Training and evaluation for statement-row classification |
 
@@ -216,9 +217,9 @@ See the [iOS setup guide](apps/ios/README.md) for the share and import flow.
 ## Verification
 
 ```sh
-cargo test --locked
+cargo test --workspace --locked
 # With upstream bean-check on PATH.
-cargo test --locked --bin peanut-count beancount_accepts_investment_export -- --ignored
+cargo test --locked -p peanut-core beancount_accepts_investment_export -- --ignored
 ```
 
 Run the ignored sqld test directly with Cargo against a disposable empty database.

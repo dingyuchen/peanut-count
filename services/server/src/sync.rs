@@ -4,10 +4,9 @@ use anyhow::{Context, Result, bail, ensure};
 use libsql::{Builder, Connection, params};
 use url::Url;
 
-use crate::{
-    ledger::{Ledger, Record},
-    store::{RemoteEntry, Store},
-};
+use peanut_core::ledger::{Ledger, Record};
+
+use crate::store::{RemoteEntry, Store};
 
 const PAGE_SIZE: i64 = 200;
 const PAGE_BYTES: i64 = 2 * 1024 * 1024;

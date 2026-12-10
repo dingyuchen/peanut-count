@@ -1,5 +1,5 @@
 [workspace]
-members = ["services/server"]
+members = ["services/server", "crates/*"]
 resolver = "3"
 
 [workspace.metadata]

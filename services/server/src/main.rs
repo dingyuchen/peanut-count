@@ -1,11 +1,7 @@
-mod ledger;
 mod mcp;
 mod mobile;
 mod store;
 mod sync;
-
-#[cfg(test)]
-mod ledger_tests;
 
 use std::{
     io::{self, BufWriter, Read, Write},

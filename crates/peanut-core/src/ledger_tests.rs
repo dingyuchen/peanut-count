@@ -1,4 +1,8 @@
-use std::{fs, process::Command};
+use std::{
+    env, fs, process,
+    process::Command,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use serde_json::{Value, json};
 
@@ -302,13 +306,18 @@ fn investment_export_records() -> Vec<Record> {
 fn beancount_accepts_investment_export() {
     let ledger = Ledger::build(investment_export_records()).unwrap();
     ledger.validate_export().unwrap();
-    let directory = tempfile::tempdir().unwrap();
-    let export_path = directory.path().join("investments.beancount");
-    fs::write(&export_path, ledger.export()).unwrap();
-    let result = Command::new("bean-check")
-        .arg(export_path)
-        .output()
-        .expect("run Beancount 3 bean-check");
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let directory = env::temp_dir().join(format!(
+        "peanut-core-beancount-{}-{}",
+        process::id(),
+        timestamp.as_nanos()
+    ));
+    fs::create_dir(&directory).unwrap();
+    let export_path = directory.join("investments.beancount");
+    let result = fs::write(&export_path, ledger.export())
+        .and_then(|()| Command::new("bean-check").arg(&export_path).output());
+    fs::remove_dir_all(directory).unwrap();
+    let result = result.expect("write export and run Beancount 3 bean-check");
     assert!(
         result.status.success(),
         "{}",

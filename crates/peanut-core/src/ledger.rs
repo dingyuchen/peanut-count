@@ -3,11 +3,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use anyhow::{Context, Result, bail, ensure};
 use bigdecimal::BigDecimal as Decimal;
 use chrono::{Datelike, NaiveDate};
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum Booking {
     #[default]
@@ -24,7 +23,7 @@ impl Booking {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Amount {
     pub number: String,
@@ -38,7 +37,7 @@ impl Amount {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Posting {
     pub account: String,
@@ -57,11 +56,10 @@ pub struct Posting {
     pub lot: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Entry {
     Open {
-        #[schemars(with = "String")]
         date: NaiveDate,
         account: String,
         #[serde(default)]
@@ -70,17 +68,14 @@ pub enum Entry {
         booking: Booking,
     },
     Close {
-        #[schemars(with = "String")]
         date: NaiveDate,
         account: String,
     },
     Commodity {
-        #[schemars(with = "String")]
         date: NaiveDate,
         currency: String,
     },
     Transaction {
-        #[schemars(with = "String")]
         date: NaiveDate,
         #[serde(default)]
         payee: Option<String>,
@@ -88,19 +83,16 @@ pub enum Entry {
         postings: Vec<Posting>,
     },
     Balance {
-        #[schemars(with = "String")]
         date: NaiveDate,
         account: String,
         amount: Amount,
     },
     Price {
-        #[schemars(with = "String")]
         date: NaiveDate,
         currency: String,
         amount: Amount,
     },
     Reverse {
-        #[schemars(with = "String")]
         date: NaiveDate,
         target: String,
     },
