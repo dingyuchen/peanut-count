@@ -13,7 +13,7 @@ it('provisions the ledger through the real core on magic-link signup, once per a
   const provisioned = await pull()
   expect(provisioned).toMatchObject({ head: 2, more: false })
   expect(provisioned.ops.map(op => op.body)).toEqual(['Assets:Cash', 'Expenses:Uncategorized'].map(account =>
-    ({ type: 'open', date: '1970-01-01', account, booking: 'STRICT', currencies: [] })))
+    ({ op: 'create', entry: { type: 'open', date: '1970-01-01', account, booking: 'STRICT', currencies: [] } })))
   expect(await runInDurableObject(ledgerFor(first.user_id), (_, ctx) =>
     ctx.storage.sql.exec('SELECT DISTINCT author FROM ledger_ops').toArray())).toEqual([{ author: 'system' }])
 
