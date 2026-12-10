@@ -9,8 +9,28 @@
     "test": {},
     "lint": {},
     "check": {},
+    "peanut-count-mobile#typecheck": {},
+    "peanut-count#build": {
+      "env": ["LIBSQLITE3_FLAGS", "SQLITE_MAX_*"]
+    },
+    "peanut-count#test": {
+      "env": ["LIBSQLITE3_FLAGS", "SQLITE_MAX_*"]
+    },
+    "peanut-count#check": {
+      "env": ["LIBSQLITE3_FLAGS", "SQLITE_MAX_*"]
+    },
+    "peanut-count#lint": {
+      "env": ["LIBSQLITE3_FLAGS", "SQLITE_MAX_*"]
+    },
     "peanut-count-rust#test": {
+      "env": ["LIBSQLITE3_FLAGS", "SQLITE_MAX_*"],
       "passThroughEnv": ["PEANUT_TEST_LIBSQL_URL"]
+    },
+    "peanut-count-rust#check": {
+      "env": ["LIBSQLITE3_FLAGS", "SQLITE_MAX_*"]
+    },
+    "peanut-count-rust#lint": {
+      "env": ["LIBSQLITE3_FLAGS", "SQLITE_MAX_*"]
     }
   }
 }

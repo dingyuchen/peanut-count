@@ -22,7 +22,7 @@ jobs:
           node-version: '26'
           cache: npm
 
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           version: '0.13.13'
 
@@ -37,5 +37,11 @@ jobs:
       - name: Build release binary
         run: npx turbo run build -- --release
 
-      - name: Run tests
-        run: npx turbo run test
+      - name: Run Rust workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Run other workspace tests
+        run: npx turbo run test --filter='!peanut-count-rust' --filter='!peanut-count'
+
+      - name: Typecheck mobile
+        run: npx turbo run typecheck

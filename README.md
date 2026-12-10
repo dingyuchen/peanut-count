@@ -30,16 +30,20 @@ npm run check
 Turborepo discovers the Cargo and uv workspaces through experimental
 integrations. The default build produces the Rust debug binary. Run
 `npm run build -- --release` to build with the same release profile as CI.
-Tests run `cargo test --workspace --locked` and the mobile app's `node --test`
-suite.
-The statement parser is a dependency-free uv member with a `check` task.
+Locally, Turbo can narrow Rust tests to affected crates. CI runs
+`cargo test --workspace --locked` on every build and uses Turbo to run other
+workspace tests, including the mobile app's `node --test` suite.
+The statement parser has no runtime dependencies and uses locked ty for
+`npm run check`.
 Run `uv lock` after changing Python workspace metadata or dependencies.
 Turbo caches the final Rust binary and task logs. Keep native iOS builds
 in the [iOS setup guide](apps/ios/README.md).
 
 ## Build and start a ledger
 
-Build with Rust 1.89 or newer and a C compiler for the bundled SQLite library.
+Build with the pinned Rust toolchain and a C compiler for the bundled SQLite
+library. To use a newer installed stable toolchain for a command, run
+`cargo +stable build --release --locked` or `cargo +stable test --workspace --locked`.
 
 ```sh
 cargo build --release --locked
@@ -217,12 +221,9 @@ cargo test --locked
 cargo test --locked --bin peanut-count beancount_accepts_investment_export -- --ignored
 ```
 
-Run the ignored sqld test against a disposable empty database. Its result
-depends on the live database, so this invocation disables cache reads and
-writes.
+Run the ignored sqld test directly with Cargo against a disposable empty database.
 
 ```sh
 PEANUT_TEST_LIBSQL_URL=http://127.0.0.1:8080 \
-  npm run test -- --filter=peanut-count-rust --cache=local:,remote: -- \
-  --ignored --exact replicas_converge_after_a_conflicting_offline_sale
+  cargo test --locked --test sync_cli -- --ignored
 ```
