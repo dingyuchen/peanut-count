@@ -4,6 +4,7 @@ import type { Applied, Json, Op } from './core'
 import { ledgerCore } from './core-wasm'
 import { schemaV1 } from './ledger-schema'
 import { object, uuid } from './http'
+import { Registry } from './registry'
 
 type Stored = { seq: number; op_id: string; body: string }
 type Rejection = { op_id: string; code: 'schema' | 'invariant' | 'merged' | 'stale_target'; reason: string }
@@ -17,38 +18,37 @@ export class UserLedger extends DurableObject<Bindings> {
     this.sql = ctx.storage.sql
     void ctx.blockConcurrencyWhile(async () => {
       ctx.storage.transactionSync(() => {
-        let pragma = true
-        let user_version
+        // workerd currently rejects PRAGMA user_version with SQLITE_AUTH, so the version is also kept in the
+        // synchronous KV store (same SQLite transaction). Taking the max keeps both paths in step.
+        let pragma: number | null = null
         try {
-          user_version = this.sql.exec('PRAGMA user_version').one().user_version
+          pragma = this.sql.exec<{ user_version: number }>('PRAGMA user_version').one().user_version
         } catch (error) {
-          // workerd restricts PRAGMAs. Its synchronous KV uses the same SQLite transaction.
           if (!(error instanceof Error) || !error.message.includes('SQLITE_AUTH')) throw error
-          pragma = false
-          user_version = ctx.storage.kv.get<number>('user_version') ?? 0
         }
-        if (user_version === 0) {
-          this.sql.exec(schemaV1)
-          if (pragma) this.sql.exec('PRAGMA user_version = 1')
-          else ctx.storage.kv.put('user_version', 1)
-        } else if (user_version !== 1) {
-          throw new Error('Unsupported ledger schema version')
-        }
+        const version = Math.max(pragma ?? 0, ctx.storage.kv.get<number>('user_version') ?? 0)
+        if (version === 0) this.sql.exec(schemaV1)
+        else if (version !== 1) throw new Error('Unsupported ledger schema version')
+        ctx.storage.kv.put('user_version', 1)
+        if (pragma !== null && pragma !== 1) this.sql.exec('PRAGMA user_version = 1')
       })
     })
   }
 
   async init() {
     if (this.ctx.storage.kv.get('owner')) return
-    const owner = this.ctx.id.name
-    if (!owner) throw new Error('A named ledger is required')
-    await this.scheduleBackup()
-    this.ctx.storage.transactionSync(() => {
+    await this.ctx.blockConcurrencyWhile(async () => {
       if (this.ctx.storage.kv.get('owner')) return
-      for (const account of ['Assets:Cash', 'Expenses:Uncategorized']) {
-        this.append('system', { op_id: crypto.randomUUID(), body: { type: 'open', account, date: '1970-01-01' } })
-      }
-      this.ctx.storage.kv.put('owner', owner)
+      const owner = this.ctx.id.name
+      if (!owner || !await new Registry(this.env.REGISTRY).activeUser(owner))
+        throw new Error('An active account is required')
+      await this.scheduleBackup()
+      this.ctx.storage.transactionSync(() => {
+        for (const account of ['Assets:Cash', 'Expenses:Uncategorized']) {
+          this.append('system', { op_id: crypto.randomUUID(), body: { type: 'open', account, date: '1970-01-01' } })
+        }
+        this.ctx.storage.kv.put('owner', owner)
+      })
     })
   }
 
@@ -100,8 +100,8 @@ export class UserLedger extends DurableObject<Bindings> {
 
   async push(deviceId: string, _baseSeq: number, ops: Op[]) {
     // The cursor is advisory. Always validate against committed history, including earlier ops in this batch.
-    if (ops.length) await this.scheduleBackup()
     if (!this.ctx.storage.kv.get('owner')) throw new Error('Uninitialized ledger')
+    if (ops.length) await this.scheduleBackup()
     const accepted = []
     const rejected: Rejection[] = []
     for (const op of ops) {
@@ -131,9 +131,10 @@ export class UserLedger extends DurableObject<Bindings> {
         .toArray().map(row => JSON.stringify({ ...row, body: JSON.parse(row.body) })).join('\n')
       const key = `users/${owner}/${this.head()}`
       const beancount = this.exportBeancount()
+      const gzip = new Response(new Blob([log + '\n']).stream().pipeThrough(new CompressionStream('gzip')))
       await Promise.all([
-        this.env.BACKUPS.put(key + '.ndjson', log + '\n'),
-        this.env.BACKUPS.put(key + '.beancount', beancount),
+        this.env.BACKUPS.put(key + '.ndjson.gz', await gzip.arrayBuffer(), { httpMetadata: { contentType: 'application/x-ndjson' } }),
+        this.env.BACKUPS.put(key + '.beancount', beancount, { httpMetadata: { contentType: 'text/plain; charset=utf-8' } }),
       ])
     })
   }

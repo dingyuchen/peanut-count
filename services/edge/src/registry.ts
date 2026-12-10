@@ -93,11 +93,12 @@ export class Registry {
 
   async createSession(user: string, device: string, refresh: string): Promise<Session> {
     const id = crypto.randomUUID()
-    await this.db.batch([
+    const [, session] = await this.db.batch([
       this.query('INSERT OR IGNORE INTO devices(user_id,id) VALUES(?,?)', user, device),
       this.query(`INSERT INTO sessions(id,user_id,device_id,refresh_hash,expires_at,family_id)
         SELECT ?,id,?,?,?,? FROM users WHERE id=? AND deleting=0`, id, device, await hash(refresh), now() + sessionLifetime, id, user),
-    ]).then(([, session]) => { if (!session.meta.changes) unauthorized() })
+    ])
+    if (!session.meta.changes) unauthorized()
     return { id, user_id: user, device_id: device }
   }
 
