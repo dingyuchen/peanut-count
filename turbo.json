@@ -44,6 +44,9 @@
     "peanut-count-edge#lint": {
       "dependsOn": ["^build"]
     },
+    "peanut-count-mobile#test": {
+      "dependsOn": ["^build"]
+    },
     "peanut-count-mobile#typecheck": {},
     "peanut-count#build": {
       "env": ["LIBSQLITE3_FLAGS", "SQLITE_MAX_*"]

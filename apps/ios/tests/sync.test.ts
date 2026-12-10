@@ -4,7 +4,7 @@ import { transactions } from '../src/db/queries.ts';
 import { HttpError, NetworkError } from '../src/net.ts';
 import { ReplicaFaultError, SyncEngine } from '../src/sync/engine.ts';
 import {
-  amendOp, createOp, dismissDuplicateOp, posting, transaction, unmergeOp, voidOp,
+  amendOp, createOp, dismissDuplicateOp, posting, transaction, unmergeOp, voidOp, type Op,
 } from '../src/ops.ts';
 import { FakeServer } from './support/fake-server.ts';
 import { coffee } from './support/ops.ts';
@@ -182,7 +182,8 @@ test('an annotated body with a duplicate hint replaces the pushed body, and Keep
     const stored = (await phone.log.all()).find((op) => op.opId === manual)!;
     const body = stored.body as { entry: { flag: string; meta: Record<string, string> } };
     assert.equal(body.entry.flag, '!');
-    const emails = server.log.filter((op) => op.author === 'email').map((op) => op.op_id);
+    // Both alerts score the same, so the hint lists them by id (OPS.md "Matcher").
+    const emails = server.log.filter((op) => op.author === 'email').map((op) => op.op_id).sort();
     assert.equal(body.entry.meta.possible_duplicate_of, emails.join(','));
     const row = (await rows(phone)).find((entry) => entry.id === manual)!;
     assert.equal(row.flag, '!');
@@ -406,7 +407,9 @@ test('a committed op this app cannot read stops sync and edits, and the ledger k
     const [local] = (await phone.engine.submit(() => [coffee('2026-11-03', '2.00')])).slice(-1);
     const before = await rows(phone);
     // A newer client wrote an op this one cannot read; a readable op follows it.
+    // (The core cannot read it either, so the email after it skips the matcher.)
     server.log.push({ seq: server.head + 1, op_id: 'from-the-future', author: 'tablet', body: { op: 'teleport' } as never });
+    server.matcher = false;
     server.ingestEmail({ date: '2026-11-02', merchant: 'Later', amount: '7.00' });
     const pushes = server.pushes.length;
 
@@ -554,5 +557,26 @@ test('transient failures retry with capped, jittered backoff, honor Retry-After,
   } finally {
     phone.engine.setTransport(null);
     await phone.close();
+  }
+});
+
+test('an activity undo is pushed exactly as served, key order included', async () => {
+  // The Durable Object recognizes a stale undo by its body (OPS.md "Matcher"), so the app
+  // queues the served body itself (App.tsx onUndoRemote), never a rebuilt or parsed one.
+  const server = new FakeServer();
+  const phone = await connect(server);
+  try {
+    const [, , draft] = await phone.engine.submit(() => [coffee('2026-11-02', '4.50', 'SQ *BLUE BOTTLE', '!')]);
+    await phone.engine.sync();
+    const served = JSON.parse(`{"target":"${draft}","op":"amend","entry":{"type":"transaction","date":"2026-11-02","flag":"!",`
+      + '"payee":"SQ *BLUE BOTTLE","narration":"Coffee","postings":[{"units":{"number":"-4.50","currency":"SGD"},"account":"Assets:Cash"},'
+      + '{"account":"Expenses:Uncategorized","units":{"currency":"SGD","number":"4.50"}}]}}') as Op;
+    const [undo] = await phone.engine.submit(() => [served]);
+    await phone.engine.sync();
+    const pushed = server.pushes.flatMap((request) => request.ops).find((op) => op.op_id === undo);
+    assert.equal(JSON.stringify(pushed?.body), JSON.stringify(served));
+    assert.equal((await phone.log.counts()).pending, 0);
+  } finally {
+    await phone.finish();
   }
 });

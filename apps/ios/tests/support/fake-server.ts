@@ -1,16 +1,18 @@
 // An in-memory server for the sync protocol (CONTRACTS C2 and its amendments) and the
 // auth endpoints the app uses, to test the client without the edge. Ops are checked
 // with the client's own rules plus an optional `reject` hook that stands in for rules
-// only the core enforces. `matcher` emulates PLAN §7 closely enough for the client's
-// scenarios: one candidate auto-merges, several give a duplicate hint.
+// only the core enforces. With `matcher` on, creates go through the real matcher in the
+// core's WASM build, as the ledger Durable Object runs it (OPS.md "Matcher"): an automatic
+// merge is committed right after its create, authored by `system`, and a create that may
+// duplicate another is stored as a hinted draft.
 
 import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { CoreError, createCore } from '@peanut/core-wasm';
 import { LedgerState } from '../../src/ledger/state.ts';
 import { HttpError, NetworkError, type Fetch, type FetchResponse } from '../../src/net.ts';
-import {
-  META, OpError, createOp, entryMeta, isEmailSourced, mergeOp, openEntry, readOp, transaction,
-  type Op, type TransactionEntry,
-} from '../../src/ops.ts';
+import { OpError, createOp, openEntry, readOp, transaction, type Op } from '../../src/ops.ts';
 import type { PullPage, PushRequest, PushResponse, Transport } from '../../src/sync/engine.ts';
 
 export interface Committed {
@@ -20,11 +22,12 @@ export interface Committed {
   body: Op;
 }
 
-const days = (a: string, b: string) => Math.abs(Date.parse(a) - Date.parse(b)) / 86400000;
+const require = createRequire(import.meta.url);
+const core = createCore(new WebAssembly.Module(readFileSync(require.resolve('@peanut/core-wasm/peanut_core.wasm'))));
 
-// The source posting: an email lists it first; a manual entry has one Assets or Liabilities posting.
-function source(entry: TransactionEntry) {
-  return isEmailSourced(entry) ? entry.postings[0] : entry.postings.find((line) => /^(Assets|Liabilities):/.test(line.account));
+interface Applied {
+  body: unknown;
+  alias_changes: { pattern: string; alias: { payee: string; account: string | null } | null }[];
 }
 
 export class FakeServer {
@@ -40,6 +43,7 @@ export class FakeServer {
   readonly pushes: PushRequest[] = [];
   pulls = 0;
   now = Date.now();
+  private readonly aliases = new Map<string, { payee: string; account: string | null }>();
 
   constructor() {
     for (const account of ['Assets:Cash', 'Expenses:Uncategorized']) this.commit('system', randomUUID(), createOp(openEntry(account)));
@@ -105,34 +109,38 @@ export class FakeServer {
     return this.commitWithMatcher('email', randomUUID(), createOp(entry));
   }
 
-  private candidates(entry: TransactionEntry, id: string): string[] {
-    const mine = source(entry);
-    if (!mine) return [];
-    return this.state.directives().filter((directive) => {
-      if (directive.id === id || directive.status !== 'active' || directive.entry.type !== 'transaction') return false;
-      const other = directive.entry;
-      if (isEmailSourced(other) === isEmailSourced(entry)) return false;
-      const theirs = source(other);
-      return theirs?.account === mine.account && theirs.units.currency === mine.units.currency
-        && theirs.units.number === mine.units.number && days(other.date, entry.date) <= 1;
-    }).map((directive) => directive.id);
-  }
-
+  // The Durable Object's commit path: the core runs the matcher on the op and returns it as
+  // stored, plus the automatic merge to commit after it, if any. The client's own rules
+  // then check both, as every pull will.
   private commitWithMatcher(author: string, opId: string, body: unknown): Committed {
-    const op = readOp(body);
-    if (!this.matcher || op.op !== 'create' || op.entry.type !== 'transaction') return this.commit(author, opId, op);
-    const candidates = this.candidates(op.entry, opId);
-    if (candidates.length > 1) {
-      const meta = { ...entryMeta(op.entry), [META.possibleDuplicateOf]: candidates.join(',') };
-      return this.commit(author, opId, createOp({ ...op.entry, flag: '!', meta }));
+    if (!this.matcher) return this.commit(author, opId, body);
+    let result: Applied & { merge?: Applied & { op_id: string } };
+    try {
+      result = core.call('ledger.apply', {
+        ops: this.log.map(({ op_id, body }) => ({ op_id, body })), op: { op_id: opId, body },
+        match: {
+          source: author === 'email' ? 'email' : 'device', settings: { auto_merge: true }, merge_op_id: randomUUID(),
+          merchant_aliases: [...this.aliases].map(([pattern, alias]) => ({ pattern, ...alias })),
+        },
+      });
+    } catch (error) {
+      if (error instanceof CoreError) throw new OpError(error.code as 'invariant', error.message);
+      throw error;
     }
-    const committed = this.commit(author, opId, op);
-    if (candidates.length === 1) {
-      const [other] = candidates;
-      const [keep, absorb] = isEmailSourced(op.entry) ? [other, opId] : [opId, other];
-      this.commit('system', randomUUID(), mergeOp(keep, absorb, true));
+    const committed = this.commit(author, opId, result.body);
+    this.learn(result);
+    if (result.merge) {
+      this.commit('system', result.merge.op_id, result.merge.body);
+      this.learn(result.merge);
     }
     return committed;
+  }
+
+  private learn({ alias_changes }: Applied): void {
+    for (const { pattern, alias } of alias_changes) {
+      if (alias) this.aliases.set(pattern, alias);
+      else this.aliases.delete(pattern);
+    }
   }
 
   transport(deviceId: string): Transport {

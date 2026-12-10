@@ -140,7 +140,9 @@ keep.
   few taps, offline too. Accounts that are not open yet are opened for you.
   Entries waiting for review show a dot; tap one to edit it. A confirmed
   entry is cancelled by reversing it.
-- **Review** collects draft (`!`) entries to confirm, edit or void;
+- **Review** collects draft (`!`) entries to confirm, edit or void
+  (an entry the server merged automatically stays a draft until you confirm
+  it; voiding it after an edit brings the absorbed email back);
   possible duplicates, with **Merge** (the email's details join your entry)
   or **Keep both**; forwarded emails the server could not read, to fill in;
   changes the server rejected, to edit, retry or discard; and copies of one
@@ -149,7 +151,8 @@ keep.
   expense category. A budget covers the category and every account under
   it. Confirmed spending and spending still to review are shown separately.
 - **Activity** lists merges, automatic ones included, each with **Undo**,
-  which queues an `unmerge` and restores both entries exactly.
+  which queues an `unmerge` and restores both entries exactly. The server's
+  own undo bodies are queued exactly as served, so it can refuse a stale one.
 - **Settings** shows the sync status and **Sync now**, the inbound address
   for forwarded bank emails (copy or replace it), the Gmail forwarding
   confirmation code, the bank sender allowlist, card-to-account hints,
@@ -210,9 +213,13 @@ to another account offers to erase it first.
    shows it.
 
 `tests/edge.test.ts` runs the same client code against a running Worker
-without the simulator: two devices sign in with emailed links, one works in
-airplane mode and then merges a card alert into an entry, and the other
-undoes the merge. It is skipped unless `PEANUT_EDGE_URL` is set:
+without the simulator. Two devices sign in with emailed links, and one works
+in airplane mode. When it reconnects, the edge's matcher merges a card alert
+into the matching draft and leaves it a draft. The other device undoes the
+merge from Activity, pushing the served undo byte for byte, and then merges
+the pair itself, which confirms the entry. It is skipped unless
+`PEANUT_EDGE_URL` is set. On a fresh `--persist-to` directory, apply the D1
+migrations first (`npx wrangler d1 migrations apply peanut-registry --local`).
 
 ```sh
 cd apps/ios
@@ -231,12 +238,10 @@ entry is rejected and corrected, the resolution follows it. If the change is
 discarded, the email is back in the inbox. If the server refuses the
 resolution for good, **Review** shows it with **Try again**. A Save tapped
 twice records one entry. Inbox and activity lists longer than 20 pages show
-**Load more**. Email ingestion (matching and auto-merge)
-arrives with the M4 and M5 server work. Until then, the device ↔ email merge
-is covered by `tests/sync.test.ts` against a fake server. Once the server ingests email: forward a card alert for an
-amount you also entered on the iPhone to the inbound address, sync, and the
-alert appears merged under **Activity**; **Undo** splits it back into a
-draft in **Review**.
+**Load more**. To try email matching: forward a card alert for an amount you
+also entered on the iPhone to the inbound address and sync. The alert appears
+merged under **Activity**, and **Undo** splits it back into a draft in
+**Review**.
 
 ## Development
 
@@ -245,5 +250,8 @@ The app is written in TypeScript. `npm run typecheck` checks the types, and
 later): parser, spending and storage, the op log and its checks, budget
 rollups, the shared client-checks fixture, sign-in, and the sync engine
 against a fake edge server (`tests/support/fake-server.ts`), including an
-offline-then-online scenario. The tests run the real queries against
+offline-then-online scenario. The fake server runs the real matcher from the
+core's WASM build (`@peanut/core-wasm`, built by `npm run build` there or by
+turbo), and `tests/edge-bodies.test.ts` checks that the client reads every
+body the edge emits and agrees with the core on the resulting rows. The tests run the real queries against
 `node:sqlite` through test doubles in `tests/support/`.
