@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 41e8c93fd1e16cbef49f71c9c043254ef7047f24730fd5f37cf55488e3959469 # shrinks to actions = [Create { day: 0, draft: false, cents: 1, counter: 0, email: true, hold: true, merchant: 0, tags: 0, hint: None }, Create { day: 0, draft: false, cents: 1, counter: 0, email: false, hold: false, merchant: 0, tags: 0, hint: None }, Create { day: 0, draft: false, cents: 1, counter: 0, email: false, hold: false, merchant: 0, tags: 0, hint: None }, Create { day: 0, draft: true, cents: 1, counter: 0, email: false, hold: false, merchant: 0, tags: 0, hint: None }, Merge { keep: Pick { smart: true, index: 6254225082120959159 }, absorb: Pick { smart: true, index: 8063708502 }, auto: true }, Merge { keep: Pick { smart: true, index: 4350061334888154981 }, absorb: Pick { smart: true, index: 17673843289425386443 }, auto: true }, Unmerge(Pick { smart: true, index: 3723292533148922523 }), Unmerge(Pick { smart: true, index: 3750049314153023417 })]

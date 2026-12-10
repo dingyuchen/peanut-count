@@ -11,7 +11,7 @@ the shared history. Beancount text is generated on demand.
 | --- | --- |
 | [services/server](services/server) | Rust CLI, sync, and MCP server |
 | [services/edge](services/edge) | Cloudflare sync, passkeys, magic links and ledger backups |
-| [crates/peanut-core](crates/peanut-core) | Ledger validation, booking, and Beancount export |
+| [crates/peanut-core](crates/peanut-core) | Ledger validation, booking, the op log ([OPS.md](crates/peanut-core/OPS.md)), and Beancount export |
 | [crates/peanut-core-wasm](crates/peanut-core-wasm) | WASM build and TypeScript loader for the ledger core |
 | [apps/ios](apps/ios) | React Native iOS client: manual entry, PDF statement import, email review and budgets |
 | [training/statement-parser](training/statement-parser) | Training and evaluation for statement-row classification |
@@ -62,7 +62,7 @@ npm run dev
 
 Preserve an existing `.dev.vars` when restarting. The compatibility date for deployment is in `wrangler.jsonc`. The tests run on `@cloudflare/vitest-plugin` with the same compatibility date. From the repository root run `npx turbo run build lint test --filter=peanut-count-edge` to bundle the Worker and exercise the HTTP, D1, SQLite and R2 paths.
 
-**Ledger core.** The Durable Object validates and books every op with `@peanut/core-wasm`. Turbo builds the WASM module before the Worker's build, lint and test tasks. Rebuild it after changing `crates/peanut-core` when running `wrangler dev`. Signing in provisions the ledger, which opens `Assets:Cash` and `Expenses:Uncategorized` as ordinary sync ops authored by `system`. Locally, `wrangler dev` writes magic-link emails to `services/edge/.wrangler/tmp/email/` instead of sending them.
+**Ledger core.** The Durable Object validates and books every op with `@peanut/core-wasm`. Turbo builds the WASM module before the Worker's build, lint and test tasks. Rebuild it after changing `crates/peanut-core` when running `wrangler dev`. Signing in provisions the ledger, which opens `Assets:Cash` and `Expenses:Uncategorized` as ordinary sync ops authored by `system`. Op bodies follow [OPS.md](crates/peanut-core/OPS.md) (ledger format 2): push `{"op": ...}` bodies, or v1 bare entries, which are read as creates. The DO stores and returns the canonical format 2 body, applies status changes to `directives` and keeps `merchant_aliases` in step with the aliases that merges learn. A push is rejected with `invariant` when the ledger could no longer be exported. Locally, `wrangler dev` writes magic-link emails to `services/edge/.wrangler/tmp/email/` instead of sending them.
 
 **Cloud configuration.** Create the D1 database and R2 bucket named in `wrangler.jsonc`, replace the placeholder database ID, configure the app and ingest hostnames, Apple application identifier and a sender on an onboarded Email Sending domain. Set the production signing secret with `npx wrangler secret put JWT_SECRET` and apply `npx wrangler d1 migrations apply REGISTRY --remote` before deploying. Magic links use the `EMAIL` send binding. [Cloudflare Email Sending Workers API](https://developers.cloudflare.com/email-service/api/send-emails/workers-api/)
 
@@ -158,8 +158,16 @@ Additional directives use the same `add` command.
 | `balance` | `account`, `amount` (checked at the start of the date, including descendants) |
 | `price` | `currency`, `amount` (quote for one unit of the commodity) |
 | `reverse` | `target` (original transaction UUID) |
+| `budget` | `account`, `period` (`daily`, `weekly`, `monthly`, `quarterly` or `yearly`), `amount` |
 
-Transactions can also include a `payee`. A reversal uses opposite postings
+Transactions can also include a `payee`, a `flag` (`*`, the default, or `!`
+for a draft), `tags`, `links`, and string `meta` values. Tags and links use
+letters, digits, `-`, `_`, `/` and `.`. Metadata keys start with a lowercase
+letter and have at least two characters. Budgets export as Fava
+`custom "budget"` directives. Only confirmed (`*`) transactions can be
+reversed, each once, and a confirmed transaction cannot carry
+`possible_duplicate_of` metadata. The CLI cannot yet edit or void a `!`
+draft. A reversal uses opposite postings
 and the same lots. Reversing a purchase requires enough units in that lot.
 The supported investment workflow covers long lots acquired at a positive
 cost and sold in the cost currency. Beancount plugins, lot transfers, short
@@ -202,6 +210,11 @@ peanut-count --db server.db sync
 peanut-count --db client.db sync
 peanut-count --db client.db status
 ```
+
+The shared ledger uses format 2, which allows flags, tags, links,
+metadata and budgets. The first format 2 client to sync upgrades a format 1
+ledger in place, and older clients then stop with an unsupported-format
+error, so upgrade every client.
 
 Each sync pulls the shared history and pushes compatible queued entries.
 The remote sequence orders accepted changes and ensures that concurrent
@@ -259,8 +272,8 @@ which `--db mobile-data/<ledger-id>.db` opens with the CLI.
 
 ```sh
 cargo test --workspace --locked
-# With upstream bean-check on PATH.
-cargo test --locked -p peanut-core beancount_accepts_investment_export -- --ignored
+# With upstream bean-check on PATH (uv tool install --python 3.13 beancount==3.2.3).
+cargo test --locked -p peanut-core beancount_accepts -- --ignored
 npx turbo run test --filter=@peanut/core-wasm
 ```
 
