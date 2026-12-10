@@ -58,7 +58,8 @@ it('stores canonical v2 bodies and applies merge, unmerge and void to the materi
   let state = await tables(a)
   expect(state.aliases).toEqual([{ pattern: 'SQ *BLUE BOTTLE', payee: 'Blue Bottle', account: 'Expenses:Coffee' }])
   expect(state.rows[absorb].status).toBe('merged')
-  expect(state.rows[keep]).toMatchObject({ flag: '*', status: 'active', links: '["email-8f3a1c"]' })
+  // An automatic merge leaves the manual draft a draft (OPS.md merge, step 2).
+  expect(state.rows[keep]).toMatchObject({ flag: '!', status: 'active', links: '["email-8f3a1c"]' })
   expect(JSON.parse(state.rows[keep].meta!)).toMatchObject({ auto_merged: 'true', source: 'email' })
   expect(state.summary.merges).toEqual([{ merge_op: merge, keep, absorb, auto: true, undoable: true }])
 
@@ -80,4 +81,42 @@ it('stores canonical v2 bodies and applies merge, unmerge and void to the materi
   expect(last.rejected.map(op => op.code)).toEqual(['merged', 'stale_target', 'stale_target'])
   state = await tables(a)
   expect(state.rows[absorb].status).toBe('voided')
+})
+
+it('voids a hold-absorbing draft only past Undo, and then returns the hold for review', async () => {
+  const a = await login()
+  const [open, keep, hold, merge] = [id(), id(), id(), id()]
+  const holdEntry = { ...email, links: ['email-h0'], meta: { ...email.meta, kind: 'auth_hold' },
+    postings: coffee('55.00', 'Expenses:Uncategorized') }
+  const created = await push(a, [
+    { op_id: open, body: { op: 'create', entry: { type: 'open', date: '2026-01-01', account: 'Expenses:Coffee' } } },
+    { op_id: keep, body: { op: 'create', entry: { ...manual, postings: coffee('50.00', 'Expenses:Coffee') } } },
+    { op_id: hold, body: { op: 'create', entry: holdEntry } },
+    { op_id: merge, body: { op: 'merge', keep, absorb: hold, auto: true } },
+  ])
+  expect(created.rejected).toEqual([])
+  let state = await tables(a)
+  // Absorbing a hold leaves keep a draft hold, and Undo is still possible.
+  expect(state.rows[keep]).toMatchObject({ flag: '!', status: 'active' })
+  expect(state.rows[hold].status).toBe('merged')
+  expect(state.aliases).toHaveLength(1)
+
+  const early = await push(a, [{ op_id: id(), body: { op: 'void', target: keep } }])
+  expect(early.rejected).toEqual([{ op_id: expect.any(String), code: 'invariant', reason: expect.stringContaining('unmerge first') }])
+
+  // Categorizing the draft ends Undo; the void then ends the merge and returns the hold.
+  const voided = id()
+  const result = await push(a, [
+    { op_id: id(), body: { op: 'amend', target: keep, entry: { ...manual, narration: 'Dinner' } } },
+    { op_id: voided, body: { op: 'void', target: keep } },
+    { op_id: id(), body: { op: 'unmerge', merge_op: merge } },
+  ])
+  expect(result.accepted.map(op => op.annotated_body)).toEqual([
+    expect.objectContaining({ op: 'amend', target: keep }), { op: 'void', target: keep }])
+  expect(result.rejected.map(op => op.code)).toEqual(['stale_target'])
+  state = await tables(a)
+  expect(state.rows[keep].status).toBe('voided')
+  expect(state.rows[hold]).toMatchObject({ flag: '!', status: 'active', links: '["email-h0"]' })
+  expect(state.aliases).toEqual([])
+  expect(state.summary.merges).toEqual([])
 })

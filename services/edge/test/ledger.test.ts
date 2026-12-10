@@ -12,7 +12,7 @@ it('migrates an empty ledger, initializes once and serializes concurrent writes'
   const { user_id } = await login()
   const stub = ledgerFor(user_id)
   const ledger = ledgerClient(stub)
-  expect(await runInDurableObject(stub, (_, ctx) => ctx.storage.kv.get('user_version'))).toBe(1)
+  expect(await runInDurableObject(stub, (_, ctx) => ctx.storage.kv.get('user_version'))).toBe(schemaVersion)
   const start = (await ledger.pull(0, 10)).head
   await stub.init()
   const op = { op_id: crypto.randomUUID(), body: { type: 'transaction', date: '2026-01-01', narration: 'Lunch',
@@ -29,7 +29,7 @@ it('migrates an empty ledger, initializes once and serializes concurrent writes'
   expect(latest.customMetadata).toEqual({ head: String(start + 2) })
   const log = await new Response(latest.body.pipeThrough(new DecompressionStream('gzip'))).text()
   expect(log.trim().split('\n').map(line => JSON.parse(line).seq)).toEqual(Array.from({ length: start + 2 }, (_, i) => i + 1))
-  expect({ beancount: await (await env.BACKUPS.get(prefix + 'latest.beancount'))!.text() }).toEqual(await stub.exportBeancount())
+  expect({ beancount: await (await env.BACKUPS.get(prefix + 'exports/latest.beancount'))!.text() }).toEqual(await stub.exportBeancount())
 })
 
 it('re-runs the migration on an already migrated ledger and refuses an unknown schema version', async () => {

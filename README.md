@@ -2,8 +2,7 @@
 
 A double-entry ledger for a small server and its clients. The Rust executable
 bundles SQLite and serves MCP directly. Each device has its own SQLite file and
-can record entries offline. An optional self-hosted libSQL server (sqld) holds
-the shared history. Beancount text is generated on demand.
+can record entries offline. The Cloudflare edge service holds the shared history. Beancount text is generated on demand.
 
 ## Repository layout
 
@@ -62,7 +61,7 @@ npm run dev
 
 Preserve an existing `.dev.vars` when restarting. The compatibility date for deployment is in `wrangler.jsonc`. The tests run on `@cloudflare/vitest-plugin` with the same compatibility date. From the repository root run `npx turbo run build lint test --filter=peanut-count-edge` to bundle the Worker and exercise the HTTP, D1, SQLite and R2 paths.
 
-**Ledger core.** The Durable Object validates and books every op with `@peanut/core-wasm`. Turbo builds the WASM module before the Worker's build, lint and test tasks. Rebuild it after changing `crates/peanut-core` when running `wrangler dev`. Signing in provisions the ledger, which opens `Assets:Cash` and `Expenses:Uncategorized` as ordinary sync ops authored by `system`. Op bodies follow [OPS.md](crates/peanut-core/OPS.md) (ledger format 2): push `{"op": ...}` bodies, or v1 bare entries, which are read as creates. The DO stores and returns the canonical format 2 body, applies status changes to `directives` and keeps `merchant_aliases` in step with the aliases that merges learn. A push is rejected with `invariant` when the ledger could no longer be exported. Locally, `wrangler dev` writes magic-link emails to `services/edge/.wrangler/tmp/email/` instead of sending them.
+**Ledger core.** The Durable Object validates and books every op with `@peanut/core-wasm`. Turbo builds the WASM module before the Worker's build, lint and test tasks. Rebuild it after changing `crates/peanut-core` when running `wrangler dev`. Signing in provisions the ledger, which opens `Assets:Cash` and `Expenses:Uncategorized` as ordinary sync ops authored by `system`. Op bodies follow [OPS.md](crates/peanut-core/OPS.md) (ledger format 2): push `{"op": ...}` bodies, or v1 bare entries, which are read as creates. The DO stores and returns the canonical format 2 body, applies status changes to `directives` and keeps `merchant_aliases` in step with the aliases that merges learn. A push is rejected with `invariant` when the ledger could no longer be exported. Every pushed or emailed create goes through the matcher ([OPS.md](crates/peanut-core/OPS.md) "Matcher"): an unambiguous manual entry and email alert are merged by a `system` op committed right after the create, which the push acknowledgment reports as `auto_merge: {op_id, seq, body}`. An ambiguous match is committed as a draft with `possible_duplicate_of`; a confirmed entry pushed that way comes back as that draft, which the CLI treats as an annotation of its push. An automatic merge never confirms an entry: a draft it keeps stays a draft for review. Locally, `wrangler dev` writes magic-link emails to `services/edge/.wrangler/tmp/email/` instead of sending them.
 
 **Cloud configuration.** Create the D1 database and R2 bucket named in `wrangler.jsonc`, replace the placeholder database ID, configure the app and ingest hostnames, Apple application identifier and a sender on an onboarded Email Sending domain. Set the production signing secret with `npx wrangler secret put JWT_SECRET` and apply `npx wrangler d1 migrations apply REGISTRY --remote` before deploying. Magic links use the `EMAIL` send binding. [Cloudflare Email Sending Workers API](https://developers.cloudflare.com/email-service/api/send-emails/workers-api/)
 
@@ -75,11 +74,50 @@ Preserve an existing `.dev.vars` when restarting. The compatibility date for dep
 | `POST /v1/auth/refresh` | Send `{refresh_token}`. Successful sign-in and refresh return `user_id`, `device_id`, `access_token`, `expires_in` and a new `refresh_token`. Store the replacement before the next refresh. While an account deletion is pending, refresh still works but the token only authorizes `DELETE /v1/me`. |
 | `GET /v1/sync?since=0&limit=500` | Read `ops` ordered by `seq`, plus `head` and `more`. |
 | `POST /v1/sync` | Send `{device_id, base_seq, ops: [{op_id, body}]}`: at most 500 ops and 2 MiB, otherwise 413 `too_large`. Inspect each accepted or rejected result and pull the gap. Besides the PLAN §5 codes, a rejection can carry `internal` when the ledger core failed on that op; the other ops in the push are still processed. |
-| `GET /v1/export.beancount` | Download the current ledger as Beancount text. A ledger that cannot be exported (for example, an amount beyond Beancount's decimal precision) returns 422 with the core's error code. |
-| `GET /v1/me`, `POST /v1/me/inbound/rotate` | Read or rotate the account's inbound address. Incoming mail handling belongs to M4. |
-| `DELETE /v1/me` | Delete the account's R2 snapshots, DO storage and registry rows. If a step fails, the request can be retried, and a cron trigger (every 30 minutes) finishes any pending deletion. |
+| `GET /v1/export.beancount` | Download the current ledger as UTF-8 text with a UTC-dated attachment filename. Send the returned `ETag` in `If-None-Match` to receive 304 when the rendered bytes are unchanged. A ledger that cannot be exported returns 422 with the core's error code. |
+| `GET /v1/me`, `POST /v1/me/inbound/rotate` | Read or rotate the account's inbound address. |
+| `GET /v1/inbox?limit=50` | List open notices and Gmail forwarding confirmations as `{emails, gmail_confirmations, next_cursor}`. Pass `next_cursor` as `cursor` for the next page. The limit can be at most 200. |
+| `POST /v1/inbox/<fp>/resolve` | Send `{op_id}` with optional corrected `date`, `amount`, `currency`, `merchant`, `account` and `category`. Push the manual entry first. An unknown op returns 409 `stale_target`. |
+| `POST /v1/inbox/<fp>/dismiss` | Clear the notice or Gmail confirmation from the inbox. |
+| `POST /v1/inbox/<fp>/reparse` | Reparse retained MIME with current settings and return `{status}`. A missing or expired copy returns 404. Sender trust is not re-checked: DKIM and the sender allowlist were checked when the email arrived. Mail that arrived without the signature coverage or recipient needed to book stays in review. |
+| `GET /v1/settings`, `PATCH /v1/settings` | Read `{auto_merge, allowed_senders, account_hints, category_rules}`. Send `{auto_merge}` to turn automatic merges on or off. It defaults to true. When off, a match the matcher would merge is committed as a draft with `possible_duplicate_of` instead. |
+| `PUT /v1/settings/allowed_senders` | Replace `{allowed_senders}` and return the stored list. Use exact bank sender domains. Public mailbox provider domains are rejected. |
+| `PUT /v1/settings/account_hints` | Replace `{account_hints}` and return the stored list. Each row has `{bank, card_last4, account}`. An empty `card_last4` gives a bank-wide fallback. |
+| `PUT /v1/settings/category_rules` | Replace `{category_rules}` and return the stored list. Each row has `{id, priority, match, account}`. Higher priorities win, with rule ID breaking ties. `match` is a case-insensitive merchant substring. |
+| `GET /v1/activity?limit=50` | List automatic merges and categorizations, newest first, as `{items: [{id, kind, summary, created_at, undo?}], next_cursor, unmerge_stats}`. `kind` is `auto_merge` or `auto_categorize`. `undo` is the op body to push to undo the action: an `unmerge`, or an `amend` that puts an email draft back on `Expenses:Uncategorized`. It is left out once undoing would no longer restore the entry exactly, and the ledger refuses a stale `amend` undo with `stale_target`, so each undo works once and never erases a later edit. Clients must push `undo` exactly as served (key order aside); a rebuilt body is an ordinary op without that protection. `unmerge_stats` counts automatic merges and (automatic) unmerges per email template and bank merchant. Pass `next_cursor` as `cursor` for the next page. The limit can be at most 200. |
+| `DELETE /v1/me` | Delete the account's R2 snapshots and archived emails, DO storage and registry rows. If a step fails, the request can be retried, and a cron trigger (every 30 minutes) finishes any pending deletion. |
 
-Use `Authorization: Bearer <access_token>` for sync, export and account endpoints. Access tokens last 15 minutes. Replaying a rotated refresh token revokes that login's session family. The exception is a retry within 60 seconds whose replacement token was never used, as when a response is lost: it receives a fresh replacement, and the unused one is revoked. Request bodies other than sync pushes are capped at 64 KiB. The DO schedules a backup ten minutes after the first write since its last one. It writes the gzipped op-log to `users/<user_id>/latest.ndjson.gz` and `users/<user_id>/daily/<UTC date>.ndjson.gz`, and the Beancount export to the matching `.beancount` keys. It keeps 30 daily snapshots. The op-log is written even when the export fails.
+Use `Authorization: Bearer <access_token>` for sync, export and account endpoints. Access tokens last 15 minutes. Replaying a rotated refresh token revokes that login's session family. The exception is a retry within 60 seconds whose replacement token was never used, as when a response is lost: it receives a fresh replacement, and the unused one is revoked. Request bodies other than sync pushes are capped at 64 KiB.
+
+The ledger schedules a backup ten minutes after the first write since its last backup. The same 30-minute cron that retries deletions walks active D1 users in pages of 100, with up to five ledger calls at a time. Each invocation processes up to four pages and starts no new page after 15 seconds. It saves the cursor after each page, runs lazy migrations as objects start, and schedules an alarm for initialized ledgers that still need an export for the UTC day. The maximum scan rate is 19,200 users per day, and slow runs may cover fewer. Larger registries can take more than a day to scan. Failed ledger calls are logged and retried when the scan reaches them again. Deletions are retried least recently attempted first, with untried accounts first. Worker error logs report how many accounts have been pending for more than one day.
+
+| Files under `users/<user_id>/` | Latest | Daily |
+| --- | --- | --- |
+| Gzipped op-log | `latest.ndjson.gz` | `daily/<UTC date>.ndjson.gz` |
+| Beancount | `exports/latest.beancount` | `exports/daily/<UTC date>.beancount` |
+
+The alarm retains daily files from the **last 30 calendar days**, including today in UTC, and preserves the newest dated Beancount export beyond that window. Both formats store the ledger sequence in R2's `head` custom metadata. If Beancount rendering fails, the latest and current-day Beancount files are cleared before the new op-log is written. When rendering succeeds, the alarm overwrites the existing files and clears a stale Beancount file if its op-log advances and publication fails. Existing Beancount files from before the `exports/` layout age out with the original daily snapshots.
+
+### Optional GitHub mirror design
+
+A future opt-in mirror would store a GitHub repository URL, branch and path per account. It would encrypt the per-repository deploy token with AES-GCM using a Worker secret, a fresh nonce and the user ID as authenticated data. A fine-grained GitHub token with Contents write access to the selected private repository would serve as the deploy token.
+
+After a successful R2 export, a retryable job would read the latest export and use the GitHub Contents API at `api.github.com` to fetch and update the configured path. It would compare file bytes to avoid duplicate commits and supply the current blob SHA on updates so a concurrent edit fails safely. Failures would be logged without file contents or credentials and retried independently of the backup alarm. Disabling the mirror or deleting the account would remove its stored credentials. The mirrored file and its commit history would remain under the repository owner's control. M7 ships the R2 backup and HTTP download. The mirror is a design for a later release.
+
+### Incoming email
+
+Set up Cloudflare as the receiving MX for `INGEST_DOMAIN` and route incoming addresses on that domain to the Worker. Each message is limited to 512 KiB. The Worker accepts manual forwards from a verified account address, auto-forwarded bank alerts from an allowlisted sender domain, and Gmail forwarding confirmations. It reads the header block once, and DKIM and the MIME parser both use that reading. A message whose header block parsers could split differently is rejected: a header block over 64 KiB, a field name with whitespace, a line that is neither a field nor a fold, or a second From, To, Subject, Date, Message-ID, Content-Type or similar field. Each message needs a DKIM signature that the Worker verifies over the raw message. The signature must cover the From field, and its signing domain (`d=`) must share the From address's registrable domain under the Public Suffix List (ICANN and private rules, via a pinned `tldts`). The Worker fetches DKIM keys from `cloudflare-dns.com` over DNS-over-HTTPS. It checks each answer against its question, follows CNAME chains, and caches for the shortest TTL in the chain. Missing keys are cached for the SOA minimum, at most five minutes. If a lookup fails, the handler throws, so Cloudflare returns a temporary SMTP error and the sender retries. `Authentication-Results` headers, including the one Cloudflare adds, are logged, never trusted. Accepted mail creates an entry only when one aligned signature also signs Subject, Content-Type and Content-Transfer-Encoding. "Signs" means that the signature covers the field or, when the field is absent, lists it in `h=`, which signs its absence. A top-level Content-Transfer-Encoding may stay unsigned under a signed `multipart/*` Content-Type with a usable boundary, because each part's encoding is inside the signed body. Date must be signed too unless a signed Message-ID keys deduplication. An unsigned Message-ID or Date is withheld from the parser. For a bank alert, the same signature must also cover a To or Cc that names one of the user's verified addresses. Gmail addresses match regardless of dots, a `+tag` or `googlemail.com`. Add the address your bank sends alerts to as a verified address. Other accepted mail waits in the inbox for review (`dkim_coverage` or `unverified_recipient`), and reparsing keeps it there. Reparsing also holds mail that an earlier version of these rules admitted (`legacy_intake`). Per token and hour, the Worker tempfails deliveries past 3,000 attempts or 100 uncached key lookups. Rejected mail has its own budget. The ledger counts each distinct authenticated message once. The first 200 per token and hour enter normal parsing, and the rest go to the inbox for review. Authenticated mail is never bounced: past a ceiling of 1,000 an hour it is still listed for review, but its encrypted raw copy is not kept, so it cannot be reparsed. A verified sender can forward a single attached email. The parser ignores other attachments. [Cloudflare Email Routing Workers API](https://developers.cloudflare.com/email-service/api/route-emails/email-handler/)
+
+**Known limitations of email intake, pending real bank samples.** These cases fail closed into review, never into a ledger entry:
+- Signers that leave To unsigned send every alert to review as `unverified_recipient`. Microsoft 365's commonly observed default `h=` (From, Date, Subject, Message-ID, Content-Type, MIME-Version) is one.
+- Signers that sign neither Date nor Message-ID, such as SendGrid's commonly observed `h=`, send alerts to review as `dkim_coverage`.
+- So do signers that leave Content-Transfer-Encoding unsigned on a single-part alert.
+
+Capture real alerts from the target banks before launch and adjust the rules from them.
+
+Account hints identify an open source account. The core checks category rules, merchant aliases and confirmed payee history before falling back to `Expenses:Uncategorized`. Successful entries sync as drafts. The matcher may merge one into the matching manual entry, or settle a hold with it; the result stays a draft unless the manual entry was already confirmed. Unparsed notices and ledger-rule failures appear in the inbox. Only the synthetic Example Bank format is bundled. [Issuer template checklist](crates/peanut-core/templates/README.md)
+
+To opt into temporary raw MIME storage, set the `RAW_EMAIL_KEY` Worker secret to an unpadded base64url encoding of 32 random bytes. The Worker stores AES-GCM ciphertext with a key ID under `users/<user_id>/emails/`. During key rotation, move previous keys to `RAW_EMAIL_PREVIOUS_KEYS` as a JSON array of base64url strings and retain them until their objects expire. The ledger alarm deletes raw MIME after 14 days and runs backups on the same alarm. An earlier backup runs first and reschedules any remaining expiry. Leave `RAW_EMAIL_KEY` unset to disable new raw storage.
 
 ## Build and start a ledger
 
@@ -163,12 +201,14 @@ Additional directives use the same `add` command.
 Transactions can also include a `payee`, a `flag` (`*`, the default, or `!`
 for a draft), `tags`, `links`, and string `meta` values. Tags and links use
 letters, digits, `-`, `_`, `/` and `.`. Metadata keys start with a lowercase
-letter and have at least two characters. Budgets export as Fava
-`custom "budget"` directives. Only confirmed (`*`) transactions can be
+letter and have at least two characters. Budgets export as native Fava
+`custom "budget"` directives with an `operating_currency` option for each
+budget currency. Fava reads budgets through its built-in parser. Only confirmed (`*`) transactions can be
 reversed, each once, and a confirmed transaction cannot carry
-`possible_duplicate_of` metadata. The CLI cannot yet edit or void a `!`
-draft. A reversal uses opposite postings
-and the same lots. Reversing a purchase requires enough units in that lot.
+`possible_duplicate_of` metadata. To replace a draft transaction or budget,
+run `peanut-count amend UUID < replacement.json` with the complete replacement
+directive. Use `peanut-count void UUID` to remove a draft or budget from the
+active ledger. A reversal uses opposite postings and the same lots. Reversing a purchase requires enough units in that lot.
 The supported investment workflow covers long lots acquired at a positive
 cost and sold in the cost currency. Beancount plugins, lot transfers, short
 selling with cost basis, and BQL are outside this release.
@@ -176,6 +216,7 @@ selling with cost basis, and BQL are outside this release.
 ```sh
 peanut-count export > ledger.beancount
 bean-check ledger.beancount
+fava ledger.beancount
 ```
 
 The exporter includes booked costs and lot labels, and checks that the data
@@ -184,47 +225,56 @@ local entries. Export stops when unresolved sync conflicts would leave entries
 out. The SQLite file remains the ledger, and `bean-check` is optional
 verification of the exported file.
 
-## Sync through self-hosted libSQL
+## Syncing with the edge service
 
-Use a dedicated sqld database. The following runs a local instance with
-persistent storage and exposes it only on the host loopback interface.
-
-```sh
-docker run --rm --name peanut-libsql \
-  -p 127.0.0.1:8080:8080 \
-  -v peanut-libsql:/var/lib/sqld \
-  --entrypoint /bin/sqld ghcr.io/tursodatabase/libsql-server:latest \
-  --http-listen-addr 0.0.0.0:8080 --db-path /var/lib/sqld/ledger.db
-```
-
-Use the `:latest-arm` tag for ARM64. For remote access, forward the
-loopback port over SSH or place sqld behind authenticated HTTPS. Use sqld's
-JWT authentication when network clients connect directly, and set
-`PEANUT_LIBSQL_TOKEN` on those clients. Every sync client with database
-write access is trusted to follow the ledger protocol. See the
-[libSQL self-hosting guide](https://github.com/tursodatabase/libsql/blob/main/docs/USER_GUIDE.md).
+Set `PEANUT_SYNC_URL` to the HTTPS origin of your edge service, or pass the
+origin as `--url`. For local development you can use a loopback HTTP origin.
 
 ```sh
-export PEANUT_LIBSQL_URL=http://127.0.0.1:8080
-peanut-count --db server.db sync
+export PEANUT_SYNC_URL=https://ledger.example.com
+peanut-count --db client.db init
+peanut-count --db client.db login --email you@example.com
 peanut-count --db client.db sync
 peanut-count --db client.db status
 ```
 
-The shared ledger uses format 2, which allows flags, tags, links,
-metadata and budgets. The first format 2 client to sync upgrades a format 1
-ledger in place, and older clients then stop with an unsupported-format
-error, so upgrade every client.
+Keep the login command open and paste the link from your email into its prompt.
+That command holds the verifier needed to redeem the link. For a local Worker,
+take the link from the email Wrangler writes under `services/edge/.wrangler/tmp/email/`.
+On Unix the CLI writes the session to `client.db.sync.json` with permissions
+`0600`. It rotates the refresh token automatically when the access token is
+rejected. If refresh returns 401, run `login` again with the same account.
+For CI, sign in with a test device and read `session.access_token` from its
+`client.db.sync.json`. Pass the value as `PEANUT_SYNC_TOKEN` or `sync --token`.
+These access tokens expire after 15 minutes. Token overrides use the supplied
+token for that run and require a fresh value after expiration.
 
-Each sync pulls the shared history and pushes compatible queued entries.
-The remote sequence orders accepted changes and ensures that concurrent
-authors validate against the same history they extend. For example, if
-two clients consume the same investment lot offline, the later conflicting
-sale stays pending on its originating device. Inspect it with `status`.
-Use `discard-pending UUID` to withdraw that draft and record a corrected
-entry. Correct a confirmed transaction with a reversal. Schedule the same
-`sync` command on the server to keep its MCP ledger current. Back up the
-sqld ledger and any local databases containing unsynced work.
+To download the edge's current ledger without syncing local changes, run
+`peanut-count --db client.db export --remote > ledger.beancount`. This reads
+the origin and session saved by `login` for that database and uses the same
+refresh flow as `sync`. The download includes the directives committed at the edge.
+
+Sync a fresh database before adding entries that use the edge's default
+accounts, `Assets:Cash` and `Expenses:Uncategorized`. Each sync pulls from its
+saved cursor, submits queued operations and pulls again. If two devices submit
+incompatible changes, the rejected operation stays in `status` with its
+code and reason. `sync` exits unsuccessfully while conflicts remain. Use
+`retry-pending UUID` to move the same operation to the end of the queue after a
+temporary failure or after fixing a dependency. Use `discard-pending UUID` to
+withdraw a rejected operation and record a corrected one. If the edge already has a different
+operation with the same ID, the replacement needs a new ID. Correct a
+confirmed transaction with a reversal.
+
+An existing CLI database upgrades on first open. Its saved entries and their
+IDs become local operations eligible to upload, and its edge cursor starts at
+zero. Back up the local database and sync a device that holds the full history
+you want to migrate. If you followed the offline example above, the old ledger
+already opened `Assets:Cash` and the edge rejects that opening as a duplicate.
+The conflict blocks `export` and new `mobile-serve` statement imports for that
+database. Check `status` and verify that the edge account's date, currencies
+and booking policy suit your transactions before using `discard-pending UUID`
+on the old opening. Discarding it keeps the edge's provisioned account settings,
+including its currencies and booking policy.
 
 ## MCP server
 
@@ -266,7 +316,8 @@ peanut-count mobile-serve --data ./mobile-data
 
 Expose the loopback listener at port 8766 behind an HTTPS reverse proxy, with
 login and signup rate limits. Each account has an isolated SQLite ledger,
-which `--db mobile-data/<ledger-id>.db` opens with the CLI.
+which `--db mobile-data/<ledger-id>.db` opens with the CLI to report on it,
+export it, or sync it with the edge service.
 
 ## Verification
 
@@ -274,6 +325,8 @@ which `--db mobile-data/<ledger-id>.db` opens with the CLI.
 cargo test --workspace --locked
 # With upstream bean-check on PATH (uv tool install --python 3.13 beancount==3.2.3).
 cargo test --locked -p peanut-core beancount_accepts -- --ignored
+# The smoke script uses uv to install its pinned Beancount and Fava dependencies.
+cargo test --locked -p peanut-core fava_accepts -- --ignored
 npx turbo run test --filter=@peanut/core-wasm
 ```
 
@@ -281,9 +334,9 @@ Build just the WASM module with `npm run build -w @peanut/core-wasm`. The
 package exports the TypeScript loader as `@peanut/core-wasm` and the compiled
 module as `@peanut/core-wasm/peanut_core.wasm`.
 
-Run the ignored sqld test directly with Cargo against a disposable empty database.
+Run the CLI integration test with the edge workspace tests. This builds the
+Rust CLI and starts Wrangler locally on an available port.
 
 ```sh
-PEANUT_TEST_LIBSQL_URL=http://127.0.0.1:8080 \
-  cargo test --locked --test sync_cli -- --ignored
+PEANUT_TEST_EDGE_CLI=1 npx turbo run test --filter=peanut-count-edge
 ```

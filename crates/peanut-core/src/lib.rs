@@ -1,4 +1,6 @@
+pub mod email;
 pub mod ledger;
+pub mod matcher;
 pub mod ops;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -9,6 +11,8 @@ pub const FORMAT: u32 = 2;
 
 #[cfg(test)]
 mod ledger_tests;
+#[cfg(test)]
+mod matcher_tests;
 #[cfg(test)]
 mod ops_proptest;
 #[cfg(test)]

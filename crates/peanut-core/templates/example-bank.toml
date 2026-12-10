@@ -1,0 +1,13 @@
+# Synthetic fixtures only. No real financial institution uses this format.
+bank = "example-bank"
+version = 1
+sender_domains = ["example-bank.test"]
+subject_regex = '^Example Bank (card|transfer) alert$'
+date_formats = ["%Y-%m-%d", "%d/%m/%Y"]
+
+[amount]
+decimal_separator = "."
+grouping_separator = ","
+
+[[patterns]]
+body_regex = '\AKind: (?P<kind>purchase|refund|transfer|auth_hold|reversal)\nDate: (?P<date>[^\n]+)\nMerchant: (?P<merchant>[^\n]+)\nAmount: (?P<currency>[A-Z]{3}) (?P<amount>[^\n]+)(?:\nCard: \*\*\*\*(?P<card_last4>[0-9]{4}))?\z'

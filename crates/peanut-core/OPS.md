@@ -15,9 +15,8 @@ and the CLI. The Rust types are in [src/ops.rs](src/ops.rs) and
 
 ## Format versions
 
-`peanut_core::FORMAT` and the WASM `version` function report `2`. The CLI's libSQL
-`peanut_ledger.format` is `2`. A format 2 client upgrades a format 1 libSQL ledger in
-place, and format 1 clients then stop with an "unsupported remote ledger format" error.
+`peanut_core::FORMAT` and the WASM `version` function report `2`. The CLI and edge
+write format 2 bodies and can still replay format 1 bodies.
 
 | Format | Body |
 | --- | --- |
@@ -106,7 +105,7 @@ transaction that is not a reversal and has not been reversed. Drafts are voided 
 amended, not reversed. A confirmed (`*`) transaction cannot carry
 `possible_duplicate_of`: creating one fails with `invariant`. Both rules are ledger
 rules too, so every path that builds a ledger applies them, including the CLI and
-libSQL store. The canonical body holds the booked entry: sales name their lots.
+edge. The canonical body holds the booked entry: sales name their lots.
 
 ### `amend`
 
@@ -133,8 +132,27 @@ drafts only.
 ```
 
 Marks a draft (`!`) transaction or a budget `voided`. Voided directives stay in the
-log but leave balances, budgets, reports and export. A draft that is the `keep` of a
-merge in effect (a draft hold that absorbed an email) cannot be voided: unmerge first.
+log but leave balances, budgets, reports and export.
+
+A draft can be the `keep` of a merge in effect: a merge that absorbed a hold leaves
+`keep` a draft (see `merge` step 2).
+
+- **Undo still possible:** while the latest merge keeping the target can still be
+  undone, `void` fails with `invariant` ("unmerge first"). Undo is the way back.
+- **Past Undo:** once that merge can no longer be undone (`keep` was amended), `void`
+  ends every merge in effect that keeps the target:
+  - each absorbed entry returns to `active` exactly as it was before its merge, so the
+    email reappears for review;
+  - the aliases those merges learned are forgotten;
+  - the ended merges leave `merges`, and unmerging one gives `stale_target`.
+
+`status_changes` lists the target `voided` first, then each absorbed entry `active`,
+in merge order. This extends PLAN §4.2, which does not say how `void` affects merges.
+
+Example: `keep` absorbed the hold `h` (merge `m1`) and was then amended. The void
+`{"op": "void", "target": "keep"}` returns
+`"status_changes": [{"id": "keep", "status": "voided"}, {"id": "h", "status": "active"}]`
+and `"alias_changes": [{"pattern": "SQ *BLUE BOTTLE", "alias": null}]`.
 
 ### `merge`
 
@@ -151,10 +169,14 @@ zero, so it fails with `invariant`. `auto` defaults to
 merges. Effects:
 
 1. `absorb` becomes `merged` and leaves the ledger like a voided entry.
-2. `keep` becomes confirmed (`*`), unless `absorb` is a hold
-   (`absorb.meta.kind = "auth_hold"`). Then `keep`'s flag is unchanged and step 3
+2. `keep` becomes confirmed (`*`), unless the merge is automatic or `absorb` is a hold.
+   Only the user confirms an entry: with `auto: true`, `keep`'s flag is unchanged, so a
+   draft `keep` (a manual draft or an email hold) stays a draft, with the absorbed
+   details, for the user to review. When `absorb` is a hold
+   (`absorb.meta.kind = "auth_hold"`), `keep`'s flag is unchanged and step 3
    gives it `kind: auth_hold`: a draft `keep` becomes a draft hold, which the settled
-   alert later merges into (step 5) and confirms. A `*` `keep` becomes a confirmed
+   alert later merges into (step 5). A user's merge of the settled alert confirms it.
+   A `*` `keep` becomes a confirmed
    hold, whose amount is final. A draft hold is email-sourced, so a later merge may
    absorb it too. Such chained merges unwind latest first, like stacked ones.
 3. `keep.meta` loses `possible_duplicate_of`, then takes every key of `absorb.meta`
@@ -173,6 +195,13 @@ merges. Effects:
    the merge learns the alias `bank_merchant → { payee, account }`. `account` is
    `keep`'s single posting account other than `absorb`'s first posting account (the
    email's source account), or `null` when there is no single such account.
+   Automatic merges learn aliases too. Such an alias is provisional: it lasts while the
+   merge is in effect, an `unmerge` forgets it (restoring any alias it shadowed), and it
+   becomes permanent once the user confirms or edits `keep`, which ends the merge's
+   undo, or simply leaves the merge in place. Because an automatic merge never confirms
+   `keep` (step 2) and a hold settles automatically only when the bank texts match
+   directly (see "Matcher"), a provisional alias can never confirm an entry or join
+   two different merchants on its own.
 
 Example. Before the merge, `manual-1` (a manual draft with a matcher hint) and
 `email-1` are created by:
@@ -216,14 +245,18 @@ Unmerge is rejected with `invariant` if `keep` changed after the merge:
 - `keep` was amended or reversed. That is permanent: the merge can no longer be undone.
 
 Only a merge that leaves `keep` a draft, one that absorbed a hold, allows an amend of
-`keep` at all. Such a `keep` cannot be voided while the merge is in effect (`void`
-fails with `invariant`, "unmerge first"), so the absorbed email never disappears with
-it. Ledger validation still applies. For example, a balance assertion that depends on
-a settled amount can block undoing a hold→settled merge.
+`keep` at all. While Undo is possible, such a `keep` cannot be voided ("unmerge
+first"). After an amend, voiding it ends the merge and returns the absorbed email to
+`active` (see `void`), so the email never disappears with it. Ledger validation still
+applies. For example, a balance assertion that depends on a settled amount can block
+undoing a hold→settled merge.
 
-**For clients (M6):** after a hold-absorb merge, `undoable` turns false on any edit of
-`keep`. Offer Undo before the edit, for example when the user opens the draft to
-categorize it.
+**For clients (M6):**
+
+- After a hold-absorb merge, `undoable` turns false on any edit of `keep`. Offer Undo
+  before the edit, for example when the user opens the draft to categorize it.
+- Deleting such a draft is a `void`. Past Undo it brings the absorbed email back to the
+  review inbox as its own draft, and the merge's Undo disappears from `merges`.
 
 ### `dismiss_duplicate`
 
@@ -248,18 +281,21 @@ last on the resulting ledger and fail with `invariant`.
 | voided or merged | `merged` | `merged` | `merged` | `merged` | `merged` |
 | `*` transaction | `invariant` | `invariant` | ok | `invariant` | ok |
 | `*` transaction that was reversed | `invariant` | `invariant` | `invariant` | `invariant` | `invariant` |
-| `!` transaction | ok, except `void` of the `keep` of a merge in effect: `invariant` | ok with `possible_duplicate_of`, else `invariant` | ok | ok if `meta.source = "email"`, else `invariant` | `invariant` |
+| `!` transaction | ok, except `void` of the `keep` of a merge that can still be undone: `invariant` | ok with `possible_duplicate_of`, else `invariant` | ok | ok if `meta.source = "email"`, else `invariant` | `invariant` |
 | budget | ok (`amend` with a budget) | `invariant` | `invariant` | `invariant` | `invariant` |
 | other directive (open, close, balance, price, reversal, ...) | `invariant` | `invariant` | `invariant` | `invariant` | `invariant` |
 
-This table extends PLAN §4.2 in two places: budgets accept `amend` and `void`, and a
-reversed transaction cannot be the `keep` of a merge.
+This table extends PLAN §4.2 in three places:
+
+- budgets accept `amend` and `void`;
+- a reversed transaction cannot be the `keep` of a merge;
+- `void` of a draft `keep` waits for Undo to lapse, then ends its merges.
 
 | `unmerge` of | Result |
 | --- | --- |
 | an unknown op id | `stale_target` |
 | an op that is not a merge | `invariant` |
-| a merge already undone | `stale_target` |
+| a merge already undone, or ended by a `void` of its `keep` | `stale_target` |
 | a merge whose `keep` changed since | `invariant` |
 | a merge in effect | ok |
 
@@ -300,6 +336,144 @@ Example matcher outputs:
 {"op": "dismiss_duplicate", "target": "0190f1c3-...-c3"}
 ```
 
+## Matcher
+
+The matcher (`matcher.rs`, PLAN §7) decides how a `create` that is about to be
+committed relates to the entries already in the ledger. It runs on both arrival
+orders: when an email entry is created and when a device pushes a manual entry. It
+never hides a purchase on a guess. A merge needs exactly one candidate, and that
+candidate must meet every automatic criterion; anything less is a hint the user
+reviews.
+
+**Which creates are matched.** Only transactions. An email entry (`Source::Email`) must
+be an email-sourced draft. A device entry (`Source::Device`) must not carry an email
+(no `meta.source = "email"`, no `email-*` link) and must not already carry
+`possible_duplicate_of`. Other creates, amends and every other op are committed
+unchanged.
+
+**Candidates.** Every other active transaction that passes all hard gates:
+
+1. The dates are at most 3 days apart.
+2. Both sides have a plain posting on the same source account: the email side's first
+   posting, and the other side's single posting on that account. The two postings
+   have the same currency, are nonzero and move money in the same direction.
+3. The amounts are equal. A hold (`kind: auth_hold`) on either side allows a
+   difference of up to 25% of the hold amount instead.
+4. When both sides carry `meta.card_last4`, the values are equal. An account hint
+   with an empty `card_last4` maps every card of a bank to one account, and alerts for
+   different cards are different purchases.
+5. The candidate has one of the relations below. Reversed entries, and ids containing
+   a comma (which a hint could not name), are never candidates.
+
+The relations:
+
+| Incoming | Candidate | Relation | Merge if automatic |
+| --- | --- | --- | --- |
+| device entry | email-sourced draft that keeps no merge | `absorb` | `keep` = incoming, `absorb` = candidate |
+| email | entry not linked to an email | `keep` | `keep` = candidate, `absorb` = incoming |
+| settled email | hold linked to an email | `settle` | `keep` = hold, `absorb` = incoming |
+| email | any other entry linked to an email | `duplicate` | never |
+
+The email's `!` entry is always `absorb`; the manual entry or the hold is `keep`.
+
+**Scoring.** `score = 0.5 × amount + 0.3 × merchant + 0.2 × (1 − days/4)`, rounded to
+three decimals. `amount` is 1 when exact, and otherwise `1 − 2 × |difference| / hold
+amount` within the hold tolerance. `merchant` is 1 when a learned alias links the two
+sides (the alias for one side's `bank_merchant` names the other side's payee, or both
+sides' aliases name one payee). Otherwise it is the direct similarity:
+
+- Between a manual entry and an email, the best similarity between either side's
+  payee (or narration, when there is no payee) and `bank_merchant`.
+- Between two email entries (`settle`, `duplicate`), the descriptor similarity of the
+  two `bank_merchant` texts alone: `similarity` without the 0.8 containment floor
+  below. Both payees may come from the alias table, which can file different merchants
+  under one payee ("Lunch"). A hold and its settlement, or two copies of one alert,
+  carry one bank descriptor, so `SHELL` contained in `SHELL CAFE` does not count.
+
+An alias makes a pair worth a hint, but the automatic criteria below that ask for
+"similar merchants" need the direct similarity to be at least `merchant_threshold`
+(0.6).
+
+`similarity(a, b)` works on normalized tokens:
+
+- 1 when the normalized texts are equal.
+- Otherwise the largest of the token Jaccard index, the trigram Jaccard index (taken
+  per token with two spaces before and one after, as PostgreSQL's `pg_trgm` does), and
+  0.8 when every token of the name with fewer tokens is a token of the other, those
+  tokens hold at least four letters, and at least one of them is not a generic word.
+  `Starbucks` and `STARBUCKS COFFEE (1234)`, `Uber` and `UBER *TRIP`, `FairPrice` and
+  `NTUC FAIRPRICE XTRA` match this way; `KFC` (three letters), abbreviations such as
+  `AMZN Mktp`, and a generic word alone such as `Coffee` against `FAMOUS COFFEE HOUSE`
+  do not, until the user's first merge teaches an alias. The generic words name a kind
+  of business: `bakery`, `bar`, `bistro`, `cafe`, `café`, `canteen`, `coffee`, `court`,
+  `deli`, `diner`, `drinks`, `food`, `foods`, `fuel`, `grocery`, `hotel`, `kitchen`,
+  `lunch`, `market`, `mart`, `minimart`, `parking`, `petrol`, `pharmacy`, `pub`,
+  `restaurant`, `shop`, `station`, `store`, `supermarket`, `taxi`, `tea`, `toll`,
+  `transport`.
+- At most 0.5 when both texts carry reference tokens (step 5 of normalization) and
+  share none: `Hotel 1888` and `HOTEL 1929` are different hotels.
+
+**Merchant normalization** is deterministic and locale-independent:
+
+1. Lowercase (Unicode).
+2. Strip one card-processor prefix followed by `*`: `sq`, `tst`, `sp`, `pp`, `paypal`,
+   `iz`, `izettle`, `zettle`, `sumup` or `pos`. `SQ *BLUE BOTTLE` reads `blue bottle`.
+3. Delete apostrophes (`'`, `’`): `McDonald's` reads `mcdonalds`.
+4. Turn every other character that is not a letter or digit into a space, and split
+   into tokens.
+5. Drop reference tokens (four or more characters containing a digit, such as store
+   numbers) and noise tokens: `the`, `pte`, `ltd`, `inc`, `llc`, `co`, `corp`, `plc`,
+   `www`, `com`, `net`, `sg`, `sgp`, `singapore`, `us`, `usa`. If that drops every token,
+   keep them all.
+6. Join the tokens with single spaces.
+
+**Automatic.** A candidate is automatic when it carries no `possible_duplicate_of` of
+its own, the dates are at most 1 day apart, and:
+
+- `keep` or `absorb`: the amounts are exact and the merchants match (through an alias,
+  or direct similarity ≥ `merchant_threshold`, 0.6).
+- `settle`: the merchant is known (a learned alias names the settled alert's
+  `bank_merchant`), the two bank texts are directly similar (≥ 0.6), and either the
+  amounts are exact or the hold is a draft. A confirmed hold's amount is final. A pair
+  linked only through the alias table is a hint.
+- `duplicate`: never. Copies of an alert are not merged into each other.
+
+An automatic merge never confirms an entry: `keep` keeps its flag (see `merge`, step 2),
+so a settled hold stays a draft until the user reviews it.
+
+A non-automatic candidate is listed when its score is at least `hint_threshold` (0.6).
+A `duplicate` candidate is listed only when it looks like another copy of the same
+alert: the same date, similar bank descriptors (see above) and, when both record one,
+the same `extractor_id` up to its version (`template:<issuer>`, without `:v<n>`, so
+copies parsed before and after a template update still match). A repeat purchase on
+the next day is not a copy.
+
+**Outcome.**
+
+- No candidate: `create`. The op is committed as submitted.
+- Exactly one candidate, which is automatic, and `auto_merge` is on: `merge`. The op is
+  committed as submitted, then `{"op": "merge", "keep", "absorb", "auto": true}` as a
+  separate op. The core marks `keep` with `auto_merged: "true"`.
+- Anything else: `create_with_hint`. The entry is committed as a draft (`!`) whose
+  `possible_duplicate_of` lists up to 10 candidate ids, best score first, ties by id.
+  A confirmed manual entry becomes a draft: the review the hint asks for is the user's
+  confirmation. Two identical coffees on one day are two candidates, so they are only
+  hinted. A second copy of an alert, such as a manual forward of an alert that was also
+  auto-forwarded, is hinted with the first.
+
+If the ledger rejects the merge (a balance assertion, for example), the entry is
+committed with the hint instead, and `merge_rejected` says why.
+
+In the Durable Object, the create and the merge are committed in one transaction, the
+create first, so whichever of the two arrives second triggers the merge. The merge op
+is authored by `system`. On a device push, the acknowledgment's `annotated_body` is the
+create as stored: the submitted body, or the hinted draft. An automatic merge is
+reported next to it as `auto_merge: {op_id, seq, body}`, and pull returns both ops in
+`seq` order. Each automatic merge is listed in `GET /v1/activity` with the `unmerge`
+that undoes it. Clients must push an activity item's `undo` body exactly as served
+(key order aside): the Durable Object recognizes a stale undo by that body, and a
+rebuilt one is an ordinary op without that protection.
+
 ## WASM functions
 
 Inputs and outputs follow CONTRACTS C1. `ops` is the committed history in `seq` order.
@@ -324,8 +498,9 @@ Inputs and outputs follow CONTRACTS C1. `ops` is the committed history in `seq` 
   (`create`, `amend`, `merge` and `unmerge` keep, `dismiss_duplicate`). Upsert them, and
   replace all posting rows of each with the `postings` that carry its `directive_id`.
   `void` returns no rows.
-- `status_changes`: `void` gives `voided`, `merge` gives the absorbed entry `merged`,
-  and `unmerge` gives it back `active`. Apply them as
+- `status_changes`: `void` gives `voided`, plus `active` for each entry absorbed by a
+  merge it ended (see `void`). `merge` gives the absorbed entry `merged`, and `unmerge`
+  gives it back `active`. Apply them as
   `UPDATE directives SET status = ? WHERE id = ?`. Rows keep their last content.
   Postings of non-active directives remain. Every aggregate over `postings`
   (balances, budget spend) must join `directives` and filter
@@ -333,7 +508,28 @@ Inputs and outputs follow CONTRACTS C1. `ops` is the committed history in `seq` 
 - `alias_changes`: patterns whose effective learned alias changed. Upsert
   `merchant_aliases` when `alias` is an object and delete the pattern when it is `null`.
   When merges in effect learned the same pattern, the latest wins, so an unmerge can
-  restore an earlier alias.
+  restore an earlier alias. A `void` that ends merges forgets their aliases the same way.
+
+`ledger.apply` `{ ops, op, match }` runs the matcher (see "Matcher") on `op` and commits
+the outcome. `match` is
+`{"source": "email" | "device", "settings": {"auto_merge", "merchant_threshold", "hint_threshold"}, "merchant_aliases": [{"pattern", "payee", "account"}], "merge_op_id"}`.
+Only `source` is required. Settings default to `true`, 0.6 and 0.6, and without
+`merge_op_id` a merge outcome becomes a hint. The output is the applied op's output
+(with `body` rewritten for a hint), plus:
+
+```json
+{
+  "match": {"outcome": "merge", "keep": "manual-1", "absorb": "email-1",
+            "candidates": [{"id": "email-1", "relation": "absorb", "score": 1.0, "exact_amount": true,
+                            "days": 0, "merchant": 1.0, "via_alias": false, "auto": true}]},
+  "merge": {"op_id": "merge-1", "body": {"op": "merge", "keep": "manual-1", "absorb": "email-1", "auto": true},
+            "directives": ["..."], "postings": ["..."], "status_changes": ["..."], "alias_changes": ["..."]}
+}
+```
+
+`match.outcome` is `create`, `merge` (with `keep` and `absorb`) or `create_with_hint`
+(with `possible_duplicate_of`). `merge` is present only when the merge was committed:
+store it as the next op, after the applied op.
 
 `meta`, `links` and `tags` in directive rows are JSON strings, or `null` when empty.
 `flag` is `"*"` or `"!"` for transactions, `"*"` for reversals and `null` otherwise.
@@ -365,9 +561,12 @@ this flag.
 Transactions export as
 `DATE FLAG ["payee"] "narration" #tag... ^link...`, followed by one indented
 `key: "value"` line per metadata key in key order, then the postings. Strings escape
-`\` and `"`. Budgets export as Fava budgets:
+`\` and `"`. Budgets export as native Fava budgets, with an
+`operating_currency` option for each active budget currency:
 
 ```beancount
+option "operating_currency" "SGD"
+
 2026-01-01 custom "budget" Expenses:Coffee "monthly" 80.00 SGD
 2026-01-05 ! "Blue Bottle" "Coffee" #coffee ^email-8f3a1c
   card_last4: "4242"

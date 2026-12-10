@@ -251,7 +251,22 @@ struct MergeRecord {
     keep_version_after: u64,
     absorb_version_before: u64,
     alias: Option<(String, Alias)>,
-    undone: bool,
+    /// Why the merge is no longer in effect; `None` while it is.
+    ended: Option<Ended>,
+}
+
+impl MergeRecord {
+    fn in_effect(&self) -> bool {
+        self.ended.is_none()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Ended {
+    Unmerged,
+    /// `keep` was voided after the merge could no longer be undone. The absorbed entry
+    /// returned to `active`.
+    KeepVoided,
 }
 
 /// Directive state folded from ops in `seq` order.
@@ -313,11 +328,8 @@ impl LedgerState {
             },
             other => other,
         };
-        let alias_changes = if matches!(op, Op::Merge { .. } | Op::Unmerge { .. }) {
-            alias_changes(self.learned_aliases(), next.learned_aliases())
-        } else {
-            Vec::new()
-        };
+        // Merge and unmerge change learned aliases, and so does a void that ends merges.
+        let alias_changes = alias_changes(self.learned_aliases(), next.learned_aliases());
         *self = next;
         Ok(Committed {
             op,
@@ -369,9 +381,11 @@ impl LedgerState {
             }
             Op::Void { target } => {
                 self.editable(&target, "target")?;
-                // A draft hold that absorbed an email is still a draft. Voiding it would
-                // drop the absorbed entry with no way back, so the merge must go first.
-                if let Some(merge_op) = self.merge_keeping(&target) {
+                // A draft that absorbed a hold is still a draft. While its merge can be
+                // undone exactly, Undo is the way back, so the void waits for it.
+                if let Some(merge_op) = self.merge_keeping(&target)
+                    && self.unmerge_conflict(&self.merges[merge_op]).is_none()
+                {
                     return Err(OpError::invariant(format!(
                         "target {target} is the keep of merge {merge_op}; unmerge first"
                     )));
@@ -380,9 +394,13 @@ impl LedgerState {
                 let directive = self.directive_mut(&target)?;
                 directive.status = Status::Voided;
                 directive.version = version;
+                // Past Undo (keep was amended), the void ends its merges and returns each
+                // absorbed email to review rather than dropping it with `keep`.
+                let mut status_changes = vec![(target.clone(), Status::Voided)];
+                status_changes.extend(self.end_merges_keeping(&target)?);
                 Effect {
                     changed: Vec::new(),
-                    status_changes: vec![(target, Status::Voided)],
+                    status_changes,
                 }
             }
             Op::Merge { keep, absorb, auto } => self.merge(op_id, keep, absorb, auto)?,
@@ -451,7 +469,7 @@ impl LedgerState {
             let Some(merge) = self.merges.get(merge_op) else {
                 continue;
             };
-            if let (false, Some((pattern, alias))) = (merge.undone, &merge.alias) {
+            if let (true, Some((pattern, alias))) = (merge.in_effect(), &merge.alias) {
                 aliases.insert(
                     pattern.clone(),
                     LearnedAlias {
@@ -471,7 +489,10 @@ impl LedgerState {
         self.merge_order
             .iter()
             .filter_map(|merge_op| {
-                let merge = self.merges.get(merge_op).filter(|merge| !merge.undone)?;
+                let merge = self
+                    .merges
+                    .get(merge_op)
+                    .filter(|merge| merge.in_effect())?;
                 Some(MergeInfo {
                     merge_op: merge_op.clone(),
                     keep: merge.keep.clone(),
@@ -635,7 +656,7 @@ impl LedgerState {
             keep_version_after: 0,
             absorb_version_before: absorbed.version,
             alias,
-            undone: false,
+            ended: None,
         };
 
         let version = self.tick();
@@ -673,10 +694,19 @@ impl LedgerState {
             .merges
             .get(merge_op)
             .ok_or_else(|| OpError::invariant(format!("merge {merge_op} has no record")))?;
-        if merge.undone {
-            return Err(OpError::stale(format!(
-                "merge {merge_op} was already undone"
-            )));
+        match merge.ended {
+            None => {}
+            Some(Ended::Unmerged) => {
+                return Err(OpError::stale(format!(
+                    "merge {merge_op} was already undone"
+                )));
+            }
+            Some(Ended::KeepVoided) => {
+                return Err(OpError::stale(format!(
+                    "merge {merge_op} ended when its keep {} was voided",
+                    merge.keep
+                )));
+            }
         }
         if let Some(conflict) = self.unmerge_conflict(merge) {
             return Err(OpError::invariant(format!(
@@ -691,7 +721,7 @@ impl LedgerState {
         directive.status = Status::Active;
         directive.version = merge.absorb_version_before;
         if let Some(record) = self.merges.get_mut(merge_op) {
-            record.undone = true;
+            record.ended = Some(Ended::Unmerged);
         }
         Ok(Effect {
             changed: vec![merge.keep],
@@ -699,15 +729,38 @@ impl LedgerState {
         })
     }
 
-    /// Why a merge can no longer be undone exactly, if it cannot.
     /// The latest merge in effect whose `keep` is `id`.
     fn merge_keeping(&self, id: &str) -> Option<&str> {
         self.merge_order.iter().rev().find_map(|merge_op| {
             let merge = &self.merges[merge_op];
-            (!merge.undone && merge.keep == id).then_some(merge_op.as_str())
+            (merge.in_effect() && merge.keep == id).then_some(merge_op.as_str())
         })
     }
 
+    /// Ends every merge in effect whose `keep` is `id`, which is being voided. Each
+    /// absorbed entry returns to `active` exactly as before its merge, version included,
+    /// so it can be reviewed again. Returns their status changes in merge order.
+    fn end_merges_keeping(&mut self, id: &str) -> Result<Vec<(String, Status)>, OpError> {
+        let mut changes = Vec::new();
+        for merge_op in &self.merge_order {
+            let Some(merge) = self.merges.get_mut(merge_op) else {
+                continue;
+            };
+            if !merge.in_effect() || merge.keep != id {
+                continue;
+            }
+            merge.ended = Some(Ended::KeepVoided);
+            let absorbed = self.directives.get_mut(&merge.absorb).ok_or_else(|| {
+                OpError::invariant(format!("directive {} is missing", merge.absorb))
+            })?;
+            absorbed.status = Status::Active;
+            absorbed.version = merge.absorb_version_before;
+            changes.push((merge.absorb.clone(), Status::Active));
+        }
+        Ok(changes)
+    }
+
+    /// Why a merge can no longer be undone exactly, if it cannot.
     fn unmerge_conflict(&self, merge: &MergeRecord) -> Option<String> {
         let keep = self.directives.get(&merge.keep)?;
         if keep.status != Status::Active {
@@ -800,9 +853,10 @@ fn merged_keep(id: &str, keep: &Entry, absorb: &Entry, auto: bool) -> Result<Ent
             links.push(link.clone());
         }
     }
-    // An absorbed hold leaves the flag alone: a draft stays a draft hold until the
-    // settled alert is merged in and confirms the final amount.
-    if !is_hold(absorb_meta) {
+    // Only the user confirms an entry. An automatic merge leaves the flag alone, so a
+    // draft keep stays a draft for review. An absorbed hold leaves it alone too: a draft
+    // stays a draft hold until the settled alert is merged in and confirms the amount.
+    if !auto && !is_hold(absorb_meta) {
         *flag = Flag::Cleared;
     }
     Ok(entry)

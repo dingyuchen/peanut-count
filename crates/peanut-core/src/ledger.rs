@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result, bail, ensure};
 use bigdecimal::BigDecimal as Decimal;
@@ -781,6 +781,21 @@ impl Ledger {
     pub fn export(&self) -> String {
         use std::fmt::Write;
         let mut out = String::new();
+        // Fava uses operating currencies for report columns. Derive them from active budgets.
+        let budget_currencies: BTreeSet<_> = self
+            .records
+            .iter()
+            .filter_map(|record| match &record.entry {
+                Entry::Budget { amount, .. } => Some(&amount.currency),
+                _ => None,
+            })
+            .collect();
+        if !budget_currencies.is_empty() {
+            for currency in budget_currencies {
+                writeln!(out, "option \"operating_currency\" \"{currency}\"").unwrap();
+            }
+            out.push('\n');
+        }
         for record in &self.records {
             let date = record.entry.date();
             match &record.entry {

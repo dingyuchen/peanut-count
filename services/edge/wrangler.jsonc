@@ -1,5 +1,7 @@
 // Secrets (not committed): JWT_SECRET, at least 32 random bytes, for HS256 access tokens.
 //   Production: `npx wrangler secret put JWT_SECRET`. Local: `JWT_SECRET=...` in services/edge/.dev.vars.
+// Optional RAW_EMAIL_KEY: 32 random bytes encoded as unpadded base64url, for temporary encrypted MIME.
+// Optional RAW_EMAIL_PREVIOUS_KEYS: JSON array of prior base64url keys retained during rotation.
 // Placeholders to replace before going live: database_id, APP_DOMAIN (passkey RP ID), INGEST_DOMAIN,
 //   APPLE_APP_ID (served in apple-app-site-association) and MAIL_FROM (an Email Sending domain sender).
 {
@@ -8,7 +10,7 @@
   "compatibility_date": "2026-12-10",
   "compatibility_flags": ["nodejs_compat"],
   "durable_objects": { "bindings": [{ "name": "LEDGER", "class_name": "UserLedger" }] },
-  // Finishes account deletions that failed part-way (users.deleting = 1).
+  // Retries account deletions and scans active ledgers for daily exports and lazy migrations.
   "triggers": { "crons": ["*/30 * * * *"] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["UserLedger"] }],
   "d1_databases": [{

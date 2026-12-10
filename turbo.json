@@ -29,7 +29,17 @@
       "dependsOn": ["^build"]
     },
     "peanut-count-edge#test": {
-      "dependsOn": ["^build"]
+      "dependsOn": ["^build"],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/Cargo.toml",
+        "$TURBO_ROOT$/Cargo.lock",
+        "$TURBO_ROOT$/rust-toolchain.toml",
+        "$TURBO_ROOT$/services/server/**",
+        "$TURBO_ROOT$/crates/peanut-core/**"
+      ],
+      "env": ["PEANUT_TEST_EDGE_CLI", "LIBSQLITE3_FLAGS", "SQLITE_MAX_*", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"],
+      "passThroughEnv": ["CARGO_TARGET_DIR"]
     },
     "peanut-count-edge#lint": {
       "dependsOn": ["^build"]
@@ -48,8 +58,7 @@
       "env": ["LIBSQLITE3_FLAGS", "SQLITE_MAX_*"]
     },
     "peanut-count-rust#test": {
-      "env": ["LIBSQLITE3_FLAGS", "SQLITE_MAX_*"],
-      "passThroughEnv": ["PEANUT_TEST_LIBSQL_URL"]
+      "env": ["LIBSQLITE3_FLAGS", "SQLITE_MAX_*"]
     },
     "peanut-count-rust#check": {
       "env": ["LIBSQLITE3_FLAGS", "SQLITE_MAX_*"]

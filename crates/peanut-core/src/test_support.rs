@@ -7,6 +7,10 @@ use std::{
 
 /// Runs upstream `bean-check` on `text` and returns its stderr on failure.
 pub fn bean_check(text: &str) -> Result<(), String> {
+    check_export(text, &mut Command::new("bean-check"))
+}
+
+pub fn check_export(text: &str, command: &mut Command) -> Result<(), String> {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let directory = env::temp_dir().join(format!(
@@ -17,10 +21,9 @@ pub fn bean_check(text: &str) -> Result<(), String> {
     ));
     fs::create_dir(&directory).unwrap();
     let path = directory.join("ledger.beancount");
-    let result =
-        fs::write(&path, text).and_then(|()| Command::new("bean-check").arg(&path).output());
+    let result = fs::write(&path, text).and_then(|()| command.arg(&path).output());
     fs::remove_dir_all(directory).unwrap();
-    let output = result.expect("write export and run Beancount 3 bean-check");
+    let output = result.unwrap_or_else(|error| panic!("run {command:?}: {error}"));
     if output.status.success() {
         Ok(())
     } else {

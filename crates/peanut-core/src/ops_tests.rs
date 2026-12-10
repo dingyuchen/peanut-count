@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use crate::{
     ledger::{Entry, Flag, Ledger},
     ops::{Alias, ErrorCode, LedgerState, Op, OpError, Status},
-    test_support::bean_check,
+    test_support::{bean_check, check_export},
 };
 
 fn op(body: Value) -> Op {
@@ -146,6 +146,14 @@ fn snapshot(state: &LedgerState) -> Value {
         "aliases": state.learned_aliases(),
         "merges": state.merges(),
     })
+}
+
+/// `snapshot` without directive `id`, which must not be active.
+fn snapshot_without(state: &LedgerState, id: &str) -> Value {
+    let mut snapshot = snapshot(state);
+    let directives = snapshot["directives"].as_array_mut().unwrap();
+    directives.retain(|directive| directive["id"] != id);
+    snapshot
 }
 
 fn outcome(state: &mut LedgerState, id: &str, body: Value) -> &'static str {
@@ -419,8 +427,9 @@ fn merge_then_unmerge_restores_the_exact_state() {
     );
     assert_eq!(
         serde_json::to_value(state.entry("manual").unwrap()).unwrap(),
+        // An automatic merge leaves the draft for the user to confirm.
         json!({
-            "type": "transaction", "date": "2026-01-05", "payee": "Blue Bottle",
+            "type": "transaction", "date": "2026-01-05", "flag": "!", "payee": "Blue Bottle",
             "narration": "Coffee", "tags": ["coffee"], "links": ["email-e1"],
             "meta": {
                 "auto_merged": "true", "bank_merchant": "SQ *BLUE BOTTLE", "card_last4": "4242",
@@ -431,7 +440,7 @@ fn merge_then_unmerge_restores_the_exact_state() {
     );
     let export = state.ledger().unwrap().export();
     assert!(!export.contains("\"BLUE BOTTLE\" \"Coffee\""), "{export}");
-    assert!(export.contains("* \"Blue Bottle\" \"Coffee\" #coffee ^email-e1\n"));
+    assert!(export.contains("! \"Blue Bottle\" \"Coffee\" #coffee ^email-e1\n"));
     assert_eq!(
         state.ledger().unwrap().report("balances", None).unwrap()[1],
         json!({"account": "Liabilities:Card", "currency": "SGD", "number": "-4.5"}),
@@ -515,7 +524,8 @@ fn hold_to_settled_merge_takes_the_settled_amount_and_unmerge_restores_the_hold(
     let mut state = state(&ops);
     let before = snapshot(&state);
 
-    let merge = json!({"op": "merge", "keep": "hold", "absorb": "settled", "auto": true});
+    // The user's merge confirms the hold; an automatic one would leave it a draft.
+    let merge = json!({"op": "merge", "keep": "hold", "absorb": "settled"});
     let merged = state.commit("merge", op(merge)).unwrap();
     let rows = merged.ledger.materialize("hold").unwrap();
     assert_eq!(rows.1[0].units_num, "-57.50");
@@ -837,6 +847,8 @@ fn export_writes_flags_tags_links_metadata_and_budgets() {
     assert_eq!(
         state.ledger().unwrap().export(),
         [
+            r#"option "operating_currency" "SGD""#,
+            "",
             r#"2026-01-01 open Liabilities:Card "STRICT""#,
             r#"2026-01-01 open Expenses:Coffee "STRICT""#,
             r#"2026-01-01 custom "budget" Expenses:Coffee "monthly" 80.00 SGD"#,
@@ -860,7 +872,10 @@ fn export_writes_flags_tags_links_metadata_and_budgets() {
 
 fn syntax_ledger() -> LedgerState {
     let mut ops = base();
+    let mut absorbed = email("4.50", "e1", "purchase");
+    absorbed["narration"] = json!("Merged draft");
     ops.push(("open-salary", open("Income:Salary")));
+    ops.push(("open-closed", open("Assets:Closed")));
     for (index, period) in ["daily", "weekly", "monthly", "quarterly", "yearly"]
         .into_iter()
         .enumerate()
@@ -883,6 +898,19 @@ fn syntax_ledger() -> LedgerState {
     }
     ops.extend([
         (
+            "commodity",
+            create(json!({
+                "type": "commodity", "date": "2026-01-01", "currency": "USD",
+            })),
+        ),
+        (
+            "price",
+            create(json!({
+                "type": "price", "date": "2026-01-02", "currency": "USD",
+                "amount": {"number": "1.30", "currency": "SGD"},
+            })),
+        ),
+        (
             "salary",
             create(json!({
                 "type": "transaction", "date": "2026-01-01", "narration": "Salary",
@@ -899,7 +927,7 @@ fn syntax_ledger() -> LedgerState {
                 json!({"meta": {"possible_duplicate_of": "email"}}),
             )),
         ),
-        ("email", create(email("4.50", "e1", "purchase"))),
+        ("email", create(absorbed)),
         (
             "merge",
             json!({"op": "merge", "keep": "manual", "absorb": "email", "auto": true}),
@@ -910,7 +938,10 @@ fn syntax_ledger() -> LedgerState {
             "settle",
             json!({"op": "merge", "keep": "hold", "absorb": "settled"}),
         ),
-        ("typo", create(manual("!", "99", json!({})))),
+        (
+            "typo",
+            create(manual("!", "99", json!({"narration": "Voided draft"}))),
+        ),
         ("void", json!({"op": "void", "target": "typo"})),
         (
             "hinted",
@@ -929,16 +960,36 @@ fn syntax_ledger() -> LedgerState {
             "reverse",
             create(json!({"type": "reverse", "date": "2026-01-09", "target": "refund"})),
         ),
+        (
+            "balance",
+            create(json!({
+                "type": "balance", "date": "2026-01-02", "account": "Assets:Bank",
+                "amount": {"number": "1000", "currency": "SGD"},
+            })),
+        ),
+        (
+            "close",
+            create(json!({
+                "type": "close", "date": "2026-01-10", "account": "Assets:Closed",
+            })),
+        ),
     ]);
     state(&ops)
 }
 
 #[test]
-fn every_new_directive_and_op_exports_validly() {
+fn every_directive_exports_validly() {
     let ledger = syntax_ledger().ledger().unwrap();
     ledger.validate_export().unwrap();
     let export = ledger.export();
     for needle in [
+        "option \"operating_currency\" \"SGD\"",
+        "open Assets:Bank",
+        "close Assets:Closed",
+        "commodity USD",
+        "balance Assets:Bank 1000 SGD",
+        "price USD 1.30 SGD",
+        "2026-01-09 *",
         "custom \"budget\" Expenses:Coffee \"quarterly\" 4.50 SGD",
         "#pay/2026.01 #A-b_c ^payslip-1",
         "  employer-id: \"ACME \\\"Inc\\\" \\\\ Ltd\"",
@@ -948,15 +999,30 @@ fn every_new_directive_and_op_exports_validly() {
     ] {
         assert!(export.contains(needle), "missing {needle:?} in\n{export}");
     }
-    assert!(!export.contains("99"));
+    assert!(!export.contains("Voided draft"));
+    assert!(!export.contains("Merged draft"));
     assert!(!export.contains("possible_duplicate_of"));
 }
 
 #[test]
 #[ignore = "requires the upstream bean-check command on PATH"]
-fn beancount_accepts_every_new_directive_and_op() {
+fn beancount_accepts_every_directive() {
     let ledger = syntax_ledger().ledger().unwrap();
     bean_check(&ledger.export()).unwrap();
+}
+
+#[test]
+#[ignore = "requires uv and the Fava smoke script dependencies"]
+fn fava_accepts_every_directive_and_calculates_budgets() {
+    use std::process::Command;
+
+    let export = syntax_ledger().ledger().unwrap().export();
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fava_smoke.py");
+    check_export(
+        &export,
+        Command::new("uv").args(["run", "--python", "3.13", "--script", script]),
+    )
+    .unwrap();
 }
 
 // Review findings (REVIEW-m2-ops.md).
@@ -1231,4 +1297,190 @@ fn an_absorbed_keep_blocks_undo_until_the_later_merge_is_undone() {
     );
     assert_eq!(outcome(&mut state, "u2", unmerge("m2")), "ok");
     assert_eq!(outcome(&mut state, "u1", unmerge("m1")), "ok");
+}
+
+// Integration review I1: once its merge can no longer be undone, a draft keep can be
+// voided, and the void returns the absorbed email to review.
+
+fn amend_narration(state: &mut LedgerState, id: &str, target: &str) {
+    let mut entry = serde_json::to_value(state.entry(target).unwrap()).unwrap();
+    entry["narration"] = json!("Dinner");
+    let amend = json!({"op": "amend", "target": target, "entry": entry});
+    state.commit(id, op(amend)).unwrap();
+}
+
+fn void(target: &str) -> Value {
+    json!({"op": "void", "target": target})
+}
+
+fn changes(pairs: &[(&str, Status)]) -> Vec<(String, Status)> {
+    pairs
+        .iter()
+        .map(|(id, status)| (id.to_string(), *status))
+        .collect()
+}
+
+#[test]
+fn voiding_an_amended_hold_keep_returns_the_absorbed_email() {
+    let mut state = hold_absorbed();
+    let hold = state.entry("hold").cloned();
+    amend_narration(&mut state, "categorize", "keep");
+
+    let voided = state.commit("drop", op(void("keep"))).unwrap();
+    assert_eq!(
+        voided.status_changes,
+        changes(&[("keep", Status::Voided), ("hold", Status::Active)])
+    );
+    assert!(voided.changed.is_empty());
+    assert_eq!(
+        voided.alias_changes,
+        [("SQ *BLUE BOTTLE".to_string(), None)]
+    );
+    assert!(state.merges().is_empty());
+    assert!(state.learned_aliases().is_empty());
+    // The email is back exactly as it was, and in the ledger in place of the draft.
+    assert_eq!(state.entry("hold").cloned(), hold);
+    let export = voided.ledger.export();
+    assert!(export.contains("^email-h"), "{export}");
+    assert!(!export.contains("Dinner"), "{export}");
+
+    let error = state.clone().commit("u", op(unmerge("m1"))).unwrap_err();
+    assert_eq!(error.code, ErrorCode::StaleTarget);
+    assert!(
+        error
+            .message
+            .contains("ended when its keep keep was voided"),
+        "{error}"
+    );
+    // It can be reviewed again, for example merged into the right entry.
+    let other = op(create(manual("!", "55.00", json!({}))));
+    state.commit("right", other).unwrap();
+    let merge = json!({"op": "merge", "keep": "right", "absorb": "hold"});
+    assert_eq!(outcome(&mut state, "m2", merge), "ok");
+}
+
+#[test]
+fn voiding_a_keep_waits_for_undo_then_ends_every_merge_it_keeps() {
+    let mut ops = base();
+    ops.extend([
+        ("keep", create(manual("!", "50.00", json!({})))),
+        ("h1", create(email("52.00", "h1", "auth_hold"))),
+        ("h2", create(email("55.00", "h2", "auth_hold"))),
+        ("m1", json!({"op": "merge", "keep": "keep", "absorb": "h1"})),
+        ("m2", json!({"op": "merge", "keep": "keep", "absorb": "h2"})),
+    ]);
+    let mut state = state(&ops);
+    // The latest merge can still be undone, so the void waits for it.
+    let error = state.clone().commit("v", op(void("keep"))).unwrap_err();
+    assert_eq!(error.code, ErrorCode::Invariant);
+    assert!(
+        error.message.contains("keep of merge m2; unmerge first"),
+        "{error}"
+    );
+
+    amend_narration(&mut state, "categorize", "keep");
+    let voided = state.commit("v", op(void("keep"))).unwrap();
+    assert_eq!(
+        voided.status_changes,
+        changes(&[
+            ("keep", Status::Voided),
+            ("h1", Status::Active),
+            ("h2", Status::Active)
+        ])
+    );
+    assert!(state.merges().is_empty());
+    for merge_op in ["m1", "m2"] {
+        assert_eq!(outcome(&mut state, "u", unmerge(merge_op)), "stale_target");
+    }
+}
+
+#[test]
+fn voiding_a_keep_gives_back_a_chained_draft_hold_that_can_still_be_undone() {
+    let mut ops = base();
+    ops.extend([
+        ("h0", create(email("50.00", "h0", "auth_hold"))),
+        ("hold", create(email("52.00", "h", "auth_hold"))),
+        ("m0", json!({"op": "merge", "keep": "hold", "absorb": "h0"})),
+    ]);
+    let mut state = state(&ops);
+    let before_m0 = {
+        let mut undo = state.clone();
+        undo.commit("u0", op(unmerge("m0"))).unwrap();
+        snapshot(&undo)
+    };
+    let after_m0 = snapshot(&state);
+    state
+        .commit("keep", op(create(manual("!", "50.00", json!({})))))
+        .unwrap();
+    let chain = json!({"op": "merge", "keep": "keep", "absorb": "hold"});
+    assert_eq!(outcome(&mut state, "m1", chain), "ok");
+    amend_narration(&mut state, "categorize", "keep");
+
+    let voided = state.commit("v", op(void("keep"))).unwrap();
+    assert_eq!(
+        voided.status_changes,
+        changes(&[("keep", Status::Voided), ("hold", Status::Active)])
+    );
+    // `hold` is back with its pre-chain version, so its own merge can still be undone.
+    let merges = state.merges();
+    assert_eq!(merges.len(), 1);
+    assert_eq!(
+        (merges[0].merge_op.as_str(), merges[0].undoable),
+        ("m0", true)
+    );
+    assert_eq!(snapshot_without(&state, "keep"), after_m0);
+    assert_eq!(outcome(&mut state, "u0", unmerge("m0")), "ok");
+    assert_eq!(snapshot_without(&state, "keep"), before_m0);
+}
+
+/// M5 review finding 3: only the user confirms an entry. An automatic merge leaves
+/// `keep`'s flag as it was, so a draft keep (a manual draft or an email hold) stays a
+/// draft with the absorbed email's details. A user's merge still confirms it.
+#[test]
+fn an_automatic_merge_never_confirms_keep() {
+    let flag_after = |keep: Value, absorb: Value, auto: bool| {
+        let mut ops = base();
+        ops.extend([("keep", create(keep)), ("absorb", create(absorb))]);
+        let mut state = state(&ops);
+        let merge = json!({"op": "merge", "keep": "keep", "absorb": "absorb", "auto": auto});
+        state.commit("merge", op(merge)).unwrap();
+        let Some(Entry::Transaction { flag, .. }) = state.entry("keep") else {
+            panic!("keep entry");
+        };
+        *flag
+    };
+    let hold = || {
+        spend(
+            "!",
+            "Blue Bottle",
+            "50.00",
+            "Expenses:Coffee",
+            json!({
+                "links": ["email-hold"],
+                "meta": {"source": "email", "bank_merchant": "SQ *BLUE BOTTLE", "kind": "auth_hold"},
+            }),
+        )
+    };
+    let draft = || manual("!", "4.50", json!({}));
+    assert_eq!(
+        flag_after(draft(), email("4.50", "e1", "purchase"), true),
+        Flag::Draft
+    );
+    assert_eq!(
+        flag_after(hold(), email("57.50", "e2", "purchase"), true),
+        Flag::Draft
+    );
+    assert_eq!(
+        flag_after(draft(), email("4.50", "e1", "purchase"), false),
+        Flag::Cleared
+    );
+    assert_eq!(
+        flag_after(hold(), email("57.50", "e2", "purchase"), false),
+        Flag::Cleared
+    );
+    let confirmed = manual("*", "4.50", json!({}));
+    assert_eq!(
+        flag_after(confirmed, email("4.50", "e1", "purchase"), true),
+        Flag::Cleared
+    );
 }
