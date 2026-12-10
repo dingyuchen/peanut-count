@@ -110,18 +110,35 @@ export function txtPresentation(record: string) {
 
 export const dohEndpoint = 'https://cloudflare-dns.com/dns-query'
 
-/** A DoH JSON answer for `name`: a TXT record, NXDOMAIN when absent, or SERVFAIL. */
-export function dohAnswer(table: Record<string, string | 'servfail'>, name: string) {
-  const entry = table[name]
-  const question = [{ name, type: 16 }]
-  const json = entry === 'servfail' ? { Status: 2, Question: question }
-    : entry === undefined ? { Status: 3, Question: question, Authority: [{ name, type: 6, TTL: 120, data: 'soa' }] }
-    : { Status: 0, Question: question, Answer: [{ name, type: 16, TTL: 300, data: txtPresentation(entry) }] }
+/** A DNS table entry: one TXT record (TTL 300), an alias, a TXT record with its own TTL, or SERVFAIL. */
+export type DohEntry = string | 'servfail' | { cname: string; ttl: number } | { txt: string; ttl: number }
+
+/**
+ * The DoH JSON answer a recursive resolver gives for TXT at `name`: it follows aliases, and absent names are
+ * NXDOMAIN with an SOA whose minimum is 120 seconds.
+ */
+export function dohAnswer(table: Record<string, DohEntry>, name: string) {
+  const question = [{ name: `${name}.`, type: 16 }]
+  const answers: { name: string; type: number; TTL: number; data: string }[] = []
+  let owner = name
+  let entry = table[owner]
+  while (typeof entry === 'object' && 'cname' in entry && answers.length < 16) {
+    answers.push({ name: `${owner}.`, type: 5, TTL: entry.ttl, data: `${entry.cname}.` })
+    owner = entry.cname
+    entry = table[owner]
+  }
+  const soa = { name: `${owner.split('.').slice(-2).join('.')}.`, type: 6, TTL: 3600,
+    data: 'ns.example. hostmaster.example. 2026120901 7200 3600 1209600 120' }
+  const json = entry === 'servfail' ? { Status: 2, TC: false, Question: question }
+    : entry === undefined ? { Status: 3, TC: false, Question: question, Answer: answers, Authority: [soa] }
+    : { Status: 0, TC: false, Question: question, Answer: [...answers, typeof entry === 'string'
+      ? { name: `${owner}.`, type: 16, TTL: 300, data: txtPresentation(entry) }
+      : { name: `${owner}.`, type: 16, TTL: entry.ttl, data: txtPresentation((entry as { txt: string }).txt) }] }
   return Response.json(json, { headers: { 'content-type': 'application/dns-json' } })
 }
 
 /** Serves DoH answers from `table` through the global fetch, passing every other request through. */
-export function serveKeysOverDoh(table: Record<string, string | 'servfail'>) {
+export function serveKeysOverDoh(table: Record<string, DohEntry>) {
   const original = globalThis.fetch
   return vi.spyOn(globalThis, 'fetch').mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : String(input))

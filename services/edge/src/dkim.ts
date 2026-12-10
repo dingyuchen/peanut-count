@@ -6,9 +6,12 @@
 // - fail: the signature, body hash or key was checked and is not acceptable (bad signature, body
 //   changed, l= not covering the whole body, expired x=, revoked key).
 // - permerror: the signature or key record is malformed or unsupported; retrying will not help.
-// - temperror: the key could not be fetched (DNS failure); a later retry may succeed.
+// - temperror: the key could not be fetched (DNS failure, a truncated, malformed or incomplete answer, or a
+//   refused lookup); a later retry may succeed.
 // - neutral: not evaluated (over the signature limit, or skipped by `select`), or the key is in
 //   testing mode (t=y), which RFC 6376 §3.6.1 says must be treated like unsigned mail.
+
+import { octets, readRawMessage, type RawField, type RawMessage } from './raw-message'
 
 export type DkimResult = 'pass' | 'fail' | 'neutral' | 'temperror' | 'permerror'
 
@@ -17,9 +20,13 @@ export interface DkimSignatureResult {
   selector: string
   result: DkimResult
   reason: string
+  /** For a pass: indexes into `RawMessage.fields` of the header fields the signature covers. */
+  covered?: number[]
+  /** For a pass: the h= field names, lowercased. A listed name with no instance signs that field's absence. */
+  headers?: string[]
 }
 
-/** A TXT lookup. `missing` covers NXDOMAIN and an answer without TXT records. `ttl` is in seconds. */
+/** A TXT lookup. `missing` covers NXDOMAIN and an answer without TXT records. `ttl` is in seconds; 0 is not cached. */
 export type TxtLookup =
   | { status: 'found'; records: string[]; ttl: number }
   | { status: 'missing'; ttl: number }
@@ -56,31 +63,80 @@ export class DohResolver implements KeyResolver {
     }
     let json: unknown
     try { json = await response.json() } catch { return { status: 'error', reason: 'DNS answer is not JSON' } }
-    return dohAnswer(json)
+    return dohAnswer(json, name)
   }
 }
 
-interface DohRecord { type?: unknown; TTL?: unknown; data?: unknown }
+interface DohRecord { name: string; type: number; TTL: number; data: string }
 
-function dohAnswer(json: unknown): TxtLookup {
-  if (typeof json !== 'object' || json === null) return { status: 'error', reason: 'DNS answer is malformed' }
-  const { Status, Answer, Authority } = json as { Status?: unknown; Answer?: unknown; Authority?: unknown }
-  // Negative answers are cached for the SOA record's TTL, capped at five minutes.
-  const authority = Array.isArray(Authority) ? Authority as DohRecord[] : []
-  const negativeTtl = Math.min(typeof authority[0]?.TTL === 'number' ? authority[0].TTL : 60, 300)
-  if (Status === 3) return { status: 'missing', ttl: negativeTtl }
-  if (Status !== 0) return { status: 'error', reason: `DNS status ${String(Status)}` }
-  const answers = (Array.isArray(Answer) ? Answer as DohRecord[] : [])
-    .filter(answer => answer?.type === 16 && typeof answer.data === 'string')
-  if (!answers.length) return { status: 'missing', ttl: negativeTtl }
-  const records: string[] = []
-  for (const answer of answers) {
-    const text = txtData(answer.data as string)
-    if (text === undefined) return { status: 'error', reason: 'DNS answer has malformed TXT data' }
-    records.push(text)
+const maxChain = 8
+// Negative answers are cached for the SOA minimum (RFC 2308 §5), at most five minutes so a newly published key
+// is picked up soon.
+const maxNegativeTtl = 300
+
+function dnsName(value: string) {
+  return asciiLower(value.endsWith('.') ? value.slice(0, -1) : value)
+}
+
+function dohRecords(value: unknown): DohRecord[] | undefined {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) return
+  const records = value as Partial<Record<keyof DohRecord, unknown>>[]
+  return records.every(record => typeof record === 'object' && record !== null && typeof record.name === 'string' &&
+    typeof record.type === 'number' && typeof record.data === 'string' &&
+    typeof record.TTL === 'number' && Number.isInteger(record.TTL) && record.TTL >= 0)
+    ? records as DohRecord[] : undefined
+}
+
+/**
+ * Reads a DoH JSON answer to the TXT question `name`. It checks that the answer is for that question, follows
+ * the CNAME chain from `name` and uses only the records at its end, and takes the lowest TTL along the way.
+ * A truncated, malformed or incomplete answer is an error, never a missing key.
+ */
+function dohAnswer(json: unknown, name: string): TxtLookup {
+  const error = (reason: string) => ({ status: 'error' as const, reason })
+  if (typeof json !== 'object' || json === null) return error('DNS answer is malformed')
+  const { Status, TC, Question, Answer, Authority } = json as Record<string, unknown>
+  if (TC === true) return error('DNS answer is truncated')
+  if (typeof Status !== 'number') return error('DNS answer is malformed')
+  if (Status !== 0 && Status !== 3) return error(`DNS status ${Status}`)
+  const question = Array.isArray(Question) && Question.length === 1 ? Question[0] as { name?: unknown; type?: unknown } | null : null
+  if (typeof question?.name !== 'string' || question.type !== 16 || dnsName(question.name) !== dnsName(name))
+    return error('DNS answer is for another question')
+  const answers = dohRecords(Answer)
+  const authority = dohRecords(Authority)
+  if (!answers || !authority) return error('DNS answer is malformed')
+
+  let owner = dnsName(name)
+  let ttl = Infinity
+  for (let hops = 0; ; hops++) {
+    const aliases = answers.filter(record => record.type === 5 && dnsName(record.name) === owner)
+    if (!aliases.length) break
+    if (aliases.length > 1 || hops === maxChain) return error('DNS answer has a malformed CNAME chain')
+    ttl = Math.min(ttl, aliases[0].TTL)
+    owner = dnsName(aliases[0].data)
   }
-  const ttl = Math.min(...answers.map(answer => typeof answer.TTL === 'number' ? answer.TTL : 0))
-  return { status: 'found', records, ttl }
+  const found = answers.filter(record => record.type === 16 && dnsName(record.name) === owner)
+  if (found.length) {
+    if (Status !== 0) return error('DNS answer is malformed')
+    const records: string[] = []
+    for (const answer of found) {
+      const text = txtData(answer.data)
+      if (text === undefined) return error('DNS answer has malformed TXT data')
+      records.push(text)
+    }
+    return { status: 'found', records, ttl: Math.min(ttl, ...found.map(answer => answer.TTL)) }
+  }
+  // NXDOMAIN or NODATA at the end of the chain.
+  const soa = authority.find(record => record.type === 6)
+  if (!soa) {
+    // A resolver that stopped part-way along an alias chain has not answered.
+    if (owner !== dnsName(name)) return error('DNS answer ends the CNAME chain without an answer')
+    return { status: 'missing', ttl: 0 }
+  }
+  const minimum = Number(soa.data.split(' ').filter(Boolean).at(-1))
+  if (!Number.isInteger(minimum) || minimum < 0) return error('DNS answer has a malformed SOA record')
+  return { status: 'missing', ttl: Math.min(ttl, soa.TTL, minimum, maxNegativeTtl) }
 }
 
 /** Joins the quoted character-strings of TXT presentation data: `"v=DKIM1; p=MIIB" "AQAB"`. */
@@ -119,6 +175,12 @@ export class CachingResolver implements KeyResolver {
     private readonly options: { now?: () => number; maxEntries?: number; maxTtl?: number } = {},
   ) {}
 
+  /** The cached answer for `name`, without a lookup on a miss. */
+  peek(name: string): TxtLookup | undefined {
+    const hit = this.entries.get(name.toLowerCase())
+    return hit && hit.expires > (this.options.now ?? Date.now)() ? hit.value : undefined
+  }
+
   async txt(name: string): Promise<TxtLookup> {
     const key = name.toLowerCase()
     const now = (this.options.now ?? Date.now)()
@@ -155,19 +217,21 @@ export interface VerifyOptions {
 const futureSkew = 3600
 
 /**
- * Verifies every DKIM-Signature field of `raw` (the message as received). Bare LF line endings are
- * read as CRLF, as SMTP delivers them. Returns one result per field in header order.
+ * Verifies every DKIM-Signature field of `raw` (the message as received, or as read by readRawMessage). Bare
+ * LF line endings are read as CRLF, as SMTP delivers them. Returns one result per field in header order.
  */
-export async function verifyDkim(raw: ArrayBuffer | Uint8Array | string, options: VerifyOptions = {}) {
+export async function verifyDkim(raw: ArrayBuffer | Uint8Array | string | RawMessage, options: VerifyOptions = {}) {
   const context: Context = {
-    message: parseMessage(binary(raw)),
+    message: readRawMessage(raw),
     resolver: options.resolver ?? defaultKeyResolver,
     now: options.now ?? Math.floor(Date.now() / 1000),
     bodies: new Map(),
   }
   const limit = options.maxSignatures ?? 5
   let evaluated = 0
-  return Promise.all(context.message.fields.filter(field => field.name === 'dkim-signature').map(field => {
+  const signatures = context.message.byName.get('dkim-signature') ?? []
+  return Promise.all(signatures.map(index => {
+    const field = context.message.fields[index]
     let signature: Signature
     try {
       signature = parseSignature(field)
@@ -179,8 +243,8 @@ export async function verifyDkim(raw: ArrayBuffer | Uint8Array | string, options
       return Promise.resolve({ domain, selector, result: 'neutral' as const, reason: 'not evaluated: d= not selected' })
     if (++evaluated > limit)
       return Promise.resolve({ domain, selector, result: 'neutral' as const, reason: `not evaluated: over the limit of ${limit} signatures` })
-    return verifySignature(context, field, signature).then(
-      reason => ({ domain, selector, result: 'pass' as const, reason }),
+    return verifySignature(context, index, signature).then(
+      ({ reason, covered }) => ({ domain, selector, result: 'pass' as const, reason, covered, headers: signature.headers }),
       error => verdictOf(error, field, signature))
   }))
 }
@@ -192,7 +256,7 @@ class Verdict extends Error {
 const permerror = (reason: string) => new Verdict('permerror', reason)
 const fail = (reason: string) => new Verdict('fail', reason)
 
-function verdictOf(error: unknown, field: Field, signature?: Signature): DkimSignatureResult {
+function verdictOf(error: unknown, field: RawField, signature?: Signature): DkimSignatureResult {
   const tags = signature ? undefined : tryTags(field)
   return {
     domain: signature?.domain ?? (tags?.get('d') ?? '').toLowerCase(),
@@ -202,54 +266,13 @@ function verdictOf(error: unknown, field: Field, signature?: Signature): DkimSig
   }
 }
 
-// --- Message parsing -------------------------------------------------------------------------
+// --- Message parsing ---------------------------------------------------------------------------
 
-interface Field { name: string; raw: string }
-interface Message { fields: Field[]; byName: Map<string, number[]>; body: string }
 interface Context {
-  message: Message
+  message: RawMessage
   resolver: KeyResolver
   now: number
   bodies: Map<boolean, { length: number; hash: Promise<Uint8Array> }>
-}
-
-// Each byte becomes one UTF-16 unit, so string operations below are byte operations.
-function binary(raw: ArrayBuffer | Uint8Array | string) {
-  const bytes = typeof raw === 'string' ? new TextEncoder().encode(raw) : raw instanceof Uint8Array ? raw : new Uint8Array(raw)
-  let out = ''
-  for (let i = 0; i < bytes.length; i += 8192) out += String.fromCharCode(...bytes.subarray(i, i + 8192))
-  return out
-}
-
-function octets(text: string) {
-  const bytes = new Uint8Array(text.length)
-  for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i)
-  return bytes
-}
-
-function parseMessage(source: string): Message {
-  const text = source.replace(/\r?\n/g, '\r\n')
-  const split = text.startsWith('\r\n') ? 0 : text.indexOf('\r\n\r\n')
-  const header = split < 0 ? text : text.slice(0, split)
-  const body = split < 0 ? '' : text.slice(split + (split ? 4 : 2))
-  const fields: Field[] = []
-  for (const line of header.split('\r\n')) {
-    const last = fields.at(-1)
-    if ((line.startsWith(' ') || line.startsWith('\t')) && last) {
-      last.raw += '\r\n' + line
-    } else if (line) {
-      const colon = line.indexOf(':')
-      fields.push({ name: colon < 0 ? '' : asciiLower(trimWsp(line.slice(0, colon))), raw: line })
-    }
-  }
-  const byName = new Map<string, number[]>()
-  fields.forEach((field, i) => {
-    if (!field.name) return
-    const list = byName.get(field.name)
-    if (list) list.push(i)
-    else byName.set(field.name, [i])
-  })
-  return { fields, byName, body }
 }
 
 // Never use \s or String#trim here: they also match bytes such as 0xA0 inside UTF-8 text.
@@ -303,7 +326,7 @@ function tagList(value: string) {
   return tags
 }
 
-function tryTags(field: Field) { return tagList(field.raw.slice(field.raw.indexOf(':') + 1)) }
+function tryTags(field: RawField) { return tagList(field.raw.slice(field.raw.indexOf(':') + 1)) }
 
 function base64(value: string) {
   const text = stripWsp(value)
@@ -335,7 +358,7 @@ interface Signature {
 const domainPattern = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
 const selectorPattern = /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?)*$/i
 
-function parseSignature(field: Field): Signature {
+function parseSignature(field: RawField): Signature {
   const tags = tryTags(field)
   if (!tags) throw permerror('malformed tag list')
   for (const tag of ['v', 'a', 'b', 'bh', 'd', 'h', 's'])
@@ -360,10 +383,12 @@ function parseSignature(field: Field): Signature {
 
   let identityDomain: string | undefined
   if (tags.has('i')) {
-    const at = tags.get('i')!.lastIndexOf('@')
-    identityDomain = asciiLower(tags.get('i')!.slice(at + 1))
-    if (at < 0 || (identityDomain !== domain && !identityDomain.endsWith('.' + domain)))
-      throw permerror('i= is not within d=')
+    // i= is [Local-part] "@" domain-name (RFC 6376 §3.5), the local part dkim-quoted-printable encoded.
+    const identity = /^((?:[A-Za-z0-9!#$%&'*+/?^_`{|}~-]|=[0-9A-Fa-f]{2})+(?:\.(?:[A-Za-z0-9!#$%&'*+/?^_`{|}~-]|=[0-9A-Fa-f]{2})+)*)?@([^@]+)$/
+      .exec(tags.get('i')!)
+    identityDomain = asciiLower(identity?.[2] ?? '')
+    if (!identity || identityDomain.length > 253 || !domainPattern.test(identityDomain)) throw permerror('malformed i= tag')
+    if (identityDomain !== domain && !identityDomain.endsWith('.' + domain)) throw permerror('i= is not within d=')
   }
 
   if (tags.has('q') && !colonList(tags.get('q')!).includes('dns/txt')) throw permerror('unsupported q= query method')
@@ -378,8 +403,8 @@ function parseSignature(field: Field): Signature {
   const length = integer('l', 76)
   const timestamp = integer('t', 12)
   const expiration = integer('x', 12)
-  if (timestamp !== undefined && expiration !== undefined && expiration < timestamp)
-    throw permerror('x= is before t=')
+  if (timestamp !== undefined && expiration !== undefined && expiration <= timestamp)
+    throw permerror('x= is not after t=')
 
   const signature = base64(tags.get('b')!)
   const bodyHash = base64(tags.get('bh')!)
@@ -392,7 +417,7 @@ function parseSignature(field: Field): Signature {
   }
 }
 
-async function verifySignature(context: Context, field: Field, signature: Signature) {
+async function verifySignature(context: Context, index: number, signature: Signature) {
   if (signature.expiration !== undefined && context.now > signature.expiration) throw fail('signature expired (x=)')
   if (signature.timestamp !== undefined && signature.timestamp > context.now + futureSkew)
     throw permerror('signature timestamp (t=) is in the future')
@@ -405,7 +430,8 @@ async function verifySignature(context: Context, field: Field, signature: Signat
   if (!equal(await body.hash, signature.bodyHash)) throw fail('body hash mismatch')
 
   const key = await publicKey(context, signature)
-  const data = octets(signedHeaders(context.message, field, signature))
+  const { data: headerData, covered } = signedHeaders(context.message, index, signature)
+  const data = octets(headerData)
   let verified: boolean
   try {
     verified = signature.algorithm === 'rsa-sha256'
@@ -416,7 +442,7 @@ async function verifySignature(context: Context, field: Field, signature: Signat
   }
   if (!verified) throw fail('signature does not verify')
   if (key.testing) throw new Verdict('neutral', 'signature verifies, but the key is in testing mode (t=y)')
-  return 'signature verified'
+  return { reason: 'signature verified', covered }
 }
 
 function bodyDigest(context: Context, relaxed: boolean) {
@@ -437,22 +463,26 @@ function equal(a: Uint8Array, b: Uint8Array) {
 }
 
 // h= picks instances from the bottom up. A name with no instance left adds nothing, so
-// over-signing (listing a name more times than it occurs) blocks fields added in transit.
-function signedHeaders(message: Message, field: Field, signature: Signature) {
-  const left = new Map<string, number>()
+// over-signing (listing a name more times than it occurs) blocks fields added in transit. The signature
+// being verified is never one of the instances (RFC 6376 §3.5): it is appended once, last.
+function signedHeaders(message: RawMessage, index: number, signature: Signature) {
+  const field = message.fields[index]
+  const left = new Map<string, number[]>()
+  const covered: number[] = []
   let data = ''
   for (const name of signature.headers) {
-    const instances = message.byName.get(name)
-    const count = left.get(name) ?? instances?.length ?? 0
-    if (!instances || !count) continue
-    left.set(name, count - 1)
-    data += canonHeader(message.fields[instances[count - 1]].raw, signature.headerRelaxed)
+    let instances = left.get(name)
+    if (!instances) left.set(name, instances = (message.byName.get(name) ?? []).filter(i => i !== index))
+    const selected = instances.pop()
+    if (selected === undefined) continue
+    covered.push(selected)
+    data += canonHeader(message.fields[selected].raw, signature.headerRelaxed)
   }
   // The signature field itself comes last, with the b= value emptied and no trailing CRLF.
   const colon = field.raw.indexOf(':')
   const unsigned = field.raw.slice(0, colon + 1) +
     field.raw.slice(colon + 1).replace(/(^|;)([ \t\r\n]*b[ \t\r\n]*=)[^;]*/, '$1$2')
-  return data + canonHeader(unsigned, signature.headerRelaxed).slice(0, -2)
+  return { data: data + canonHeader(unsigned, signature.headerRelaxed).slice(0, -2), covered }
 }
 
 // --- Keys (RFC 6376 §3.6.1) ------------------------------------------------------------------
@@ -471,6 +501,7 @@ async function publicKey(context: Context, signature: Signature) {
 
   const tags = tagList(lookup.records[0])
   if (!tags) throw permerror('malformed key record')
+  if (tags.has('v') && tags.keys().next().value !== 'v') throw permerror('v= is not the first key record tag')
   if (tags.has('v') && tags.get('v') !== 'DKIM1') throw permerror('unsupported key record version')
   if (tags.has('h') && !colonList(tags.get('h')!).includes('sha256')) throw permerror('key does not allow sha256')
   const type = asciiLower(tags.get('k') ?? 'rsa')

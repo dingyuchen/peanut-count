@@ -55,3 +55,11 @@ CREATE UNIQUE INDEX ingest_emails_recovered_fingerprint ON ingest_emails(canonic
 UPDATE ingest_emails SET status='gmail_confirmation'
   WHERE status='ignored' AND (gmail_code IS NOT NULL OR gmail_link IS NOT NULL);
 `;
+
+// The intake decision (email-policy.ts): the policy version that admitted the row, whether it may book, and
+// whether its Message-ID was signed. Rows from before have no version and are review-only on reparse.
+export const schemaV5 = `
+ALTER TABLE ingest_emails ADD COLUMN auth_version INTEGER;
+ALTER TABLE ingest_emails ADD COLUMN auth_outcome TEXT;
+ALTER TABLE ingest_emails ADD COLUMN auth_message_id INTEGER NOT NULL DEFAULT 0;
+`;
