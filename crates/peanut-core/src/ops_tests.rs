@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use crate::{
     ledger::{Entry, Flag, Ledger},
     ops::{Alias, ErrorCode, LedgerState, Op, OpError, Status},
-    test_support::bean_check,
+    test_support::{bean_check, check_export},
 };
 
 fn op(body: Value) -> Op {
@@ -847,6 +847,8 @@ fn export_writes_flags_tags_links_metadata_and_budgets() {
     assert_eq!(
         state.ledger().unwrap().export(),
         [
+            r#"option "operating_currency" "SGD""#,
+            "",
             r#"2026-01-01 open Liabilities:Card "STRICT""#,
             r#"2026-01-01 open Expenses:Coffee "STRICT""#,
             r#"2026-01-01 custom "budget" Expenses:Coffee "monthly" 80.00 SGD"#,
@@ -870,7 +872,10 @@ fn export_writes_flags_tags_links_metadata_and_budgets() {
 
 fn syntax_ledger() -> LedgerState {
     let mut ops = base();
+    let mut absorbed = email("4.50", "e1", "purchase");
+    absorbed["narration"] = json!("Merged draft");
     ops.push(("open-salary", open("Income:Salary")));
+    ops.push(("open-closed", open("Assets:Closed")));
     for (index, period) in ["daily", "weekly", "monthly", "quarterly", "yearly"]
         .into_iter()
         .enumerate()
@@ -893,6 +898,19 @@ fn syntax_ledger() -> LedgerState {
     }
     ops.extend([
         (
+            "commodity",
+            create(json!({
+                "type": "commodity", "date": "2026-01-01", "currency": "USD",
+            })),
+        ),
+        (
+            "price",
+            create(json!({
+                "type": "price", "date": "2026-01-02", "currency": "USD",
+                "amount": {"number": "1.30", "currency": "SGD"},
+            })),
+        ),
+        (
             "salary",
             create(json!({
                 "type": "transaction", "date": "2026-01-01", "narration": "Salary",
@@ -909,7 +927,7 @@ fn syntax_ledger() -> LedgerState {
                 json!({"meta": {"possible_duplicate_of": "email"}}),
             )),
         ),
-        ("email", create(email("4.50", "e1", "purchase"))),
+        ("email", create(absorbed)),
         (
             "merge",
             json!({"op": "merge", "keep": "manual", "absorb": "email", "auto": true}),
@@ -920,7 +938,10 @@ fn syntax_ledger() -> LedgerState {
             "settle",
             json!({"op": "merge", "keep": "hold", "absorb": "settled"}),
         ),
-        ("typo", create(manual("!", "99", json!({})))),
+        (
+            "typo",
+            create(manual("!", "99", json!({"narration": "Voided draft"}))),
+        ),
         ("void", json!({"op": "void", "target": "typo"})),
         (
             "hinted",
@@ -939,16 +960,36 @@ fn syntax_ledger() -> LedgerState {
             "reverse",
             create(json!({"type": "reverse", "date": "2026-01-09", "target": "refund"})),
         ),
+        (
+            "balance",
+            create(json!({
+                "type": "balance", "date": "2026-01-02", "account": "Assets:Bank",
+                "amount": {"number": "1000", "currency": "SGD"},
+            })),
+        ),
+        (
+            "close",
+            create(json!({
+                "type": "close", "date": "2026-01-10", "account": "Assets:Closed",
+            })),
+        ),
     ]);
     state(&ops)
 }
 
 #[test]
-fn every_new_directive_and_op_exports_validly() {
+fn every_directive_exports_validly() {
     let ledger = syntax_ledger().ledger().unwrap();
     ledger.validate_export().unwrap();
     let export = ledger.export();
     for needle in [
+        "option \"operating_currency\" \"SGD\"",
+        "open Assets:Bank",
+        "close Assets:Closed",
+        "commodity USD",
+        "balance Assets:Bank 1000 SGD",
+        "price USD 1.30 SGD",
+        "2026-01-09 *",
         "custom \"budget\" Expenses:Coffee \"quarterly\" 4.50 SGD",
         "#pay/2026.01 #A-b_c ^payslip-1",
         "  employer-id: \"ACME \\\"Inc\\\" \\\\ Ltd\"",
@@ -958,15 +999,30 @@ fn every_new_directive_and_op_exports_validly() {
     ] {
         assert!(export.contains(needle), "missing {needle:?} in\n{export}");
     }
-    assert!(!export.contains("99"));
+    assert!(!export.contains("Voided draft"));
+    assert!(!export.contains("Merged draft"));
     assert!(!export.contains("possible_duplicate_of"));
 }
 
 #[test]
 #[ignore = "requires the upstream bean-check command on PATH"]
-fn beancount_accepts_every_new_directive_and_op() {
+fn beancount_accepts_every_directive() {
     let ledger = syntax_ledger().ledger().unwrap();
     bean_check(&ledger.export()).unwrap();
+}
+
+#[test]
+#[ignore = "requires uv and the Fava smoke script dependencies"]
+fn fava_accepts_every_directive_and_calculates_budgets() {
+    use std::process::Command;
+
+    let export = syntax_ledger().ledger().unwrap().export();
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fava_smoke.py");
+    check_export(
+        &export,
+        Command::new("uv").args(["run", "--python", "3.13", "--script", script]),
+    )
+    .unwrap();
 }
 
 // Review findings (REVIEW-m2-ops.md).

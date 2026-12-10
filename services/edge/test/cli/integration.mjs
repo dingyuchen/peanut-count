@@ -124,7 +124,7 @@ function proxyEdge(upstreamUrl) {
   }
 }
 
-test('CLI syncs, migrates history and recovers from edge failures', {
+test('CLI syncs, downloads exports, migrates history and recovers from edge failures', {
   skip: !enabled,
   timeout: 240_000,
 }, async t => {
@@ -222,6 +222,7 @@ test('CLI syncs, migrates history and recovers from edge failures', {
   const id = (await run(first, ['add'], { input: open })).stdout.trim()
   assert.equal(id[14], '7')
   assert.deepEqual((await status(first)).pending.map(op => op.state), ['pending'])
+  assert.doesNotMatch((await run(second, ['export', '--remote'])).stdout, /open Expenses:Coffee/)
   proxy.loseNextResponse('/v1/auth/refresh')
   const lostRefresh = await run(first, ['sync'], { code: 1 })
   assert.match(lostRefresh.stderr, /503/)
@@ -232,6 +233,17 @@ test('CLI syncs, migrates history and recovers from edge failures', {
   const rotated = JSON.parse(await readFile(firstPath, 'utf8'))
   assert.notEqual(rotated.session.refresh_token, before.session.refresh_token)
   assert.equal((await stat(firstPath)).mode & 0o777, 0o600)
+
+  const secondPath = second + '.sync.json'
+  const secondStatus = await status(second)
+  const secondCredentials = JSON.parse(await readFile(secondPath, 'utf8'))
+  secondCredentials.session.access_token = expiredAccessToken(secondCredentials.session.access_token)
+  await writeFile(secondPath, JSON.stringify(secondCredentials))
+  const downloaded = await run(second, ['export', '--remote'])
+  assert.match(downloaded.stdout, /open Expenses:Coffee/)
+  assert.deepEqual(await status(second), secondStatus)
+  const secondRotated = JSON.parse(await readFile(secondPath, 'utf8'))
+  assert.notEqual(secondRotated.session.refresh_token, secondCredentials.session.refresh_token)
 
   const expired = {
     ...rotated,
@@ -252,7 +264,7 @@ test('CLI syncs, migrates history and recovers from edge failures', {
   assert.match(recovered.stderr, /Could not load saved edge credentials/)
   assert.equal((await stat(firstPath)).mode & 0o777, 0o600)
 
-  await run(second, ['sync'], { token: secondSession.access_token })
+  await run(second, ['sync'], { token: secondRotated.session.access_token })
   assert.match((await run(second, ['export'])).stdout, /open Expenses:Coffee/)
   await run(first, ['sync'])
   await run(second, ['sync'])
@@ -271,6 +283,7 @@ test('CLI syncs, migrates history and recovers from edge failures', {
   ])
   await run(second, ['sync'], { code: 1 })
   assert.deepEqual(await status(second), conflicted)
+  assert.match((await run(second, ['export', '--remote'])).stdout, /open Expenses:Duplicate/)
   await run(second, ['discard-pending', conflictId])
   await run(second, ['sync'])
   assert.deepEqual(await status(second), { remote_sequence: 4, pending: [] })

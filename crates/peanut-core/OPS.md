@@ -561,9 +561,12 @@ this flag.
 Transactions export as
 `DATE FLAG ["payee"] "narration" #tag... ^link...`, followed by one indented
 `key: "value"` line per metadata key in key order, then the postings. Strings escape
-`\` and `"`. Budgets export as Fava budgets:
+`\` and `"`. Budgets export as native Fava budgets, with an
+`operating_currency` option for each active budget currency:
 
 ```beancount
+option "operating_currency" "SGD"
+
 2026-01-01 custom "budget" Expenses:Coffee "monthly" 80.00 SGD
 2026-01-05 ! "Blue Bottle" "Coffee" #coffee ^email-8f3a1c
   card_last4: "4242"

@@ -11,6 +11,8 @@ import { errorCode, uuid } from './http'
 import { decryptRawEmail, encryptRawEmail, rawEmailKeys, rawEmailTtl } from './raw-email'
 import { readRawMessage } from './raw-message'
 import { Registry } from './registry'
+import { matchesExportTag, utcDay } from './beancount-export'
+import { writeLedgerBackup } from './ledger-backups'
 import { encode } from './tokens'
 
 type Stored = { seq: number; op_id: string; body: string }
@@ -32,7 +34,6 @@ type EmailEntry = { payee?: string | null; meta?: Record<string, string>
 const uncategorized = 'Expenses:Uncategorized'
 export type ExportResult = { beancount: string } | { error: { code: string; message: string } }
 const backupDelay = 10 * 60_000
-export const dailySnapshots = 30
 export const schemaVersion = 7
 // Authenticated mail per inbound token and hour: the first 200 distinct messages are parsed, the next 800 are held
 // for review with their raw copy, and any beyond the 1,000 ceiling are held without it. Mail is never bounced.
@@ -75,10 +76,6 @@ export function migrate(storage: DurableObjectStorage) {
     if (pragma !== null && pragma !== schemaVersion) storage.sql.exec(`PRAGMA user_version = ${schemaVersion}`)
     return version
   })
-}
-
-async function gzip(text: string) {
-  return new Response(new Blob([text]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer()
 }
 
 export class UserLedger extends DurableObject<Bindings> {
@@ -346,6 +343,16 @@ export class UserLedger extends DurableObject<Bindings> {
     }
   }
 
+  async conditionalExport(condition: string | null) {
+    // Render a snapshot before yielding to Web Crypto. A deploy can change its bytes at the same head.
+    const exported = this.exportBeancount()
+    if ('error' in exported) return exported
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(exported.beancount))
+    const hex = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+    const etag = `"${hex}"`
+    return matchesExportTag(condition, etag) ? { etag } : { ...exported, etag }
+  }
+
   private async scheduleAlarm(deadline: number) {
     const alarm = await this.ctx.storage.getAlarm()
     if (alarm === null || alarm > deadline) await this.ctx.storage.setAlarm(deadline)
@@ -355,34 +362,36 @@ export class UserLedger extends DurableObject<Bindings> {
     return this.scheduleAlarm(Date.now() + backupDelay)
   }
 
-  // Writes users/<id>/latest.* and users/<id>/daily/<UTC date>.*, then keeps only the newest
-  // `dailySnapshots` days. The op-log is written first and independently: it is the authoritative backup,
-  // and a ledger that cannot be exported must not stop it.
+  async queueDailyExport() {
+    await this.ctx.blockConcurrencyWhile(async () => {
+      if (this.ctx.storage.kv.get('owner') && this.ctx.storage.kv.get('last_export_day') !== utcDay())
+        await this.scheduleBackup()
+    })
+  }
+
   async alarm() {
     await this.ctx.blockConcurrencyWhile(async () => {
       const owner = this.ctx.storage.kv.get<string>('owner')
       if (!owner) return
-      await this.pruneRawEmail()
-      const head = String(this.head())
-      const log = this.sql.exec<Stored & { author: string; created_at: string }>('SELECT * FROM ledger_ops ORDER BY seq')
-        .toArray().map(row => JSON.stringify({ ...row, body: JSON.parse(row.body) })).join('\n')
-      let exported: ExportResult
-      try { exported = this.exportBeancount() } catch (err) {
-        exported = { error: { code: errorCode(err) ?? 'internal', message: 'Export failed' } }
-      }
-      const prefix = `users/${owner}/`
-      const day = new Date(Date.now()).toISOString().slice(0, 10)
-      const archive = await gzip(log + '\n')
-      const ndjson = { httpMetadata: { contentType: 'application/x-ndjson' }, customMetadata: { head } }
-      await Promise.all([prefix + 'latest', `${prefix}daily/${day}`].map(key => this.env.BACKUPS.put(key + '.ndjson.gz', archive, ndjson)))
-      if ('beancount' in exported) {
-        const text = { httpMetadata: { contentType: 'text/plain; charset=utf-8' }, customMetadata: { head } }
-        await Promise.all([prefix + 'latest', `${prefix}daily/${day}`].map(key => this.env.BACKUPS.put(key + '.beancount', exported.beancount, text)))
-      } else {
-        console.error('Ledger backup skipped the Beancount export', exported.error.code)
-      }
-      await this.pruneDaily(prefix + 'daily/', day)
+      const results = await Promise.allSettled([this.pruneRawEmail(), this.backup(owner)])
+      const failed = results.filter(result => result.status === 'rejected')
+      if (failed.length === 1) throw failed[0].reason
+      if (failed.length > 1) throw new AggregateError(failed.map(result => result.reason), 'Ledger alarm jobs failed')
     })
+  }
+
+  private async backup(owner: string) {
+    const day = utcDay()
+    const head = String(this.head())
+    const log = this.sql.exec<Stored & { author: string; created_at: string }>('SELECT * FROM ledger_ops ORDER BY seq')
+      .toArray().map(row => JSON.stringify({ ...row, body: JSON.parse(row.body) })).join('\n')
+    let exported: ExportResult
+    try { exported = this.exportBeancount() } catch (err) {
+      exported = { error: { code: errorCode(err) ?? 'internal', message: 'Export failed' } }
+    }
+    this.ctx.storage.kv.delete('last_export_day')
+    if (await writeLedgerBackup(this.env.BACKUPS, owner, day, head, log, exported))
+      this.ctx.storage.kv.put('last_export_day', day)
   }
 
   private async pruneRawEmail() {
@@ -396,18 +405,6 @@ export class UserLedger extends DurableObject<Bindings> {
     const next = this.sql.exec<{ expires_at: string }>(`SELECT expires_at FROM ingest_emails
       WHERE expires_at IS NOT NULL ORDER BY expires_at LIMIT 1`).toArray()[0]
     if (next) await this.scheduleAlarm(Date.parse(next.expires_at))
-  }
-
-  private async pruneDaily(prefix: string, today: string) {
-    const oldest = new Date(Date.parse(today) - (dailySnapshots - 1) * 86_400_000).toISOString().slice(0, 10)
-    const stale: string[] = []
-    let cursor: string | undefined
-    do {
-      const page = await this.env.BACKUPS.list({ prefix, cursor })
-      for (const { key } of page.objects) if (key.slice(prefix.length, prefix.length + 10) < oldest) stale.push(key)
-      cursor = page.truncated ? page.cursor : undefined
-    } while (cursor)
-    for (let i = 0; i < stale.length; i += 1000) await this.env.BACKUPS.delete(stale.slice(i, i + 1000))
   }
 
   // Idempotent, so a failed deletion can be retried by the account owner or the scheduled sweeper.

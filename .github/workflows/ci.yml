@@ -51,6 +51,9 @@ jobs:
       - name: Check Beancount exports with bean-check
         run: cargo test --locked -p peanut-core beancount_accepts -- --ignored
 
+      - name: Load Beancount export and calculate a budget in Fava
+        run: cargo test --locked -p peanut-core fava_accepts -- --ignored
+
       - name: Run other workspace tests, including CLI sync against the edge
         env:
           PEANUT_TEST_EDGE_CLI: '1'

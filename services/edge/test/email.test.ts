@@ -390,6 +390,47 @@ it('stores raw MIME with AES-GCM, leaves replay untouched and deletes it on expi
   expect((await env.BACKUPS.list({ prefix })).objects).toHaveLength(0)
 })
 
+it('moves a raw MIME expiry alarm earlier for a write backup and a daily export', async () => {
+  const user = await login()
+  const stub = ledgerFor(user.user_id)
+  const alarm = () => runInDurableObject(stub, (_, ctx) => ctx.storage.getAlarm())
+  const prefix = `users/${user.user_id}/`
+  expect(await runDurableObjectAlarm(stub)).toBe(true)
+  expect(await alarm()).toBeNull()
+
+  // With only the allowlist configured, the notice goes to review and schedules raw expiry.
+  expect((await api(user, senderList, 'PUT', { allowed_senders: ['example-bank.test'] })).status).toBe(200)
+  expect(await deliver(await inbound(user), await alertFor(user))).not.toHaveBeenCalled()
+  expect((await inbox(user)).emails).toHaveLength(1)
+  const [raw] = (await env.BACKUPS.list({ prefix: prefix + 'emails/' })).objects
+  expect(raw).toBeDefined()
+  const expiry = await alarm()
+  expect(expiry).toBeGreaterThan(Date.now() + 13 * 86_400_000)
+
+  const beforePush = Date.now()
+  const pushed = await post('/v1/sync', {
+    device_id: user.device_id, base_seq: 2, ops: [{ op_id: crypto.randomUUID(),
+      body: { type: 'open', date: '2026-12-01', account: 'Assets:AlarmTest' } }],
+  }, user.access_token)
+  expect(await pushed.json()).toMatchObject({ head: 3, rejected: [] })
+  const writeBackup = await alarm()
+  expect(writeBackup).toBeGreaterThanOrEqual(beforePush + 10 * 60_000)
+  expect(writeBackup).toBeLessThanOrEqual(Date.now() + 10 * 60_000)
+  expect(await runDurableObjectAlarm(stub)).toBe(true)
+  expect(await alarm()).toBe(expiry)
+  expect(await env.BACKUPS.head(raw.key)).not.toBeNull()
+  expect(await (await env.BACKUPS.get(prefix + 'exports/latest.beancount'))!.text()).toContain('open Assets:AlarmTest')
+
+  await runInDurableObject(stub, (_, ctx) => { ctx.storage.kv.put('last_export_day', '1970-01-01') })
+  const beforeDaily = Date.now()
+  await ledgerClient(stub).queueDailyExport()
+  const dailyBackup = await alarm()
+  expect(dailyBackup).toBeGreaterThanOrEqual(beforeDaily + 10 * 60_000)
+  expect(dailyBackup).toBeLessThanOrEqual(Date.now() + 10 * 60_000)
+  await ledgerClient(stub).queueDailyExport()
+  expect(await alarm()).toBe(dailyBackup)
+})
+
 it('replaces settings lists atomically, validates each item, and isolates users', async () => {
   const user = await login()
   const other = await login()

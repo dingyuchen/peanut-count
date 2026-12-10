@@ -1,5 +1,7 @@
 import { deleteAccount, sweepDeletions } from './account'
 import { activityFeed } from './activity'
+import { downloadBeancount } from './beancount-export'
+import { queueDailyExports } from './export-cron'
 import { ledgerClient } from './ledger-client'
 import type { Json } from './core'
 import { auth, authenticate } from './auth'
@@ -70,11 +72,7 @@ async function route(request: Request, env: Bindings) {
     return emailSettings(request, path, registry, user, ledger)
   if (path === '/v1/inbox' || path.startsWith('/v1/inbox/')) return emailInbox(request, url, ledger)
   if (path === '/v1/activity') return activityFeed(request, url, ledger)
-  if (method === 'GET' && path === '/v1/export.beancount') {
-    const exported = await ledger.exportBeancount()
-    if ('error' in exported) throw new HttpError(422, exported.error.code, exported.error.message)
-    return new Response(exported.beancount, { headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' } })
-  }
+  if (method === 'GET' && path === '/v1/export.beancount') return downloadBeancount(request, ledger)
   if (path === '/v1/sync' && method === 'GET') {
     const limit = cursor(url, 'limit', 500)
     if (limit < 1 || limit > 1000) invalid('limit must be between 1 and 1000')
@@ -104,7 +102,14 @@ export default {
     }
   },
   async scheduled(_controller, env) {
-    await sweepDeletions(env)
+    const jobs = ['account deletion sweep', 'daily export fan-out'] as const
+    const results = await Promise.allSettled([sweepDeletions(env), queueDailyExports(env)])
+    for (const [i, result] of results.entries()) {
+      if (result.status === 'rejected')
+        console.error('Scheduled job failed', jobs[i], result.reason instanceof Error ? result.reason.name : 'Unknown error')
+    }
+    const failed = results.find(result => result.status === 'rejected')
+    if (failed) throw failed.reason
   },
   email: receiveEmail,
 } satisfies ExportedHandler<Bindings>

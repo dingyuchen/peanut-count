@@ -216,10 +216,31 @@ export class Registry {
     return stored.results.map(row => row.domain)
   }
   async pendingDeletions(limit: number) {
-    const rows = await this.query('SELECT id FROM users WHERE deleting=1 LIMIT ?', limit).all<{ id: string }>()
+    const rows = await this.query(`SELECT id FROM users WHERE deleting=1
+      ORDER BY deletion_attempted_at NULLS FIRST, id LIMIT ?`, limit).all<{ id: string }>()
     return rows.results.map(row => row.id)
   }
-  async beginDeletion(user: string) { await this.query('UPDATE users SET deleting=1 WHERE id=?', user).run() }
+  async overdueDeletionCount() {
+    return await this.query(`SELECT count(*) AS total FROM users WHERE deleting=1
+      AND deletion_started_at < ?`, now() - 86_400).first<number>('total') ?? 0
+  }
+  async beginDeletion(user: string) {
+    const t = now()
+    await this.query(`UPDATE users SET deleting=1, deletion_started_at=coalesce(deletion_started_at, ?),
+      deletion_attempted_at=? WHERE id=?`, t, t, user).run()
+  }
+  async exportScanCursor() {
+    return await this.query('SELECT after_id FROM export_scan WHERE singleton=1').first<string>('after_id') ?? ''
+  }
+  async exportScanUsers(after: string, limit: number) {
+    const rows = await this.query(`SELECT id FROM users WHERE deleting=0 AND id>?
+      ORDER BY id LIMIT ?`, after, limit).all<{ id: string }>()
+    return rows.results.map(row => row.id)
+  }
+  async advanceExportScan(after: string) {
+    await this.query(`INSERT INTO export_scan(singleton,after_id) VALUES(1,?)
+      ON CONFLICT(singleton) DO UPDATE SET after_id=excluded.after_id`, after).run()
+  }
   async deleteUser(user: string) {
     await this.db.batch([
       this.query('DELETE FROM magic_links WHERE email IN (SELECT email FROM user_emails WHERE user_id=?)', user),
