@@ -1,0 +1,19 @@
+{
+  "name": "@peanut/core-wasm",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./js/index.ts",
+    "./peanut_core.wasm": "./dist/peanut_core.wasm"
+  },
+  "scripts": {
+    "build": "node ./js/build.mjs",
+    "test": "node --test",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "~26.6.6",
+    "typescript": "~6.0.3"
+  }
+}

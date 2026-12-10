@@ -9,8 +9,10 @@ the shared history. Beancount text is generated on demand.
 
 | Directory | Component |
 | --- | --- |
-| [services/server](services/server) | Rust CLI, ledger, sync, and MCP server |
+| [services/server](services/server) | Rust CLI, sync, and MCP server |
 | [services/edge](services/edge) | Cloudflare sync, passkeys, magic links and ledger backups |
+| [crates/peanut-core](crates/peanut-core) | Ledger validation, booking, and Beancount export |
+| [crates/peanut-core-wasm](crates/peanut-core-wasm) | WASM build and TypeScript loader for the ledger core |
 | [apps/ios](apps/ios) | React Native iOS client with PDF statement import |
 | [training/statement-parser](training/statement-parser) | Training and evaluation for statement-row classification |
 
@@ -18,7 +20,8 @@ the shared history. Beancount text is generated on demand.
 
 Install Node.js 26 LTS, npm 11.21.3, rustup, and uv 0.13.13 or newer
 with access to Python 3.9 or newer. Rustup reads `rust-toolchain.toml`
-to select Rust 1.89.0 with Clippy and rustfmt. From the repo root:
+to select Rust 1.89.0 with Clippy, rustfmt, and the `wasm32-unknown-unknown`
+target. From the repo root:
 
 ```sh
 npm ci
@@ -29,12 +32,14 @@ npm run check
 ```
 
 Turborepo discovers the Cargo and uv workspaces through experimental
-integrations. The default build produces the Rust debug binary. Run
-`npx turbo run build --filter='!peanut-count-edge' -- --release` to build with the same
-release profile as CI (the edge Worker's `wrangler` build takes no `--release` flag).
+integrations. The default build produces the Rust debug binary, an
+optimized WASM module and the bundled edge Worker. Run
+`npx turbo run build --filter=peanut-count -- --release` to build the binary
+with the same release profile as CI (the Worker's `wrangler` build takes no
+`--release` flag).
 Locally, Turbo can narrow Rust tests to affected crates. CI runs
 `cargo test --workspace --locked` on every build and uses Turbo to run other
-workspace tests, including the mobile app's `node --test` suite.
+workspace tests, including Node tests for the mobile app and WASM adapter.
 The statement parser has no runtime dependencies and uses locked ty for
 `npm run check`.
 Run `uv lock` after changing Python workspace metadata or dependencies.
@@ -252,10 +257,15 @@ See the [iOS setup guide](apps/ios/README.md) for the share and import flow.
 ## Verification
 
 ```sh
-cargo test --locked
+cargo test --workspace --locked
 # With upstream bean-check on PATH.
-cargo test --locked --bin peanut-count beancount_accepts_investment_export -- --ignored
+cargo test --locked -p peanut-core beancount_accepts_investment_export -- --ignored
+npx turbo run test --filter=@peanut/core-wasm
 ```
+
+Build just the WASM module with `npm run build -w @peanut/core-wasm`. The
+package exports the TypeScript loader as `@peanut/core-wasm` and the compiled
+module as `@peanut/core-wasm/peanut_core.wasm`.
 
 Run the ignored sqld test directly with Cargo against a disposable empty database.
 

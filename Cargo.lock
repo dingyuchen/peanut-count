@@ -1206,16 +1206,37 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
+name = "peanut-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bigdecimal",
+ "chrono",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "peanut-core-wasm"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "peanut-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "peanut-count"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "argon2",
  "axum",
- "bigdecimal",
  "chrono",
  "clap",
  "libsql",
+ "peanut-core",
  "rmcp",
  "rusqlite",
  "schemars",

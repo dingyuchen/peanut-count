@@ -9,6 +9,22 @@
     "test": {},
     "lint": {},
     "check": {},
+    "@peanut/core-wasm#build": {
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/Cargo.toml",
+        "$TURBO_ROOT$/Cargo.lock",
+        "$TURBO_ROOT$/rust-toolchain.toml",
+        "$TURBO_ROOT$/crates/peanut-core/**"
+      ],
+      "outputs": ["dist/peanut_core.wasm"],
+      "env": ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"],
+      "passThroughEnv": ["CARGO_TARGET_DIR"]
+    },
+    "@peanut/core-wasm#test": {
+      "dependsOn": ["build"]
+    },
+    "@peanut/core-wasm#typecheck": {},
     "peanut-count-mobile#typecheck": {},
     "peanut-count#build": {
       "env": ["LIBSQLITE3_FLAGS", "SQLITE_MAX_*"]
