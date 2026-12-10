@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 
-use crate::ledger::{Entry, Ledger, Record};
+use peanut_core::ledger::{Entry, Ledger, Record};
 
 const SCHEMA: &str = "
     CREATE TABLE entries (

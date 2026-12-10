@@ -10,6 +10,7 @@
 /apps/ios/.expo/
 /apps/ios/ios/
 /apps/ios/dist/
+/crates/peanut-core-wasm/dist/
 /apps/ios/DerivedData/
 xcuserdata/
 __pycache__/
