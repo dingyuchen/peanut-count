@@ -39,31 +39,75 @@ async function configure(user: Login) {
   expect((await api(user, '/v1/settings/account-hints/example-bank/4242', 'PUT', { account: 'Assets:Cash' })).status).toBe(204)
 }
 
-it('applies one draft for concurrent replay and preserves provenance in sync, rows and export', async () => {
+it('serializes pushes and concurrent replay and preserves provenance in sync, rows and export', async () => {
   const user = await login()
   const to = await inbound(user)
   await configure(user)
   const raw = bankResult + '\n' + purchase
-  const delivered = await Promise.all([deliver(to, raw), deliver(to, raw)])
-  delivered.forEach(reject => expect(reject).not.toHaveBeenCalled())
   const ledger = ledgerClient(ledgerFor(user.user_id))
+  const manual = { op_id: crypto.randomUUID(),
+    body: { op: 'create', entry: { type: 'open', account: 'Expenses:Shopping', date: '2026-12-01' } } }
+  const [first, replay, pushed] = await Promise.all([
+    deliver(to, raw), deliver(to, raw), ledger.push(user.device_id, 2, [manual]),
+  ])
+  expect(first).not.toHaveBeenCalled()
+  expect(replay).not.toHaveBeenCalled()
+  expect(pushed.accepted).toHaveLength(1)
   const { ops, head } = await ledger.pull(2, 10)
-  expect(head).toBe(3)
-  expect(ops).toHaveLength(1)
-  expect(ops[0].op_id).toMatch(/^[\da-f]{8}-[\da-f]{4}-7/)
-  expect(ops[0].body).toMatchObject({ op: 'create', entry: { flag: '!', meta: { source: 'email', kind: 'purchase' },
+  expect(head).toBe(4)
+  expect(ops).toHaveLength(2)
+  const email = ops.find(op => op.op_id !== manual.op_id)!
+  expect(email.op_id).toMatch(/^[\da-f]{8}-[\da-f]{4}-7/)
+  expect(email.body).toMatchObject({ op: 'create', entry: { flag: '!', meta: { source: 'email', kind: 'purchase' },
     postings: [{ account: 'Assets:Cash', units: { number: '-1234.50' } },
       { account: 'Expenses:Uncategorized', units: { number: '1234.50' } }] } })
   const stored = await runInDurableObject(ledgerFor(user.user_id), (_, ctx) => ({
     emails: ctx.storage.sql.exec('SELECT status,directive_id FROM ingest_emails').toArray(),
-    directives: ctx.storage.sql.exec('SELECT flag,meta FROM directives WHERE id=?', ops[0].op_id).toArray(),
+    directives: ctx.storage.sql.exec('SELECT flag,meta FROM directives WHERE id=?', email.op_id).toArray(),
   }))
-  expect(stored.emails).toEqual([{ status: 'parsed', directive_id: ops[0].op_id }])
+  expect(stored.emails).toEqual([{ status: 'parsed', directive_id: email.op_id }])
   expect(stored.directives).toEqual([{ flag: '!', meta: expect.stringContaining('"source":"email"') }])
   expect(await (await api(user, '/v1/export.beancount')).text()).toContain('2026-12-09 ! "Fictional Mart" "Email purchase" ^email-')
   const reversed = await ledger.push(user.device_id, head, [{ op_id: crypto.randomUUID(),
-    body: { type: 'reverse', date: '2026-12-10', target: ops[0].op_id } }])
+    body: { type: 'reverse', date: '2026-12-10', target: email.op_id } }])
   expect(reversed.rejected[0].code).toBe('invariant')
+})
+
+it('settles and unmerges two real intake drafts through the v2 ledger', async () => {
+  const user = await login()
+  const to = await inbound(user)
+  await configure(user)
+  const raw = bankResult + '\n' + purchase
+  const hold = raw.replace('<purchase-1@', '<hold-1@').replace('Kind: purchase', 'Kind: auth_hold')
+    .replace('1,234.50', '150.00')
+  expect(await deliver(to, hold)).not.toHaveBeenCalled()
+  expect(await deliver(to, raw.replace('1,234.50', '125.00'))).not.toHaveBeenCalled()
+  const stub = ledgerFor(user.user_id)
+  const ledger = ledgerClient(stub)
+  const { ops: [keep, absorb], head } = await ledger.pull(2, 10)
+  const merge = crypto.randomUUID()
+  const result = await ledger.push(user.device_id, head, [{ op_id: merge,
+    body: { op: 'merge', keep: keep.op_id, absorb: absorb.op_id, auto: true } }])
+  expect(result.rejected).toEqual([])
+  expect(result.accepted).toHaveLength(1)
+  const rows = () => runInDurableObject(stub, (_, ctx) => ({
+    keep: ctx.storage.sql.exec('SELECT flag,meta FROM directives WHERE id=?', keep.op_id).one(),
+    absorb: ctx.storage.sql.exec('SELECT status FROM directives WHERE id=?', absorb.op_id).one().status,
+    source: ctx.storage.sql.exec('SELECT account,units_num FROM postings WHERE directive_id=? AND idx=0', keep.op_id).one(),
+    aliases: ctx.storage.sql.exec('SELECT * FROM merchant_aliases').toArray(),
+  }))
+  expect(await rows()).toEqual({
+    keep: { flag: '*', meta: expect.stringContaining('"kind":"purchase"') }, absorb: 'merged',
+    source: { account: 'Assets:Cash', units_num: '-125.00' },
+    aliases: [{ pattern: 'Fictional Mart', payee: 'Fictional Mart', account: 'Expenses:Uncategorized' }],
+  })
+  const undone = await ledger.push(user.device_id, result.head, [{ op_id: crypto.randomUUID(),
+    body: { op: 'unmerge', merge_op: merge } }])
+  expect(undone.rejected).toEqual([])
+  expect(await rows()).toEqual({
+    keep: { flag: '!', meta: expect.stringContaining('"kind":"auth_hold"') }, absorb: 'active',
+    source: { account: 'Assets:Cash', units_num: '-150.00' }, aliases: [],
+  })
 })
 
 it('rejects unknown senders, unauthenticated mail, stale tokens and oversized streams', async () => {

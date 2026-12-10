@@ -5,9 +5,11 @@ use std::{collections::BTreeMap, str::FromStr};
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
-use crate::ledger::{Amount, Posting};
+use crate::{
+    ledger::{Amount, Entry, Flag, Posting},
+    ops::{KIND_AUTH_HOLD, META_BANK_MERCHANT, META_KIND, META_SOURCE, Op, SOURCE_EMAIL},
+};
 
 pub use normalize::{EmailInput, GmailConfirmation, Header, NormalizedEmail, normalize};
 
@@ -30,7 +32,7 @@ impl Kind {
             Self::Purchase => "purchase",
             Self::Refund => "refund",
             Self::Transfer => "transfer",
-            Self::AuthHold => "auth_hold",
+            Self::AuthHold => KIND_AUTH_HOLD,
             Self::Reversal => "reversal",
         }
     }
@@ -44,7 +46,7 @@ impl FromStr for Kind {
             "purchase" => Ok(Self::Purchase),
             "refund" => Ok(Self::Refund),
             "transfer" => Ok(Self::Transfer),
-            "auth_hold" => Ok(Self::AuthHold),
+            KIND_AUTH_HOLD => Ok(Self::AuthHold),
             "reversal" => Ok(Self::Reversal),
             _ => Err(()),
         }
@@ -111,30 +113,6 @@ pub struct PayeeHistory {
     pub account: String,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-pub struct TransactionAnnotations {
-    pub flag: String,
-    pub links: Vec<String>,
-    pub meta: BTreeMap<String, String>,
-}
-
-#[derive(Serialize)]
-pub struct MappedTransaction {
-    date: NaiveDate,
-    payee: String,
-    narration: String,
-    postings: [Posting; 2],
-    #[serde(flatten)]
-    annotations: TransactionAnnotations,
-}
-
-/// Serialize the mapped transaction at the ledger op-format boundary.
-pub fn to_op_body(transaction: &MappedTransaction) -> Value {
-    let mut entry = json!(transaction);
-    entry["type"] = json!("transaction");
-    json!({"op": "create", "entry": entry})
-}
-
 fn lookup_key(s: &str) -> String {
     s.split_whitespace()
         .collect::<Vec<_>>()
@@ -142,11 +120,7 @@ fn lookup_key(s: &str) -> String {
         .to_lowercase()
 }
 
-fn map_transaction(
-    parsed: ParsedTxn,
-    lookups: &Lookups,
-    fingerprint: &str,
-) -> Option<MappedTransaction> {
+fn map_transaction(parsed: ParsedTxn, lookups: &Lookups, fingerprint: &str) -> Option<Op> {
     let fields = parsed.fields;
     let source = lookups
         .account_hints
@@ -208,29 +182,28 @@ fn map_transaction(
         sell: false,
         lot: None,
     };
-    let annotations = TransactionAnnotations {
-        // OPS.md requires email transactions to be drafts, including holds and any future model output.
-        flag: "!".into(),
-        links: vec![format!("email-{}", &fingerprint[..12])],
-        meta: BTreeMap::from([
-            ("source".into(), "email".into()),
-            ("kind".into(), fields.kind.as_str().into()),
-            ("email_fingerprint".into(), fingerprint.into()),
-            ("card_last4".into(), fields.card_last4),
-            ("bank_merchant".into(), fields.merchant.clone()),
-            ("extractor_id".into(), parsed.extractor_id),
-            ("confidence".into(), parsed.confidence.to_string()),
-        ]),
-    };
-    Some(MappedTransaction {
-        date: fields.date,
-        payee: payee.into(),
-        narration: format!("Email {}", fields.kind.as_str().replace('_', " ")),
-        postings: [
-            posting(&source.account, source_amount),
-            posting(account, counter_amount),
-        ],
-        annotations,
+    Some(Op::Create {
+        entry: Entry::Transaction {
+            date: fields.date,
+            flag: Flag::Draft,
+            payee: Some(payee.into()),
+            narration: format!("Email {}", fields.kind.as_str().replace('_', " ")),
+            tags: Vec::new(),
+            links: vec![format!("email-{}", &fingerprint[..12])],
+            meta: BTreeMap::from([
+                (META_SOURCE.into(), SOURCE_EMAIL.into()),
+                (META_KIND.into(), fields.kind.as_str().into()),
+                ("email_fingerprint".into(), fingerprint.into()),
+                ("card_last4".into(), fields.card_last4),
+                (META_BANK_MERCHANT.into(), fields.merchant),
+                ("extractor_id".into(), parsed.extractor_id),
+                ("confidence".into(), parsed.confidence.to_string()),
+            ]),
+            postings: vec![
+                posting(&source.account, source_amount),
+                posting(account, counter_amount),
+            ],
+        },
     })
 }
 
@@ -248,7 +221,7 @@ pub struct ParseResult {
     pub fingerprint: String,
     pub snippet: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub op_body: Option<Value>,
+    pub op_body: Option<Op>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gmail_confirmation: Option<GmailConfirmation>,
 }
@@ -286,9 +259,7 @@ pub fn parse_with(
     let op_body = extractors
         .iter()
         .find_map(|extractor| extractor.extract(&email))
-        .and_then(|transaction| map_transaction(transaction, lookups, &fingerprint))
-        .as_ref()
-        .map(to_op_body);
+        .and_then(|transaction| map_transaction(transaction, lookups, &fingerprint));
     ParseResult {
         status: if op_body.is_some() {
             Status::Parsed

@@ -62,7 +62,8 @@ export class UserLedger extends DurableObject<Bindings> {
       this.ctx.storage.transactionSync(() => {
         const history = this.history()
         for (const account of ['Assets:Cash', 'Expenses:Uncategorized']) {
-          this.append('system', { op_id: crypto.randomUUID(), body: { type: 'open', account, date: '1970-01-01' } }, history)
+          this.append('system', { op_id: crypto.randomUUID(),
+            body: { op: 'create', entry: { type: 'open', account, date: '1970-01-01' } } }, history)
         }
         this.ctx.storage.kv.put('owner', owner)
       })
@@ -98,15 +99,13 @@ export class UserLedger extends DurableObject<Bindings> {
       this.sql.exec('INSERT OR REPLACE INTO postings(directive_id,idx,account,units_num,units_ccy,cost_num,cost_ccy,price_num,price_ccy) VALUES(?,?,?,?,?,?,?,?,?)',
         p.directive_id, p.idx, p.account, p.units_num, p.units_ccy, p.cost_num, p.cost_ccy, p.price_num, p.price_ccy)
     }
+    // Rows keep their last content, postings included: aggregates must filter directives.status = 'active'.
     for (const change of result.status_changes)
       this.sql.exec('UPDATE directives SET status = ? WHERE id = ?', change.status, change.id)
-    for (const change of result.alias_changes ?? []) {
-      if (change.alias) {
-        this.sql.exec('INSERT OR REPLACE INTO merchant_aliases(pattern,payee,account) VALUES(?,?,?)',
-          change.pattern, change.alias.payee, change.alias.account)
-      } else {
-        this.sql.exec('DELETE FROM merchant_aliases WHERE pattern = ?', change.pattern)
-      }
+    for (const { pattern, alias } of result.alias_changes) {
+      if (alias) this.sql.exec('INSERT OR REPLACE INTO merchant_aliases(pattern,payee,account) VALUES(?,?,?)',
+        pattern, alias.payee, alias.account)
+      else this.sql.exec('DELETE FROM merchant_aliases WHERE pattern = ?', pattern)
     }
   }
 

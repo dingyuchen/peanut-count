@@ -90,6 +90,7 @@ enum Report {
     Holdings,
     Gains,
     Prices,
+    Budgets,
 }
 
 impl Report {
@@ -102,6 +103,7 @@ impl Report {
             Self::Holdings => "holdings",
             Self::Gains => "gains",
             Self::Prices => "prices",
+            Self::Budgets => "budgets",
         }
     }
 }

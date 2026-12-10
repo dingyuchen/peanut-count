@@ -176,7 +176,7 @@ fn maps_accounts_in_priority_order() {
             {"payee":"Generic Shop", "source_account":"Liabilities:Card", "account":"Expenses:History"}
         ]
     })).unwrap();
-    let body = |lookups: &Lookups| parse(&mail, lookups).op_body.unwrap()["entry"].clone();
+    let body = |lookups: &Lookups| json!(parse(&mail, lookups).op_body.unwrap())["entry"].clone();
     let counter = |entry: Value| entry["postings"][1]["account"].as_str().unwrap().to_owned();
     let entry = body(&lookups);
     assert_eq!(entry["postings"][0]["account"], "Liabilities:Card");
@@ -227,7 +227,7 @@ fn ordered_model_fallback_always_creates_a_draft() {
         &lookups,
         &[&Model(false), &Model(true), templates::embedded()],
     );
-    let entry = &result.op_body.unwrap()["entry"];
+    let entry = &json!(result.op_body.unwrap())["entry"];
     assert_eq!(entry["flag"], "!");
     assert_eq!(entry["meta"]["extractor_id"], "model:fixture");
     assert_eq!(entry["meta"]["confidence"], "0.95");
