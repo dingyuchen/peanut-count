@@ -146,6 +146,7 @@ export class UserLedger extends DurableObject<Bindings> {
     if (previous) return { op_id: op.op_id, seq: previous.seq, annotated_body: JSON.parse(previous.body) as Json,
       ...this.autoMergeAfter(op.op_id) }
     if (!uuid.test(op.op_id)) throw Object.assign(new Error('Invalid op_id'), { code: 'schema' })
+    this.refuseStaleUndo(op.body)
     const result = ledgerCore().apply(history, op, aliases && this.matchRequest('device', aliases))
     const { accepted, ops } = this.commitMatched(author, op.op_id, result)
     if (aliases && (result.alias_changes.length || result.merge?.alias_changes.length)) aliases.list = undefined
@@ -256,6 +257,20 @@ export class UserLedger extends DurableObject<Bindings> {
         `SELECT template,merchant,auto_merges,auto_unmerges,unmerges FROM merge_stats
         ORDER BY auto_unmerges DESC,unmerges DESC,auto_merges DESC,template,merchant LIMIT 50`).toArray(),
     }
+  }
+
+  // An auto-categorization undo is a full-entry amend built when the email arrived. Once another op touched the
+  // entry, replaying it would erase that change without a word, so it is refused like a stale unmerge. The same
+  // rule makes each undo single-use: the accepted undo is itself a later op on the entry.
+  private refuseStaleUndo(body: Json) {
+    const amend = body as { op?: unknown; target?: unknown }
+    if (amend.op !== 'amend' || typeof amend.target !== 'string') return
+    const row = this.sql.exec<ActivityRow>(`SELECT id,kind,seq,directive_id,summary,undo,created_at FROM activity
+      WHERE kind='auto_categorize' AND directive_id=?`, amend.target).toArray()[0]
+    if (!row?.undo || sortedJson(JSON.parse(row.undo)) !== sortedJson(body)) return
+    if (!this.undoable([row]).has(row.id)) throw Object.assign(
+      new Error('The entry changed after it was categorized, and this undo would erase that change'),
+      { code: 'stale_target' })
   }
 
   private undoable(rows: ActivityRow[]) {
@@ -692,6 +707,13 @@ function emailReview(email: EmailInput, reason: string): EmailOutcome {
   const text = email.text?.trim() || (email.html && htmlSnippetText(email.html).trim()) || email.subject
   const snippet = Array.from(text.slice(0, 2048).replace(/\s+/gu, ' ').replace(/\p{Cc}/gu, '')).slice(0, 240).join('')
   return { status: 'needs_review', snippet, review_reason: reason }
+}
+
+// JSON with object keys sorted at every level, to compare op bodies whatever their key order.
+function sortedJson(value: unknown) {
+  return JSON.stringify(value, (_key, item: unknown) => item && typeof item === 'object' && !Array.isArray(item)
+    ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
+    : item)
 }
 
 // A UUIDv7 for ops the server writes: email entries and automatic merges.

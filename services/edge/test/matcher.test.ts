@@ -5,7 +5,9 @@ import { runInDurableObject } from 'cloudflare:test'
 import { env } from 'cloudflare:workers'
 import { afterAll, expect, it, vi } from 'vitest'
 import worker from '../src/index'
+import { UserLedger } from '../src/ledger-do'
 import type { Json, Op } from '../src/core'
+import type { EmailDelivery } from '../src/email'
 import { ledgerCore } from '../src/core-wasm'
 import { ledgerClient } from '../src/ledger-client'
 import { base, fetcher, ledgerFor, login as loginFrom, type Login } from './client'
@@ -250,31 +252,92 @@ it('rejects a merge that races a void, or an auto-merge, with merged', async () 
   expect(tapped.rejected.map(op => op.code)).toEqual(['merged'])
 })
 
-it('serializes a concurrent push and email intake into one merge in either order', async () => {
+// One merge, whichever of a concurrent push and email intake commits first: the merge follows the second op.
+async function oneMerge(user: Login, entry: Op, pushed: Push) {
+  const { merges, emails, rows, summary } = await state(user)
+  expect(emails).toHaveLength(1)
+  expect(merges).toHaveLength(1)
+  expect(merges[0].body).toEqual({ op: 'merge', keep: entry.op_id, absorb: emails[0].op_id, auto: true })
+  expect(rows[entry.op_id]).toMatchObject({ flag: '*', status: 'active' })
+  expect(rows[emails[0].op_id].status).toBe('merged')
+  expect(summary.directives).toMatchObject({ merged: 1, voided: 0 })
+  const second = Math.max(emails[0].seq, pushed.accepted[0].seq)
+  expect(merges[0].seq).toBe(second + 1)
+  expect(pushed.accepted[0].auto_merge?.op_id === merges[0].op_id).toBe(pushed.accepted[0].seq === second)
+  return emails[0].seq < pushed.accepted[0].seq ? 'email first' : 'push first'
+}
+
+function gate() {
+  let open!: () => void
+  let arrived!: () => void
+  const opened = new Promise<void>(resolve => { open = resolve })
+  const reached = new Promise<void>(resolve => { arrived = resolve })
+  return { open, reached, pass: async () => { arrived(); await opened } }
+}
+
+// Review finding 9: each arrival order is forced while both calls are in flight.
+it('merges once when a push lands while the email is on its way to the ledger', async () => {
+  const user = await setUp()
+  const [mail, entry, door] = [await alert(), manual(), gate()]
+  const ingest = UserLedger.prototype.ingestEmail
+  const held = vi.spyOn(UserLedger.prototype, 'ingestEmail').mockImplementationOnce(async function (this: UserLedger,
+    delivery: EmailDelivery) {
+    await door.pass()
+    return ingest.call(this, delivery)
+  })
+  try {
+    const intake = deliver(user, mail)
+    await door.reached
+    const pushed = await push(user, [entry])
+    door.open()
+    await intake
+    expect(await oneMerge(user, entry, pushed)).toBe('push first')
+  } finally {
+    held.mockRestore()
+  }
+})
+
+it('merges once when a push arrives while the email is being committed', async () => {
+  const user = await setUp()
+  const [mail, entry, door] = [await alert(), manual(), gate()]
+  // Hold the ledger inside the intake's blockConcurrencyWhile, after the email op committed.
+  const ledgerPrototype = UserLedger.prototype as unknown as { scheduleBackup(): Promise<void> }
+  const backup = ledgerPrototype.scheduleBackup
+  const held = vi.spyOn(ledgerPrototype, 'scheduleBackup').mockImplementationOnce(async function (this: UserLedger) {
+    await door.pass()
+    return backup.call(this)
+  })
+  try {
+    const intake = deliver(user, mail)
+    await door.reached
+    let landed = false
+    const pushing = push(user, [entry]).then(result => { landed = true; return result })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    // The push waits for the intake to finish.
+    expect(landed).toBe(false)
+    door.open()
+    const [pushed] = await Promise.all([pushing, intake])
+    expect(await oneMerge(user, entry, pushed)).toBe('email first')
+  } finally {
+    held.mockRestore()
+  }
+})
+
+it('serializes staggered concurrent pushes and email intakes into one merge each', async () => {
   // Sign-in mocks the mailer, so accounts are set up one at a time; only the intake races the push. Staggered
-  // pushes land before, during and after the intake's own awaits (MIME parsing, D1, DKIM).
+  // pushes land before, during and after the intake's own awaits (MIME parsing, D1, DKIM). Which order each
+  // run takes depends on timing; the two tests above force each one.
   const users: Login[] = []
   for (let n = 0; n < 6; n++) users.push(await setUp())
-  const outcomes = await Promise.all(users.map(async (user, n) => {
+  await Promise.all(users.map(async (user, n) => {
     const mail = await alert()
     const entry = manual()
     const intake = deliver(user, mail)
     await new Promise(resolve => setTimeout(resolve, [0, 2, 5, 10, 20, 60][n]))
     const pushed = await push(user, [entry])
     await intake
-    const { merges, emails, rows, summary } = await state(user)
-    expect(merges).toHaveLength(1)
-    expect(merges[0].body).toEqual({ op: 'merge', keep: entry.op_id, absorb: emails[0].op_id, auto: true })
-    expect(rows[entry.op_id]).toMatchObject({ flag: '*', status: 'active' })
-    expect(rows[emails[0].op_id].status).toBe('merged')
-    expect(summary.directives).toMatchObject({ merged: 1, voided: 0 })
-    // The merge follows whichever op came second, in the same transaction.
-    const second = Math.max(emails[0].seq, pushed.accepted[0].seq)
-    expect(merges[0].seq).toBe(second + 1)
-    expect(pushed.accepted[0].auto_merge?.op_id === merges[0].op_id).toBe(pushed.accepted[0].seq === second)
-    return emails[0].seq < pushed.accepted[0].seq ? 'email first' : 'push first'
+    await oneMerge(user, entry, pushed)
   }))
-  expect(outcomes).toHaveLength(users.length)
 })
 
 it('settles a hold automatically only through a known alias', async () => {
@@ -305,8 +368,8 @@ it('settles a hold automatically only through a known alias', async () => {
     hold: ctx.storage.sql.exec('SELECT flag, meta FROM directives WHERE id=?', nextHold.op_id).one(),
     amount: ctx.storage.sql.exec('SELECT units_num FROM postings WHERE directive_id=? AND idx=0', nextHold.op_id).one(),
   }))
-  // The settled amount replaces the hold amount and confirms the entry.
-  expect(rows.hold.flag).toBe('*')
+  // The settled amount replaces the hold amount. Only the user confirms the entry (review finding 3).
+  expect(rows.hold.flag).toBe('!')
   expect(JSON.parse(rows.hold.meta as string)).toMatchObject({ kind: 'purchase', auto_merged: 'true' })
   expect(rows.amount.units_num).toBe('-172.50')
 })
@@ -370,4 +433,38 @@ it('lists automatic categorizations with an amend that undoes them, and pages th
   expect(after.items.find(entry => entry.id === item.id)?.undo).toBeUndefined()
   expect(after.items.filter(entry => entry.undo)).toHaveLength(2)
   for (const query of ['?limit=0', '?limit=201', '?cursor=MA', '?cursor=%2F%2F']) expect((await api(user, '/v1/activity' + query)).status).toBe(400)
+})
+
+// Review finding 5: the undo is a full-entry amend built at intake. Replayed after another edit, it would silently
+// erase that edit, so it is refused once anything else touched the entry, and it works once.
+it('refuses a stale auto-categorization undo and accepts each undo once', async () => {
+  const user = await setUp([{ id: 'shopping', priority: 1, match: 'fictional mart', account: 'Expenses:Shopping' }])
+  await deliver(user, await alert())
+  const [item] = (await activity(user)).items
+  const undo = item.undo as { op: string; target: string; entry: Entry }
+  expect(undo).toMatchObject({ op: 'amend', target: item.id })
+
+  // Device B edits the draft while device A still shows the activity item.
+  const edited = { ...undo.entry, payee: 'Team lunch',
+    postings: [undo.entry.postings[0], { ...undo.entry.postings[1], account: 'Expenses:Fuel' }] }
+  const amend = await push(user, [{ op_id: crypto.randomUUID(), body: { op: 'amend', target: item.id, entry: edited } }])
+  expect(amend.rejected).toEqual([])
+  const stale = await push(user, [{ op_id: crypto.randomUUID(), body: item.undo! }])
+  expect(stale.rejected.map(op => op.code)).toEqual(['stale_target'])
+  const after = await runInDurableObject(ledgerFor(user.user_id), (_, ctx) => ({
+    directive: ctx.storage.sql.exec('SELECT payee FROM directives WHERE id=?', item.id).one(),
+    counter: ctx.storage.sql.exec('SELECT account FROM postings WHERE directive_id=? AND idx=1', item.id).one(),
+  }))
+  expect(after).toEqual({ directive: { payee: 'Team lunch' }, counter: { account: 'Expenses:Fuel' } })
+
+  // An untouched draft is undone once; the same undo pushed again under a new op_id is refused.
+  await deliver(user, await alert({ date: '2026-12-05' }))
+  const fresh = (await activity(user)).items.find(entry => entry.id !== item.id && entry.undo)!
+  expect((await push(user, [{ op_id: crypto.randomUUID(), body: fresh.undo! }])).rejected).toEqual([])
+  const again = await push(user, [{ op_id: crypto.randomUUID(), body: fresh.undo! }])
+  expect(again.rejected.map(op => op.code)).toEqual(['stale_target'])
+  // Key order does not matter.
+  const reordered = Object.fromEntries(Object.entries(item.undo as Record<string, Json>).reverse())
+  expect((await push(user, [{ op_id: crypto.randomUUID(), body: reordered }])).rejected.map(op => op.code))
+    .toEqual(['stale_target'])
 })

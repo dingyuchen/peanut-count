@@ -137,8 +137,9 @@ it('settles and unmerges two real intake drafts through the v2 ledger', async ()
     source: ctx.storage.sql.exec('SELECT account,units_num FROM postings WHERE directive_id=? AND idx=0', keep.op_id).one(),
     aliases: ctx.storage.sql.exec('SELECT * FROM merchant_aliases').toArray(),
   }))
+  // The automatic merge settles the hold but leaves it a draft for review.
   expect(await rows()).toEqual({
-    keep: { flag: '*', meta: expect.stringContaining('"kind":"purchase"') }, absorb: 'merged',
+    keep: { flag: '!', meta: expect.stringContaining('"kind":"purchase"') }, absorb: 'merged',
     source: { account: 'Assets:Cash', units_num: '-125.00' },
     aliases: [{ pattern: 'Fictional Mart', payee: 'Fictional Mart', account: 'Expenses:Uncategorized' }],
   })
