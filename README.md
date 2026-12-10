@@ -203,24 +203,32 @@ take the link from the email Wrangler writes under `services/edge/.wrangler/tmp/
 On Unix the CLI writes the session to `client.db.sync.json` with permissions
 `0600`. It rotates the refresh token automatically when the access token is
 rejected. If refresh returns 401, run `login` again with the same account.
-For CI, set `PEANUT_SYNC_TOKEN` to a current edge access JWT from a test device
-session. The CLI also accepts `sync --token`.
+For CI, sign in with a test device and read `session.access_token` from its
+`client.db.sync.json`. Pass the value as `PEANUT_SYNC_TOKEN` or `sync --token`.
+These access tokens expire after 15 minutes. Token overrides use the supplied
+token for that run and require a fresh value after expiration.
 
 Sync a fresh database before adding entries that use the edge's default
 accounts, `Assets:Cash` and `Expenses:Uncategorized`. Each sync pulls from its
 saved cursor, submits queued operations and pulls again. If two devices submit
 incompatible changes, the rejected operation stays in `status` with its
 code and reason. `sync` exits unsuccessfully while conflicts remain. Use
-`discard-pending UUID` to withdraw a rejected operation and record a corrected
-one. Correct a confirmed transaction with a reversal.
+`retry-pending UUID` to queue the same operation again after a temporary failure
+or after fixing a dependency. Use `discard-pending UUID` to withdraw a rejected
+operation and record a corrected one. If the edge already has a different
+operation with the same ID, the replacement needs a new ID. Correct a
+confirmed transaction with a reversal.
 
 An existing CLI database upgrades on first open. Its saved entries and their
 IDs become local operations eligible to upload, and its edge cursor starts at
 zero. Back up the local database and sync a device that holds the full history
-you want to migrate. If an old ledger already opened a default account, the
-edge may reject that opening as a duplicate. Check `status` and verify that the
-edge account's date, currencies and booking policy suit the existing
-transactions before discarding the old opening.
+you want to migrate. If you followed the offline example above, the old ledger
+already opened `Assets:Cash` and the edge rejects that opening as a duplicate.
+The conflict blocks `export` and new `mobile-serve` statement imports for that
+database. Check `status` and verify that the edge account's date, currencies
+and booking policy suit your transactions before using `discard-pending UUID`
+on the old opening. Discarding it keeps the edge's provisioned account settings,
+including its currencies and booking policy.
 
 ## MCP server
 

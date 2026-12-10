@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { createHmac, randomUUID } from 'node:crypto'
+import { once } from 'node:events'
+import { createServer } from 'node:http'
 import { readFile, readdir, rm, mkdtemp, stat, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
@@ -61,14 +64,80 @@ function expiredAccessToken(token) {
   return unsigned + '.' + createHmac('sha256', secret).update(unsigned).digest('base64url')
 }
 
-test('CLI syncs two devices, refreshes credentials and retains rejected ops', {
+function seedLegacyDb(path, ops) {
+  const db = new DatabaseSync(path)
+  try {
+    db.exec(`
+      CREATE TABLE entries (
+        local_seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, body TEXT NOT NULL,
+        request_body TEXT, remote_seq INTEGER UNIQUE, discarded INTEGER NOT NULL DEFAULT 0
+      ) STRICT;
+      CREATE TABLE sync_peer (singleton INTEGER PRIMARY KEY, id TEXT NOT NULL) STRICT;
+      INSERT INTO sync_peer VALUES(1, 'legacy-peer');
+      PRAGMA user_version = 1;
+    `)
+    const insert = db.prepare('INSERT INTO entries(id, body, remote_seq) VALUES(?, ?, ?)')
+    for (const { id, body, seq = null } of ops) insert.run(id, JSON.stringify(body), seq)
+  } finally {
+    db.close()
+  }
+}
+
+function proxyEdge(upstreamUrl) {
+  const pushes = []
+  let loseResponseFor
+  const server = createServer(async (request, response) => {
+    try {
+      const chunks = []
+      for await (const chunk of request) chunks.push(chunk)
+      const body = Buffer.concat(chunks)
+      const url = new URL(request.url, upstreamUrl)
+      if (request.method === 'POST' && url.pathname === '/v1/sync') {
+        pushes.push({ count: JSON.parse(body).ops.length, bytes: body.length })
+      }
+
+      const upstream = await fetch(url, {
+        method: request.method,
+        headers: {
+          ...(request.headers.authorization && { Authorization: request.headers.authorization }),
+          ...(request.headers['content-type'] && { 'Content-Type': request.headers['content-type'] }),
+        },
+        body: body.length ? body : undefined,
+      })
+      const bytes = Buffer.from(await upstream.arrayBuffer())
+      if (request.method === 'POST' && url.pathname === loseResponseFor && upstream.ok) {
+        loseResponseFor = undefined
+        response.writeHead(503).end('simulated upstream response loss')
+        return
+      }
+      response.writeHead(upstream.status, {
+        'Content-Type': upstream.headers.get('content-type') ?? 'text/plain',
+      }).end(bytes)
+    } catch (error) {
+      response.writeHead(500).end(String(error))
+    }
+  })
+  return {
+    server,
+    pushes,
+    loseNextResponse(path) { loseResponseFor = path },
+  }
+}
+
+test('CLI syncs, migrates history and recovers from edge failures', {
   skip: !enabled,
   timeout: 240_000,
 }, async t => {
   const temp = await mkdtemp(join(tmpdir(), 'peanut-edge-cli-'))
   let worker
+  let proxy
   t.after(async () => {
     try {
+      if (proxy?.server.listening) {
+        const closed = new Promise(resolve => proxy.server.close(resolve))
+        proxy.server.closeAllConnections()
+        await closed
+      }
       await worker?.stop()
     } finally {
       await rm(temp, { recursive: true, force: true })
@@ -94,7 +163,10 @@ test('CLI syncs two devices, refreshes credentials and retains rejected ops', {
     vars: { JWT_SECRET: secret, APP_DOMAIN: domain },
     experimental: { disableDevRegistry: true, disableExperimentalWarning: true, forceLocal: true },
   })
-  const url = 'http://127.0.0.1:' + worker.port
+  proxy = proxyEdge('http://127.0.0.1:' + worker.port)
+  proxy.server.listen(0, '127.0.0.1')
+  await once(proxy.server, 'listening')
+  const url = 'http://127.0.0.1:' + proxy.server.address().port
   const first = join(temp, 'first.db')
   const second = join(temp, 'second.db')
   const email = randomUUID() + '@example.org'
@@ -126,6 +198,7 @@ test('CLI syncs two devices, refreshes credentials and retains rejected ops', {
       running.child.stdin.end(await magicLink(domain, usedLinks) + '\n')
       const result = await running.done
       assert.equal(result.code, 0, result.stderr)
+      return result
     } finally {
       running.child.kill()
     }
@@ -149,10 +222,34 @@ test('CLI syncs two devices, refreshes credentials and retains rejected ops', {
   const id = (await run(first, ['add'], { input: open })).stdout.trim()
   assert.equal(id[14], '7')
   assert.deepEqual((await status(first)).pending.map(op => op.state), ['pending'])
+  proxy.loseNextResponse('/v1/auth/refresh')
+  const lostRefresh = await run(first, ['sync'], { code: 1 })
+  assert.match(lostRefresh.stderr, /503/)
+  assert.deepEqual(JSON.parse(await readFile(firstPath, 'utf8')), before)
+  // The edge already rotated this token. Retrying within the grace window succeeds.
   await run(first, ['sync'])
   assert.deepEqual(await status(first), { remote_sequence: 3, pending: [] })
   const rotated = JSON.parse(await readFile(firstPath, 'utf8'))
   assert.notEqual(rotated.session.refresh_token, before.session.refresh_token)
+  assert.equal((await stat(firstPath)).mode & 0o777, 0o600)
+
+  const expired = {
+    ...rotated,
+    session: {
+      ...rotated.session,
+      access_token: expiredAccessToken(rotated.session.access_token),
+      refresh_token: 'invalid-refresh-token',
+    },
+  }
+  await writeFile(firstPath, JSON.stringify(expired))
+  const failedRefresh = await run(first, ['sync'], { code: 1 })
+  assert.match(failedRefresh.stderr, /run peanut-count login again/)
+  assert.deepEqual(JSON.parse(await readFile(firstPath, 'utf8')), expired)
+
+  await writeFile(firstPath, '{')
+  await run(first, ['sync'], { code: 1 })
+  const recovered = await login(first)
+  assert.match(recovered.stderr, /Could not load saved edge credentials/)
   assert.equal((await stat(firstPath)).mode & 0o777, 0o600)
 
   await run(second, ['sync'], { token: secondSession.access_token })
@@ -197,28 +294,61 @@ test('CLI syncs two devices, refreshes credentials and retains rejected ops', {
   await run(second, ['sync'])
   assert.doesNotMatch((await run(second, ['export'])).stdout, /Edited coffee/)
 
-  // Drive the actual CLI past its 100-op pull page size.
-  const { remote_sequence: base_seq } = await status(second)
-  const response = await fetch(url + '/v1/sync', {
-    method: 'POST',
-    headers: {
-      'Authorization': 'Bearer ' + secondSession.access_token,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      device_id: secondSession.device_id,
-      base_seq,
-      ops: Array.from({ length: 101 }, (_, index) => ({
-        op_id: randomUUID(),
-        body: { ...open, account: 'Expenses:Page' + index },
-      })),
-    }),
-  })
-  assert.equal(response.status, 200)
-  const page = await response.json()
-  assert.deepEqual(page.rejected, [])
-  assert.equal(page.head, base_seq + 101)
-  await run(first, ['sync'])
-  assert.deepEqual(await status(first), { remote_sequence: page.head, pending: [] })
-  assert.match((await run(first, ['export'])).stdout, /open Expenses:Page100/)
+  // Migrate both confirmed history and an outbox. Drop the response to the
+  // first full batch after the edge has applied it, so the CLI retries its prefix.
+  const legacy = join(temp, 'legacy.db')
+  const duplicateDefault = randomUUID()
+  const oldOpen = { ...open, account: 'Expenses:Legacy' }
+  const oldTransaction = {
+    ...draft,
+    flag: '*',
+    narration: 'Legacy transaction',
+    postings: [draft.postings[0], { ...draft.postings[1], account: oldOpen.account }],
+  }
+  const pageOps = Array.from({ length: 101 }, (_, index) => ({
+    id: randomUUID(),
+    body: { ...open, account: 'Expenses:Page' + index },
+  }))
+  seedLegacyDb(legacy, [
+    { id: duplicateDefault, body: { ...open, account: 'Assets:Cash' }, seq: 1 },
+    { id: randomUUID(), body: oldOpen, seq: 2 },
+    { id: randomUUID(), body: oldTransaction },
+    ...pageOps,
+  ])
+  await login(legacy)
+  assert.equal((await status(legacy)).pending.length, 104)
+  const { remote_sequence: beforeMigration } = await status(second)
+  proxy.pushes.length = 0
+  proxy.loseNextResponse('/v1/sync')
+  const migration = await run(legacy, ['sync'], { code: 1 })
+  assert.match(migration.stderr, new RegExp(duplicateDefault + ': invariant:'))
+  assert.deepEqual(proxy.pushes.map(push => push.count), [100, 50, 50, 4])
+  const migrated = await status(legacy)
+  assert.equal(migrated.remote_sequence, beforeMigration + 103)
+  assert.deepEqual(migrated.pending.map(op => [op.id, op.code]), [[duplicateDefault, 'invariant']])
+  await run(legacy, ['export'], { code: 1 })
+  await run(legacy, ['discard-pending', duplicateDefault])
+  await run(legacy, ['sync'])
+  await run(second, ['sync'])
+  assert.deepEqual(await status(second), { remote_sequence: migrated.remote_sequence, pending: [] })
+  const secondExport = (await run(second, ['export'])).stdout
+  assert.match(secondExport, /Legacy transaction/)
+  assert.match(secondExport, /open Expenses:Page100/)
+  assert.equal((await run(legacy, ['export'])).stdout, secondExport)
+
+  // Three valid ops fit within the count limit but exceed the byte limit together.
+  const largeMeta = Object.fromEntries(Array.from({ length: 200 }, (_, index) => [
+    'bulk' + index, 'x'.repeat(4096),
+  ]))
+  for (let index = 0; index < 3; index++) {
+    await run(legacy, ['add'], {
+      input: { ...oldTransaction, narration: 'Large ' + index, meta: largeMeta },
+    })
+  }
+  proxy.pushes.length = 0
+  await run(legacy, ['sync'])
+  assert.deepEqual(proxy.pushes.map(push => push.count), [2, 1])
+  assert.ok(proxy.pushes[0].bytes + proxy.pushes[1].bytes > 2 * 1024 * 1024)
+  assert.ok(proxy.pushes.every(push => push.bytes <= 2 * 1024 * 1024))
+  assert.deepEqual(await status(legacy), { remote_sequence: migrated.remote_sequence + 3, pending: [] })
 })

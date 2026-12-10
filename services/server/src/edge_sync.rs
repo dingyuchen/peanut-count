@@ -1,5 +1,6 @@
 use std::{
     collections::HashSet,
+    fmt,
     fs::{File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -16,7 +17,7 @@ use uuid::Uuid;
 
 use crate::store::{Conflict, OutgoingOp, RemoteOp, Store};
 
-const MAX_PUSH_OPS: usize = 500;
+const INITIAL_PUSH_OPS: usize = 100;
 const MAX_PUSH_BYTES: usize = 2 * 1024 * 1024;
 const PULL_LIMIT: &str = "100";
 
@@ -89,6 +90,33 @@ struct ApiError {
 struct ErrorDetails {
     code: String,
     message: String,
+}
+
+#[derive(Debug)]
+struct HttpError {
+    status: StatusCode,
+    details: Option<String>,
+}
+
+impl fmt::Display for HttpError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "HTTP {}", self.status)?;
+        if let Some(details) = &self.details {
+            write!(formatter, ": {details}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for HttpError {}
+
+fn retryable_push_error(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<HttpError>()
+        .is_some_and(|err| err.status.is_server_error())
+        || error
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_timeout)
 }
 
 struct Edge {
@@ -256,6 +284,7 @@ impl AuthenticatedEdge {
 
     async fn push(&mut self, store: &mut Store, mut outbox: &[OutgoingOp]) -> Result<()> {
         let base_seq = store.cursor()?;
+        let mut batch_limit = INITIAL_PUSH_OPS;
         // One fixed outbox per run. Concurrent local writes wait for the next sync.
         while !outbox.is_empty() {
             let request = Push {
@@ -265,7 +294,7 @@ impl AuthenticatedEdge {
             };
             let mut bytes = serde_json::to_vec(&request)?.len();
             let mut count = 0;
-            for op in outbox.iter().take(MAX_PUSH_OPS) {
+            for op in outbox.iter().take(batch_limit) {
                 bytes += serde_json::to_vec(op)?.len() + usize::from(count != 0);
                 if bytes > MAX_PUSH_BYTES {
                     break;
@@ -282,10 +311,19 @@ impl AuthenticatedEdge {
                 ops: batch,
                 ..request
             })?;
-            store.mark_submitted(batch)?;
-            let result: PushResult = self
+            let result: PushResult = match self
                 .request(Method::POST, "/v1/sync", &[], Some(body))
-                .await?;
+                .await
+            {
+                Ok(result) => result,
+                Err(error) if count > 1 && retryable_push_error(&error) => {
+                    // The edge may already have committed part of this batch. Retry
+                    // its prefix with the same IDs and keep the smaller limit.
+                    batch_limit = count.div_ceil(2);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let mut outstanding: HashSet<&str> = batch.iter().map(|op| op.op_id.as_str()).collect();
             let mut accepted = Vec::new();
             for op in result.accepted {
@@ -393,7 +431,16 @@ pub async fn login(path: &Path, url: &str, email: &str) -> Result<()> {
     let path = path.canonicalize()?;
     let _lock = lock(&path)?;
     let credentials_path = sidecar(&path, ".sync.json");
-    let device_id = load_credentials(&credentials_path)?
+    let previous = match load_credentials(&credentials_path) {
+        Ok(credentials) => credentials,
+        Err(error) => {
+            eprintln!(
+                "Could not load saved edge credentials ({error:#}). Signing in again will replace them."
+            );
+            None
+        }
+    };
+    let device_id = previous
         .filter(|credentials| credentials.origin == edge.origin)
         .map_or_else(
             || Uuid::now_v7().to_string(),
@@ -446,14 +493,10 @@ async fn decode<T: DeserializeOwned>(response: Response) -> Result<T> {
     let status = response.status();
     let bytes = response.bytes().await?;
     if !status.is_success() {
-        if let Ok(error) = serde_json::from_slice::<ApiError>(&bytes) {
-            anyhow::bail!(
-                "HTTP {status}: {}: {}",
-                error.error.code,
-                error.error.message
-            );
-        }
-        anyhow::bail!("HTTP {status}");
+        let details = serde_json::from_slice::<ApiError>(&bytes)
+            .ok()
+            .map(|error| format!("{}: {}", error.error.code, error.error.message));
+        return Err(HttpError { status, details }.into());
     }
     serde_json::from_slice(&bytes).context("invalid edge JSON response")
 }

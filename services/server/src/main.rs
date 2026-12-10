@@ -83,6 +83,8 @@ enum Command {
     Status,
     /// Withdraw a pending entry from the local queue.
     DiscardPending { id: Uuid },
+    /// Queue a rejected operation for another sync attempt.
+    RetryPending { id: Uuid },
     /// Serve account signup and statement sync for mobile clients.
     MobileServe {
         #[arg(long, default_value = "127.0.0.1:8766")]
@@ -187,6 +189,11 @@ async fn main() -> Result<()> {
             let store = Store::open(&db)?;
             let _lock = edge_sync::lock(&db.canonicalize()?)?;
             store.discard_pending(&id.to_string())?;
+        }
+        Command::RetryPending { id } => {
+            let store = Store::open(&db)?;
+            let _lock = edge_sync::lock(&db.canonicalize()?)?;
+            store.retry_pending(&id.to_string())?;
         }
         Command::MobileServe { listen, data } => {
             mobile::serve(listen, data).await?;
