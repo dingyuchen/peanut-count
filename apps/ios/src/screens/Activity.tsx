@@ -7,7 +7,8 @@ import { Banner, Button, Pill, shortDate, useTheme } from '../ui';
 
 // Merges (automatic ones first of all) and the server's automatic categorizations, each
 // with Undo. Undoing a merge queues an `unmerge`, which restores both entries.
-export function ActivityScreen({ state, merges, remote, remoteNote, banner, busy, onUndoMerge, onUndoRemote }: {
+export function ActivityScreen({ synced, state, merges, remote, remoteNote, banner, busy, onUndoMerge, onUndoRemote }: {
+  synced: boolean;
   state: LedgerState | null;
   merges: { record: MergeRecord; undoable: boolean }[];
   remote: ActivityItem[];
@@ -38,7 +39,7 @@ export function ActivityScreen({ state, merges, remote, remoteNote, banner, busy
         </View>
         <View style={[s.row, { gap: 8 }]}>
           {record.auto && <Pill label="Auto" />}
-          {record.pending && <Pill tone="muted" label="Not synced" />}
+          {synced && record.pending && <Pill tone="muted" label="Not synced" />}
         </View>
         {!record.undone && (undoable
           ? <Button compact variant="secondary" label="Undo" disabled={busy}

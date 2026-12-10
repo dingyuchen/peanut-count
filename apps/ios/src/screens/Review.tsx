@@ -28,8 +28,10 @@ function EntryLine({ entry, label }: { entry: Entry; label?: string }) {
   </View>;
 }
 
-export function ReviewScreen({ state, drafts, conflicts, emails, emailsNote, banner, busy, onConfirm, onEdit, onVoid, onMerge, onKeepBoth,
+export function ReviewScreen({ synced, state, drafts, conflicts, emails, emailsNote, banner, busy, onConfirm, onEdit, onVoid, onMerge, onKeepBoth,
   onUndoMerge, onRetry, onDiscard, onEditRejected, onFillEmail, onIgnoreEmail, onReparseEmail }: {
+  // Signed in, so unsynced changes are worth pointing out.
+  synced: boolean;
   state: LedgerState | null;
   drafts: Draft[];
   conflicts: OpRecord[];
@@ -115,7 +117,7 @@ export function ReviewScreen({ state, drafts, conflicts, emails, emailsNote, ban
           <EntryLine entry={draft.entry} />
           <View style={[s.row, { gap: 8 }]}>
             <Pill tone="muted" label={merge ? 'Card hold' : sourceLabel(draft.entry)} />
-            {draft.pending && <Pill tone="muted" label="Not synced" />}
+            {synced && draft.pending && <Pill tone="muted" label="Not synced" />}
           </View>
           {merge && <Text style={s.footnote}>
             {undoable ? 'A card hold was matched to this entry. If that’s wrong, undo the merge before you edit it.' : 'A card hold was matched to this entry.'}

@@ -277,6 +277,7 @@ function Ledger() {
         if (engine.online) engine.sync().catch(syncFailed);
       }
       setSheet(null);
+      setNotice(null);
     } catch (error) {
       setSheetError(message(error));
     }
@@ -417,7 +418,7 @@ function Ledger() {
   switch (tab) {
     case 'ledger':
       screen = <HomeScreen items={data.transactions} statusLabel={statusLabel} synced={!!session} reviewCount={reviewCount}
-        busy={busy} banner={banner} refreshing={syncing} onSync={syncNow} onReview={() => setTab('review')} onOpen={openItem}
+        busy={busy} banner={banner} refreshing={syncing} onSync={syncNow} onReview={() => { setNotice(null); setTab('review'); }} onOpen={openItem}
         onAdd={() => {
           setSheetError(null);
           setSheet({ kind: 'new', initial: blankForm({ ...(defaults.source ? { source: defaults.source } : {}), currency: defaults.currency || lastCurrency || 'SGD' }) });
@@ -428,7 +429,7 @@ function Ledger() {
         })} />;
       break;
     case 'review':
-      screen = <ReviewScreen state={data.state} drafts={data.drafts} conflicts={data.conflicts} emails={emails} emailsNote={emailsNote}
+      screen = <ReviewScreen synced={!!session} state={data.state} drafts={data.drafts} conflicts={data.conflicts} emails={emails} emailsNote={emailsNote}
         banner={banner} busy={busy}
         onConfirm={(draft) => submit(() => [amendOp(draft.id, { ...draft.entry, flag: undefined })], 'Confirmed.')}
         onEdit={editDraft}
@@ -487,7 +488,7 @@ function Ledger() {
         ])} />;
       break;
     case 'activity':
-      screen = <ActivityScreen state={data.state} merges={data.merges} remote={activity} remoteNote={activityNote} banner={banner} busy={busy}
+      screen = <ActivityScreen synced={!!session} state={data.state} merges={data.merges} remote={activity} remoteNote={activityNote} banner={banner} busy={busy}
         onUndoMerge={(record: MergeRecord) => submit(() => [unmergeOp(record.opId)], 'Merge undone. Both entries are back.')}
         onUndoRemote={(item) => { if (item.undo) submit(() => [item.undo!], 'Undone.'); }} />;
       break;

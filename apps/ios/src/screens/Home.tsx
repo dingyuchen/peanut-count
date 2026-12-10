@@ -103,18 +103,20 @@ export function HomeScreen({ items, statusLabel, synced, reviewCount, busy, bann
       <Text style={[s.sectionLabel, { marginTop: 0, marginBottom: 0 }]}>{section.title} transactions</Text>
       {section.data.length === 0 && <Text style={[s.secondary, { marginLeft: 4, marginTop: 6 }]}>No transactions this month.</Text>}
     </View>}
-    renderItem={({ item, index, section }) => <TransactionRow item={item} showSource={accounts > 1}
+    renderItem={({ item, index, section }) => <TransactionRow item={item} showSource={accounts > 1} synced={synced}
       first={index === 0} last={index === section.data.length - 1} onPress={() => onOpen(item)} />}
   />;
 }
 
-function TransactionRow({ item, showSource, first, last, onPress }: {
-  item: HomeItem; showSource: boolean; first: boolean; last: boolean; onPress: () => void;
+function TransactionRow({ item, showSource, synced, first, last, onPress }: {
+  item: HomeItem; showSource: boolean; synced: boolean; first: boolean; last: boolean; onPress: () => void;
 }) {
   const { c, s } = useTheme();
   const inflow = !item.amount.startsWith('-');
   const amount = formatAmount(twoDecimals(item.amount));
-  const { flag, pending, date } = item.transaction;
+  const { flag, date } = item.transaction;
+  // Waiting to sync means something only once sync is on.
+  const pending = synced && item.transaction.pending;
   const notes = [flag === '!' ? 'needs review' : null, pending ? 'not synced yet' : null].filter(Boolean).join(', ');
   return <Pressable onPress={onPress} style={({ pressed }) => [{
     backgroundColor: c.surface, paddingHorizontal: 16, paddingVertical: 12,
