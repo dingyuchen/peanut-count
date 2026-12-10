@@ -1,18 +1,31 @@
 import { runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test'
 import { env } from 'cloudflare:workers'
-import { expect, it, vi } from 'vitest'
+import { afterAll, expect, it, vi } from 'vitest'
 import worker from '../src/index'
 import { emailInput, maxEmailBytes, parseMime } from '../src/email'
+import { TemporaryAuthError } from '../src/email-policy'
 import { ledgerClient } from '../src/ledger-client'
 import { migrate, schemaVersion } from '../src/ledger-do'
 import { schemaV1 } from '../src/ledger-schema'
 import { decode, hash } from '../src/tokens'
 import { base, fetcher, ledgerFor, login, post, type Login } from './client'
+import { rsaKey, serveKeysOverDoh, signMessage } from './dkim-signer'
 
 import purchase from '../../../crates/peanut-core/templates/fixtures/example-bank/purchase.eml?raw'
 import refund from '../../../crates/peanut-core/templates/fixtures/example-bank/refund.eml?raw'
 
-const bankResult = 'Authentication-Results: mx.cloudflare.net; dkim=pass header.d=example-bank.test'
+// Inbound mail carries real DKIM signatures. Their keys are served through a stubbed DNS-over-HTTPS fetch.
+const dkimKey = await rsaKey()
+const keys: Record<string, string> = {
+  'bank._domainkey.example-bank.test': dkimKey.record, 'mail._domainkey.example.org': dkimKey.record,
+  'mail._domainkey.example.test': dkimKey.record, 'google._domainkey.google.com': dkimKey.record,
+  'flaky._domainkey.example-bank.test': 'servfail',
+}
+const doh = serveKeysOverDoh(keys)
+afterAll(() => doh.mockRestore())
+const dkim = (mime: string, domain = 'example-bank.test', selector = 'bank') =>
+  signMessage(mime, { domain, selector, key: dkimKey })
+const signedPurchase = await dkim(purchase)
 const rawKey = 'MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY'
 
 function api(user: Login, path: string, method = 'GET', body?: unknown) {
@@ -43,7 +56,7 @@ it('serializes pushes and concurrent replay and preserves provenance in sync, ro
   const user = await login()
   const to = await inbound(user)
   await configure(user)
-  const raw = bankResult + '\n' + purchase
+  const raw = signedPurchase
   const ledger = ledgerClient(ledgerFor(user.user_id))
   const manual = { op_id: crypto.randomUUID(),
     body: { op: 'create', entry: { type: 'open', account: 'Expenses:Shopping', date: '2026-12-01' } } }
@@ -77,11 +90,10 @@ it('settles and unmerges two real intake drafts through the v2 ledger', async ()
   const user = await login()
   const to = await inbound(user)
   await configure(user)
-  const raw = bankResult + '\n' + purchase
-  const hold = raw.replace('<purchase-1@', '<hold-1@').replace('Kind: purchase', 'Kind: auth_hold')
-    .replace('1,234.50', '150.00')
+  const hold = await dkim(purchase.replace('<purchase-1@', '<hold-1@').replace('Kind: purchase', 'Kind: auth_hold')
+    .replace('1,234.50', '150.00'))
   expect(await deliver(to, hold)).not.toHaveBeenCalled()
-  expect(await deliver(to, raw.replace('1,234.50', '125.00'))).not.toHaveBeenCalled()
+  expect(await deliver(to, await dkim(purchase.replace('1,234.50', '125.00')))).not.toHaveBeenCalled()
   const stub = ledgerFor(user.user_id)
   const ledger = ledgerClient(stub)
   const { ops: [keep, absorb], head } = await ledger.pull(2, 10)
@@ -113,14 +125,36 @@ it('settles and unmerges two real intake drafts through the v2 ledger', async ()
 it('rejects unknown senders, unauthenticated mail, stale tokens and oversized streams', async () => {
   const user = await login()
   const to = await inbound(user)
-  expect(await deliver(to, bankResult + '\n' + purchase)).toHaveBeenCalledWith('Unauthorized sender')
+  expect(await deliver(to, signedPurchase)).toHaveBeenCalledWith('Unauthorized sender')
   await configure(user)
-  const failed = bankResult.replace('dkim=pass', 'dkim=fail')
-  expect(await deliver(to, failed + '\n' + bankResult + '\n' + purchase)).toHaveBeenCalledWith('Unauthorized sender')
+  // A forged receiver verdict, a body changed after signing and a signature by another domain all fail.
+  const forged = 'Authentication-Results: mx.cloudflare.net; dkim=pass header.d=example-bank.test\n'
+  expect(await deliver(to, forged + purchase)).toHaveBeenCalledWith('Unauthorized sender')
+  expect(await deliver(to, signedPurchase.replace('1,234.50', '9,999.00'))).toHaveBeenCalledWith('Unauthorized sender')
+  expect(await deliver(to, await dkim(purchase, 'example.test', 'mail'))).toHaveBeenCalledWith('Unauthorized sender')
   expect(await deliver(to, '', maxEmailBytes + 1)).toHaveBeenCalledWith('Message exceeds 512 KB')
   expect(await deliver(to, 'a'.repeat(maxEmailBytes + 1), 1)).toHaveBeenCalledWith('Message exceeds 512 KB')
   expect((await post('/v1/me/inbound/rotate', {}, user.access_token)).status).toBe(200)
-  expect(await deliver(to, bankResult + '\n' + purchase)).toHaveBeenCalledWith('Unknown recipient')
+  expect(await deliver(to, signedPurchase)).toHaveBeenCalledWith('Unknown recipient')
+})
+
+it('tempfails mail whose DKIM key cannot be fetched, and accepts the retry', async () => {
+  const user = await login()
+  const to = await inbound(user)
+  await configure(user)
+  const raw = await dkim(purchase, 'example-bank.test', 'flaky')
+  const setReject = vi.fn()
+  // The handler throws, so Cloudflare answers 4xx and the sending server retries later.
+  await expect(worker.email({ from: 'bounce@forwarder.test', to, raw: new Blob([raw]).stream(), rawSize: raw.length,
+    headers: new Headers(), setReject, forward: vi.fn(), reply: vi.fn(), canBeForwarded: true }, env))
+    .rejects.toThrow(TemporaryAuthError)
+  expect(setReject).not.toHaveBeenCalled()
+  expect((await ledgerClient(ledgerFor(user.user_id)).pull(2, 10)).head).toBe(2)
+  keys['flaky._domainkey.example-bank.test'] = dkimKey.record
+  try {
+    expect(await deliver(to, raw)).not.toHaveBeenCalled()
+  } finally { keys['flaky._domainkey.example-bank.test'] = 'servfail' }
+  expect((await ledgerClient(ledgerFor(user.user_id)).pull(2, 10)).ops).toHaveLength(1)
 })
 
 it('accepts authenticated manual forwards only from a verified address', async () => {
@@ -128,10 +162,11 @@ it('accepts authenticated manual forwards only from a verified address', async (
   const to = await inbound(user)
   expect((await api(user, '/v1/settings/account-hints/example-bank/4242', 'PUT', { account: 'Assets:Cash' })).status).toBe(204)
   const outer = refund.replace('tester@example.test', user.email!)
-  const header = `Authentication-Results: mx.cloudflare.net; dkim=pass header.d=${user.email!.split('@')[1]}`
+  const forged = `Authentication-Results: mx.cloudflare.net; dkim=pass header.d=${user.email!.split('@')[1]}\n`
   expect(await deliver(to, outer)).toHaveBeenCalledWith('Unauthorized sender')
-  expect(await deliver(to, header + '\n' + refund)).toHaveBeenCalledWith('Unauthorized sender')
-  expect(await deliver(to, header + '\n' + outer)).not.toHaveBeenCalled()
+  expect(await deliver(to, forged + outer)).toHaveBeenCalledWith('Unauthorized sender')
+  expect(await deliver(to, await dkim(refund, 'example.test', 'mail'))).toHaveBeenCalledWith('Unauthorized sender')
+  expect(await deliver(to, await dkim(outer, 'example.org', 'mail'))).not.toHaveBeenCalled()
   const { ops } = await ledgerClient(ledgerFor(user.user_id)).pull(2, 10)
   expect(ops[0].body).toMatchObject({ op: 'create', entry: { meta: { kind: 'refund' },
     postings: [{ account: 'Assets:Cash', units: { number: '25.05' } }, { units: { number: '-25.05' } }] } })
@@ -141,7 +176,7 @@ it('stores unparsed mail and authenticated Gmail confirmations in the private pa
   const user = await login()
   const to = await inbound(user)
   await configure(user)
-  const unknown = bankResult + '\n' + purchase.replace('Subject: Example Bank card alert', 'Subject: Unparsed notice')
+  const unknown = await dkim(purchase.replace('Subject: Example Bank card alert', 'Subject: Unparsed notice'))
   expect(await deliver(to, unknown)).not.toHaveBeenCalled()
   expect(await deliver(to, unknown)).not.toHaveBeenCalled()
 
@@ -154,7 +189,9 @@ Content-Type: text/plain; charset=UTF-8
 Follow https://mail-settings.google.com/mail/vf-synthetic-link or use confirmation code 482916374.
 `
   expect(await deliver(to, gmail)).toHaveBeenCalledWith('Unauthorized sender')
-  expect(await deliver(to, 'Authentication-Results: mx.cloudflare.net; dkim=pass header.i=@google.com\n' + gmail)).not.toHaveBeenCalled()
+  expect(await deliver(to, 'Authentication-Results: mx.cloudflare.net; dkim=pass header.i=@google.com\n' + gmail))
+    .toHaveBeenCalledWith('Unauthorized sender')
+  expect(await deliver(to, await dkim(gmail, 'google.com', 'google'))).not.toHaveBeenCalled()
   const page = await (await api(user, '/v1/inbox?limit=1')).json<{ items: unknown[]; next_cursor: string }>()
   const next = await (await api(user, '/v1/inbox?before=' + encodeURIComponent(page.next_cursor))).json<{ items: unknown[] }>()
   expect([...page.items, ...next.items]).toEqual(expect.arrayContaining([
@@ -172,7 +209,7 @@ it('drops attachments and keeps a mapping failure in review', async () => {
   const user = await login()
   const to = await inbound(user)
   await configure(user)
-  const first = bankResult + '\n' + purchase.replace('Content-Type: text/plain; charset=UTF-8', `Content-Type: multipart/mixed; boundary=fixture
+  const first = await dkim(purchase.replace('Content-Type: text/plain; charset=UTF-8', `Content-Type: multipart/mixed; boundary=fixture
 
 --fixture
 Content-Type: text/plain
@@ -180,10 +217,10 @@ Content-Type: text/plain
 Please see the attachment.
 --fixture
 Content-Type: text/plain
-Content-Disposition: attachment; filename="alert.txt"`) + '\n--fixture--\n'
+Content-Disposition: attachment; filename="alert.txt"`) + '\n--fixture--\n')
   expect(await deliver(to, first)).not.toHaveBeenCalled()
   expect((await api(user, '/v1/settings/account-hints/example-bank/4242', 'PUT', { account: 'Assets:Unopened' })).status).toBe(204)
-  expect(await deliver(to, bankResult + '\n' + purchase)).not.toHaveBeenCalled()
+  expect(await deliver(to, signedPurchase)).not.toHaveBeenCalled()
   const inbox = await (await api(user, '/v1/inbox')).json<{ items: { snippet: string }[] }>()
   expect(inbox.items.map(item => item.snippet)).toEqual(expect.arrayContaining([
     'Please see the attachment.', expect.stringContaining('Fictional Mart'),
@@ -197,7 +234,7 @@ it('stores raw MIME with AES-GCM, leaves replay untouched and deletes it on expi
   const to = await inbound(user)
   const stub = ledgerFor(user.user_id)
   await configure(user)
-  const raw = bankResult + '\n' + purchase
+  const raw = signedPurchase
   expect(await deliver(to, raw)).not.toHaveBeenCalled()
   const prefix = `users/${user.user_id}/emails/`
   const [saved] = (await env.BACKUPS.list({ prefix })).objects
@@ -220,7 +257,7 @@ it('stores raw MIME with AES-GCM, leaves replay untouched and deletes it on expi
   })
   expect(await runDurableObjectAlarm(stub)).toBe(true)
   expect((await env.BACKUPS.list({ prefix })).objects).toHaveLength(0)
-  expect(await deliver(to, raw.replace('<purchase-1@', '<purchase-2@'))).not.toHaveBeenCalled()
+  expect(await deliver(to, await dkim(purchase.replace('<purchase-1@', '<purchase-2@')))).not.toHaveBeenCalled()
   expect((await env.BACKUPS.list({ prefix })).objects).toHaveLength(1)
   expect((await api(user, '/v1/me', 'DELETE')).status).toBe(204)
   expect((await env.BACKUPS.list({ prefix })).objects).toHaveLength(0)
@@ -253,10 +290,10 @@ it('rate-limits by active token', async () => {
   const key = await hash('inbound:' + to.slice(3, to.indexOf('@')))
   await env.REGISTRY.prepare('INSERT INTO rate_limits(key,count,expires_at) VALUES(?,59,?)')
     .bind(key, Math.floor(Date.now() / 1000) + 3600).run()
-  expect(await deliver(to, bankResult + '\n' + purchase)).not.toHaveBeenCalled()
-  expect(await deliver(to, bankResult + '\n' + purchase)).toHaveBeenCalledWith('Inbound rate limit exceeded')
+  expect(await deliver(to, signedPurchase)).not.toHaveBeenCalled()
+  expect(await deliver(to, signedPurchase)).toHaveBeenCalledWith('Inbound rate limit exceeded')
   expect((await post('/v1/me/inbound/rotate', {}, user.access_token)).status).toBe(200)
-  expect(await deliver(await inbound(user), bankResult + '\n' + purchase)).not.toHaveBeenCalled()
+  expect(await deliver(await inbound(user), signedPurchase)).not.toHaveBeenCalled()
 })
 
 it('migrates an existing v1 ledger and retains its seen fingerprints', async () => {

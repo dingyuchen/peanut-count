@@ -70,7 +70,9 @@ export async function receiveEmail(message: ForwardableEmailMessage, env: Bindin
     return message.setReject('Unauthorized sender')
   const trust = input.from === gmailConfirmationSender ? { verified: 0, allowlisted: 0 }
     : await registry.inboundTrust(user, input.from, fromDomain)
-  if (!senderAllowed(mail.headers, input.from, message.from, !!trust.verified, !!trust.allowlisted))
+  // DKIM is verified over the raw bytes. A failed key lookup throws TemporaryAuthError: Cloudflare then
+  // answers 4xx and the sender retries, so DNS trouble neither bounces nor admits the message.
+  if (!await senderAllowed(mail.headers, input.from, message.from, !!trust.verified, !!trust.allowlisted, raw))
     return message.setReject('Unauthorized sender')
   await ledgerClient(env.LEDGER.getByName(user)).ingestEmail(input, env.RAW_EMAIL_KEY ? raw : null)
 }
