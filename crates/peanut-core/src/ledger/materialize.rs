@@ -13,9 +13,9 @@ pub struct DirectiveRow<'a> {
     pub flag: Option<&'static str>,
     pub payee: Option<&'a str>,
     pub narration: Option<&'a str>,
-    pub meta: Option<&'a str>,
-    pub links: Option<&'a str>,
-    pub tags: Option<&'a str>,
+    pub meta: Option<String>,
+    pub links: Option<String>,
+    pub tags: Option<String>,
     pub status: &'static str,
 }
 
@@ -40,13 +40,14 @@ impl Ledger {
     ) -> Result<(DirectiveRow<'a>, Vec<PostingRow<'a>>)> {
         let entry = self.canonical_entry(id)?;
         let transaction = self.transactions.get(id);
-        let directive = DirectiveRow {
+        let mut directive = DirectiveRow {
             id,
             kind: match entry {
                 Entry::Open { .. } => "open",
                 Entry::Close { .. } => "close",
                 Entry::Commodity { .. } => "commodity",
                 Entry::Transaction { .. } => "transaction",
+                Entry::Budget { .. } => "budget",
                 Entry::Balance { .. } => "balance",
                 Entry::Price { .. } => "price",
                 Entry::Reverse { .. } => "reverse",
@@ -60,6 +61,25 @@ impl Ledger {
             tags: None,
             status: "active",
         };
+        if let Entry::Transaction {
+            flag,
+            meta,
+            tags,
+            links,
+            ..
+        } = entry
+        {
+            directive.flag = Some(flag.symbol());
+            if !meta.is_empty() {
+                directive.meta = Some(serde_json::to_string(meta)?);
+            }
+            if !tags.is_empty() {
+                directive.tags = Some(serde_json::to_string(tags)?);
+            }
+            if !links.is_empty() {
+                directive.links = Some(serde_json::to_string(links)?);
+            }
+        }
         let postings = transaction
             .into_iter()
             .flat_map(|tx| &tx.postings)

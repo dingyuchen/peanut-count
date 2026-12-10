@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 mod materialize;
 pub use materialize::{DirectiveRow, PostingRow};
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum Booking {
     #[default]
@@ -26,7 +26,53 @@ impl Booking {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+/// Beancount transaction flag: `*` for confirmed entries, `!` for drafts awaiting review.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum Flag {
+    #[default]
+    #[serde(rename = "*")]
+    Cleared,
+    #[serde(rename = "!")]
+    Draft,
+}
+
+impl Flag {
+    pub fn is_cleared(&self) -> bool {
+        *self == Self::Cleared
+    }
+
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Cleared => "*",
+            Self::Draft => "!",
+        }
+    }
+}
+
+/// Budget period, as Fava's `custom "budget"` directive spells it.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Period {
+    Daily,
+    Weekly,
+    Monthly,
+    Quarterly,
+    Yearly,
+}
+
+impl Period {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Daily => "daily",
+            Self::Weekly => "weekly",
+            Self::Monthly => "monthly",
+            Self::Quarterly => "quarterly",
+            Self::Yearly => "yearly",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Amount {
     pub number: String,
@@ -34,13 +80,13 @@ pub struct Amount {
 }
 
 impl Amount {
-    fn parse(&self) -> Result<Decimal> {
+    pub(crate) fn parse(&self) -> Result<Decimal> {
         commodity(&self.currency)?;
         decimal(&self.number)
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Posting {
     pub account: String,
@@ -59,7 +105,7 @@ pub struct Posting {
     pub lot: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Entry {
     Open {
@@ -80,9 +126,18 @@ pub enum Entry {
     },
     Transaction {
         date: NaiveDate,
+        /// Omitted from canonical JSON when `*`, so v1 bodies keep their exact form.
+        #[serde(default, skip_serializing_if = "Flag::is_cleared")]
+        flag: Flag,
         #[serde(default)]
         payee: Option<String>,
         narration: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tags: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        links: Vec<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        meta: BTreeMap<String, String>,
         postings: Vec<Posting>,
     },
     Balance {
@@ -99,6 +154,13 @@ pub enum Entry {
         date: NaiveDate,
         target: String,
     },
+    /// Fava budget for an account, valid until the account's next budget.
+    Budget {
+        date: NaiveDate,
+        account: String,
+        period: Period,
+        amount: Amount,
+    },
 }
 
 impl Entry {
@@ -110,7 +172,23 @@ impl Entry {
             | Self::Transaction { date, .. }
             | Self::Balance { date, .. }
             | Self::Price { date, .. }
-            | Self::Reverse { date, .. } => date,
+            | Self::Reverse { date, .. }
+            | Self::Budget { date, .. } => date,
+        }
+    }
+
+    /// Flag, tags, links and metadata; reversals are plain confirmed transactions.
+    fn annotations(&self) -> (Flag, &[String], &[String], &BTreeMap<String, String>) {
+        static NO_META: BTreeMap<String, String> = BTreeMap::new();
+        match self {
+            Self::Transaction {
+                flag,
+                tags,
+                links,
+                meta,
+                ..
+            } => (*flag, tags, links, meta),
+            _ => (Flag::Cleared, &[], &[], &NO_META),
         }
     }
 
@@ -120,13 +198,13 @@ impl Entry {
             Self::Commodity { .. } => 1,
             Self::Balance { .. } => 2,
             Self::Transaction { .. } | Self::Reverse { .. } => 3,
-            Self::Price { .. } => 4,
+            Self::Price { .. } | Self::Budget { .. } => 4,
             Self::Close { .. } => 5,
         }
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Record {
     pub id: String,
     pub entry: Entry,
@@ -246,9 +324,18 @@ impl Ledger {
             Entry::Transaction {
                 payee,
                 narration,
+                tags,
+                links,
+                meta,
                 postings,
                 ..
             } => {
+                labels("tag", tags)?;
+                labels("link", links)?;
+                for (key, value) in meta {
+                    meta_key(key)?;
+                    text(value)?;
+                }
                 text(narration)?;
                 if let Some(payee) = payee {
                     text(payee)?;
@@ -271,6 +358,12 @@ impl Ledger {
                         postings: booked,
                     },
                 );
+            }
+            Entry::Budget {
+                account, amount, ..
+            } => {
+                amount.parse()?;
+                self.account(account, Some(&amount.currency))?;
             }
             Entry::Balance {
                 account, amount, ..
@@ -570,7 +663,9 @@ impl Ledger {
         };
         for record in &self.records {
             match &record.entry {
-                Entry::Balance { amount, .. } | Entry::Price { amount, .. } => {
+                Entry::Balance { amount, .. }
+                | Entry::Price { amount, .. }
+                | Entry::Budget { amount, .. } => {
                     add(&amount.currency, amount.parse()?)?;
                 }
                 Entry::Transaction { .. } | Entry::Reverse { .. } => {
@@ -618,9 +713,11 @@ impl Ledger {
             "transactions" => json!(self.records.iter().filter_map(|record| {
                 let transaction = self.transactions.get(&record.id)?;
                 transaction.postings.iter().any(|line| matches(&line.posting.account)).then(|| {
+                    let (flag, tags, links, meta) = record.entry.annotations();
                     json!({
-                        "id": record.id, "date": record.entry.date(), "payee": transaction.payee,
-                        "narration": transaction.narration,
+                        "id": record.id, "date": record.entry.date(), "flag": flag.symbol(),
+                        "payee": transaction.payee, "narration": transaction.narration,
+                        "tags": tags, "links": links, "meta": meta,
                         "reversal_of": match &record.entry { Entry::Reverse { target, .. } => Some(target), _ => None },
                         "postings": transaction.postings.iter().map(|line| {
                             json!({
@@ -659,6 +756,9 @@ impl Ledger {
                 json!(gains)
             },
             "prices" => json!(self.records.iter().filter(|record| matches!(record.entry, Entry::Price { .. })).collect::<Vec<_>>()),
+            "budgets" => json!(self.records.iter().filter(|record| {
+                matches!(&record.entry, Entry::Budget { account, .. } if matches(account))
+            }).collect::<Vec<_>>()),
             _ => bail!("unknown report {report}"),
         })
     }
@@ -705,13 +805,39 @@ impl Ledger {
                     )
                     .unwrap();
                 }
+                Entry::Budget {
+                    account,
+                    period,
+                    amount,
+                    ..
+                } => {
+                    writeln!(
+                        out,
+                        "{date} custom \"budget\" {account} \"{}\" {} {}",
+                        period.name(),
+                        amount.number,
+                        amount.currency
+                    )
+                    .unwrap();
+                }
                 Entry::Transaction { .. } | Entry::Reverse { .. } => {
                     let transaction = &self.transactions[&record.id];
-                    write!(out, "{date} * ").unwrap();
+                    let (flag, tags, links, meta) = record.entry.annotations();
+                    write!(out, "{date} {} ", flag.symbol()).unwrap();
                     if let Some(payee) = &transaction.payee {
                         write!(out, "{} ", quoted(payee)).unwrap();
                     }
-                    writeln!(out, "{}", quoted(&transaction.narration)).unwrap();
+                    out.push_str(&quoted(&transaction.narration));
+                    for tag in tags {
+                        write!(out, " #{tag}").unwrap();
+                    }
+                    for link in links {
+                        write!(out, " ^{link}").unwrap();
+                    }
+                    out.push('\n');
+                    for (key, value) in meta {
+                        writeln!(out, "  {key}: {}", quoted(value)).unwrap();
+                    }
                     for line in &transaction.postings {
                         let posting = &line.posting;
                         write!(
@@ -811,6 +937,37 @@ fn decimal(input: &str) -> Result<Decimal> {
 
 fn number(amount: &Decimal) -> String {
     amount.normalized().to_plain_string()
+}
+
+/// Tags and links use Beancount's `[A-Za-z0-9-_/.]+` token grammar.
+fn labels(kind: &str, values: &[String]) -> Result<()> {
+    let mut seen = HashSet::new();
+    for value in values {
+        ensure!(
+            !value.is_empty()
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b'.')),
+            "invalid Beancount {kind} {value:?}"
+        );
+        ensure!(seen.insert(value), "duplicate {kind} {value:?}");
+    }
+    Ok(())
+}
+
+/// Metadata keys follow Beancount's `[a-z][a-zA-Z0-9-_]+` key grammar. The parser
+/// sets `filename` and `lineno` itself, and a user `lineno` breaks its entry sort.
+fn meta_key(key: &str) -> Result<()> {
+    ensure!(
+        key.len() >= 2
+            && key.as_bytes()[0].is_ascii_lowercase()
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            && !matches!(key, "filename" | "lineno"),
+        "invalid Beancount metadata key {key:?}"
+    );
+    Ok(())
 }
 
 fn text(value: &str) -> Result<()> {
