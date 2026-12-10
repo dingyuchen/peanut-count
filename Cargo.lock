@@ -1217,6 +1217,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "peanut-core-wasm"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "peanut-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "peanut-count"
 version = "0.1.0"
 dependencies = [

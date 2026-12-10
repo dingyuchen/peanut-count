@@ -6,6 +6,9 @@ use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+mod materialize;
+pub use materialize::{DirectiveRow, PostingRow};
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum Booking {
@@ -721,8 +724,11 @@ impl Ledger {
                             let lot = &self.lots[id];
                             write!(
                                 out,
-                                " {{{} {}, {}, \"{}\"}}",
-                                lot.cost.number, lot.cost.currency, lot.date, id
+                                " {{{} {}, {}, {}}}",
+                                lot.cost.number,
+                                lot.cost.currency,
+                                lot.date,
+                                quoted(id)
                             )
                             .unwrap();
                         }

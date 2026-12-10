@@ -8,3 +8,10 @@ name = "peanut-count-rust"
 [profile.release]
 lto = "thin"
 strip = true
+
+[profile.wasm]
+inherits = "release"
+opt-level = "z"
+lto = true
+panic = "abort"
+codegen-units = 1
