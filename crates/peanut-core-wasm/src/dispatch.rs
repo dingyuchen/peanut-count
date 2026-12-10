@@ -1,29 +1,29 @@
-use std::collections::HashSet;
-
-use peanut_core::ledger::{Entry, Ledger, Record};
+use peanut_core::{
+    FORMAT,
+    ops::{LedgerState, Op, OpError, Status},
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-const FORMAT: u32 = 1;
-
+/// One `{op_id, body}` pair. The body is a v2 op or a v1 bare entry (OPS.md).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Op {
+struct Submitted {
     op_id: String,
-    body: Entry,
+    body: Value,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct History {
-    ops: Vec<Op>,
+    ops: Vec<Submitted>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Apply {
-    ops: Vec<Op>,
-    op: Op,
+    ops: Vec<Submitted>,
+    op: Submitted,
 }
 
 #[derive(Serialize)]
@@ -44,6 +44,15 @@ impl CallError {
         Self {
             code: "schema",
             message: message.into(),
+        }
+    }
+}
+
+impl From<OpError> for CallError {
+    fn from(error: OpError) -> Self {
+        Self {
+            code: error.code.as_str(),
+            message: error.message,
         }
     }
 }
@@ -76,29 +85,65 @@ fn dispatch(name: &[u8], input: &[u8]) -> Result<Value, CallError> {
             Ok(json!({ "core": peanut_core::VERSION, "format": FORMAT }))
         }
         "ledger.apply" => {
-            let Apply { mut ops, op } = decode(input)?;
-            let id = op.op_id.clone();
-            ops.push(op);
-            let ledger = build(ops)?;
-            let body = ledger.canonical_entry(&id)?;
-            let (directive, postings) = ledger.materialize(&id)?;
+            let Apply { ops, op } = decode(input)?;
+            let mut state = replay(ops)?;
+            let body = Op::from_body(op.body)?;
+            let committed = state.commit(&op.op_id, body)?;
+            let mut directives = Vec::new();
+            let mut postings = Vec::new();
+            for id in &committed.changed {
+                let (directive, rows) = committed.ledger.materialize(id)?;
+                directives.push(directive);
+                postings.extend(rows);
+            }
+            let status_changes: Vec<_> = committed
+                .status_changes
+                .iter()
+                .map(|(id, status)| json!({ "id": id, "status": status }))
+                .collect();
+            let alias_changes: Vec<_> = committed
+                .alias_changes
+                .iter()
+                .map(|(pattern, alias)| json!({ "pattern": pattern, "alias": alias }))
+                .collect();
             Ok(json!({
-                "body": body,
-                "directives": [directive],
+                "body": committed.op,
+                "directives": directives,
                 "postings": postings,
-                "status_changes": [],
+                "status_changes": status_changes,
+                "alias_changes": alias_changes,
             }))
         }
         "ledger.check" => {
             let History { ops } = decode(input)?;
-            build(ops)?;
+            replay(ops)?.ledger()?;
             Ok(json!({ "ok": true }))
         }
         "ledger.export" => {
             let History { ops } = decode(input)?;
-            let ledger = build(ops)?;
+            let ledger = replay(ops)?.ledger()?;
             ledger.validate_export()?;
             Ok(json!({ "beancount": ledger.export() }))
+        }
+        "ledger.state_summary" => {
+            let History { ops } = decode(input)?;
+            let state = replay(ops)?;
+            let count = |wanted| {
+                state
+                    .directives()
+                    .filter(|(_, _, status)| *status == wanted)
+                    .count()
+            };
+            Ok(json!({
+                "format": FORMAT,
+                "directives": {
+                    "active": count(Status::Active),
+                    "voided": count(Status::Voided),
+                    "merged": count(Status::Merged),
+                },
+                "aliases": state.learned_aliases().into_values().collect::<Vec<_>>(),
+                "merges": state.merges(),
+            }))
         }
         _ => Err(CallError::schema(format!("unknown core function {name:?}"))),
     }
@@ -108,26 +153,16 @@ fn decode<T: DeserializeOwned>(input: &[u8]) -> Result<T, CallError> {
     serde_json::from_slice(input).map_err(|error| CallError::schema(error.to_string()))
 }
 
-fn build(ops: Vec<Op>) -> Result<Ledger, CallError> {
-    let mut seen = HashSet::with_capacity(ops.len());
-    for op in &ops {
-        if op.op_id.is_empty() || op.op_id.chars().any(char::is_control) {
-            return Err(CallError::schema(
-                "op_id must be nonempty and contain no control characters",
-            ));
-        }
-        if !seen.insert(&op.op_id) {
-            return Err(anyhow::anyhow!("duplicate op_id {}", op.op_id).into());
-        }
+/// Folds committed history. Errors in it make the stored ledger invalid (OPS.md).
+fn replay(ops: Vec<Submitted>) -> Result<LedgerState, CallError> {
+    let mut state = LedgerState::default();
+    for Submitted { op_id, body } in ops {
+        let op = Op::from_body(body).map_err(|error| error.in_history(&op_id))?;
+        state
+            .apply(&op_id, op)
+            .map_err(|error| error.in_history(&op_id))?;
     }
-    let records = ops
-        .into_iter()
-        .map(|op| Record {
-            id: op.op_id,
-            entry: op.body,
-        })
-        .collect();
-    Ok(Ledger::build(records)?)
+    Ok(state)
 }
 
 #[cfg(test)]

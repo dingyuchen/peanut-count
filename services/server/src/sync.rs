@@ -123,9 +123,16 @@ async fn prepare_remote(conn: &Connection) -> Result<(String, i64)> {
             singleton INTEGER PRIMARY KEY CHECK(singleton = 1), id TEXT NOT NULL, format INTEGER NOT NULL
         )", (),
     ).await.context("initialize libSQL ledger metadata")?;
+    // Format 2 bodies may carry flags, tags, links, metadata and budgets, which format 1
+    // clients reject. Format 2 still reads format 1 bodies, so upgrade a format 1 ledger
+    // in place; format 1 clients then stop with an unsupported-format error.
     conn.execute(
-        "INSERT INTO peanut_ledger VALUES (1, ?, 1) ON CONFLICT DO NOTHING",
-        [uuid::Uuid::new_v4().to_string()],
+        "INSERT INTO peanut_ledger VALUES (1, ?, ?) ON CONFLICT(singleton)
+         DO UPDATE SET format = excluded.format WHERE peanut_ledger.format = 1",
+        params![
+            uuid::Uuid::new_v4().to_string(),
+            i64::from(peanut_core::FORMAT)
+        ],
     )
     .await?;
     let mut rows = conn
@@ -140,7 +147,10 @@ async fn prepare_remote(conn: &Connection) -> Result<(String, i64)> {
         .context("remote ledger metadata is missing")?;
     let id: String = row.get(0)?;
     let version: i64 = row.get(1)?;
-    ensure!(version == 1, "unsupported remote ledger format {version}");
+    ensure!(
+        version == i64::from(peanut_core::FORMAT),
+        "unsupported remote ledger format {version}"
+    );
     uuid::Uuid::parse_str(&id).context("invalid remote ledger ID")?;
 
     conn.execute(

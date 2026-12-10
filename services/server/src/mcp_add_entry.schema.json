@@ -45,9 +45,23 @@
           "additionalProperties": false,
           "properties": {
             "date": {"type": "string"},
+            "flag": {
+              "default": "*",
+              "description": "* for a confirmed entry, ! for a draft awaiting review.",
+              "enum": ["*", "!"],
+              "type": "string"
+            },
+            "links": {"default": [], "items": {"type": "string"}, "type": "array"},
+            "meta": {
+              "additionalProperties": {"type": "string"},
+              "default": {},
+              "description": "Beancount metadata. Keys start with a lowercase letter.",
+              "type": "object"
+            },
             "narration": {"type": "string"},
             "payee": {"default": null, "type": ["string", "null"]},
             "postings": {"items": {"$ref": "#/$defs/Posting"}, "type": "array"},
+            "tags": {"default": [], "items": {"type": "string"}, "type": "array"},
             "type": {"const": "transaction", "type": "string"}
           },
           "required": ["type", "date", "narration", "postings"],
@@ -84,8 +98,24 @@
           },
           "required": ["type", "date", "target"],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "account": {"type": "string"},
+            "amount": {"$ref": "#/$defs/Amount"},
+            "date": {"type": "string"},
+            "period": {"$ref": "#/$defs/Period"},
+            "type": {"const": "budget", "type": "string"}
+          },
+          "required": ["type", "date", "account", "period", "amount"],
+          "type": "object"
         }
       ]
+    },
+    "Period": {
+      "enum": ["daily", "weekly", "monthly", "quarterly", "yearly"],
+      "type": "string"
     },
     "Posting": {
       "additionalProperties": false,

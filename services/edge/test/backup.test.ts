@@ -6,8 +6,8 @@ import { base, fetcher, ledgerFor, login, post, type Login } from './client'
 
 afterEach(() => { vi.restoreAllMocks() })
 
-// Two balanced transactions the v1 core accepts one by one, but whose USD running total needs more than
-// Beancount's 28 significant digits, so `ledger.export` fails with `invariant`.
+// Two balanced transactions whose USD running total needs more than Beancount's 28 significant digits, so
+// `ledger.export` fails with `invariant`. The core accepted both one by one before M2; it now rejects the second.
 const unexportable = ['1000000000000000000000000', '0.00000001'].map((number, i) => ({
   op_id: crypto.randomUUID(), body: { type: 'transaction', date: '2026-01-0' + (i + 2), narration: 'Precision ' + i,
     postings: [{ account: 'Expenses:Uncategorized', units: { number, currency: 'USD' } },
@@ -41,9 +41,8 @@ it('keeps backing up the op-log and returns a C2 error when the ledger cannot be
   expect(await response.json()).toEqual({ error: { code: 'invariant', message: expect.stringContaining('precision') } })
 })
 
-// TODO(M2): peanut-core's `ledger.apply` must reject an op after which `ledger.export` would fail (REVIEW
-// finding 1, part 2; owned by M2). Unskip once the core on email-ledger does: today the v1 core accepts both.
-it.skip('rejects at push time an op that would make the ledger unexportable', async () => {
+// `ledger.apply` rejects an op after which `ledger.export` would fail (M3 review finding 1, part 2).
+it('rejects at push time an op that would make the ledger unexportable', async () => {
   const a = await login()
   const response = await post('/v1/sync', { device_id: a.device_id, base_seq: 2, ops: unexportable }, a.access_token)
   expect(await response.json()).toMatchObject({ head: 3, accepted: [{ op_id: unexportable[0].op_id, seq: 3 }],

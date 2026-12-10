@@ -327,6 +327,10 @@ impl Statement {
                 };
                 Ok(Entry::Transaction {
                     date: row.date,
+                    flag: Default::default(),
+                    tags: Vec::new(),
+                    links: Vec::new(),
+                    meta: Default::default(),
                     payee: None,
                     narration: row.description.clone(),
                     postings: vec![

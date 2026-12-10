@@ -302,6 +302,128 @@ fn investment_export_records() -> Vec<Record> {
 }
 
 #[test]
+fn tags_links_metadata_and_budgets_are_validated() {
+    let base = || {
+        vec![
+            open("Assets:Cash", "USD", "STRICT"),
+            open("Expenses:Food", "USD", "STRICT"),
+        ]
+    };
+    let with = |field: &str, value: Value| {
+        let mut entry = json!({
+            "type": "transaction", "date": "2026-01-02", "narration": "Lunch",
+            "postings": [posting("Assets:Cash", "-5", "USD"), posting("Expenses:Food", "5", "USD")],
+        });
+        entry[field] = value;
+        let mut records = base();
+        records.push(record("lunch", entry));
+        records
+    };
+    let valid = with(
+        "meta",
+        json!({"ab": "", "aB-c_9": "quote \" and \\", "unicode": "Café"}),
+    );
+    Ledger::build(valid).unwrap();
+    Ledger::build(with("tags", json!(["a", "A-b_c/d.e", "1"]))).unwrap();
+    for (field, value, message) in [
+        ("tags", json!(["has space"]), "invalid Beancount tag"),
+        ("tags", json!([""]), "invalid Beancount tag"),
+        ("tags", json!(["#hash"]), "invalid Beancount tag"),
+        ("tags", json!(["dup", "dup"]), "duplicate tag"),
+        ("links", json!(["café"]), "invalid Beancount link"),
+        ("links", json!(["l", "l"]), "duplicate link"),
+        (
+            "meta",
+            json!({"a": "too short"}),
+            "invalid Beancount metadata key",
+        ),
+        (
+            "meta",
+            json!({"Upper": "x"}),
+            "invalid Beancount metadata key",
+        ),
+        (
+            "meta",
+            json!({"9lives": "x"}),
+            "invalid Beancount metadata key",
+        ),
+        (
+            "meta",
+            json!({"has space": "x"}),
+            "invalid Beancount metadata key",
+        ),
+        (
+            "meta",
+            json!({"lineno": "1"}),
+            "invalid Beancount metadata key",
+        ),
+        (
+            "meta",
+            json!({"filename": "x"}),
+            "invalid Beancount metadata key",
+        ),
+        ("meta", json!({"note": "line\nbreak"}), "control characters"),
+    ] {
+        let error = error(with(field, value.clone()));
+        assert!(error.contains(message), "{field} {value}: {error}");
+    }
+
+    let budget = |account: &str, currency: &str| {
+        let mut records = base();
+        records.push(record(
+            "budget",
+            json!({
+                "type": "budget", "date": "2026-01-01", "account": account,
+                "period": "weekly", "amount": amount("25", currency),
+            }),
+        ));
+        records
+    };
+    let ledger = Ledger::build(budget("Expenses:Food", "USD")).unwrap();
+    assert_eq!(report(&ledger, "budgets")[0]["entry"]["period"], "weekly");
+    assert!(error(budget("Expenses:Rent", "USD")).contains("account Expenses:Rent is not open"));
+    assert!(error(budget("Expenses:Food", "EUR")).contains("does not allow EUR"));
+    assert!(error(budget("Expenses:Food", "usd")).contains("invalid commodity"));
+}
+
+#[test]
+fn drafts_cannot_be_reversed_or_confirmed_with_a_duplicate_hint() {
+    let lunch = |flag: &str, meta: Value| {
+        record(
+            "lunch",
+            json!({
+                "type": "transaction", "date": "2026-01-02", "flag": flag, "narration": "Lunch",
+                "meta": meta,
+                "postings": [posting("Assets:Cash", "-5", "USD"), posting("Expenses:Food", "5", "USD")],
+            }),
+        )
+    };
+    let ledger = |entry: Record, reverse: bool| {
+        let mut records = vec![
+            open("Assets:Cash", "USD", "STRICT"),
+            open("Expenses:Food", "USD", "STRICT"),
+            entry,
+        ];
+        if reverse {
+            records.push(record(
+                "undo",
+                json!({"type": "reverse", "date": "2026-01-03", "target": "lunch"}),
+            ));
+        }
+        records
+    };
+    Ledger::build(ledger(lunch("*", json!({})), true)).unwrap();
+    assert!(error(ledger(lunch("!", json!({})), true)).contains("draft lunch cannot be reversed"));
+
+    let hint = json!({"possible_duplicate_of": "other"});
+    Ledger::build(ledger(lunch("!", hint.clone()), false)).unwrap();
+    assert!(
+        error(ledger(lunch("*", hint), false))
+            .contains("a confirmed transaction cannot carry possible_duplicate_of")
+    );
+}
+
+#[test]
 #[ignore = "requires the upstream bean-check command on PATH"]
 fn beancount_accepts_investment_export() {
     let ledger = Ledger::build(investment_export_records()).unwrap();
