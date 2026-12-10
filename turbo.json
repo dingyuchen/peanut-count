@@ -1,0 +1,16 @@
+{
+  "$schema": "https://turborepo.dev/schema.json",
+  "futureFlags": {
+    "experimentalCargoWorkspaces": true,
+    "experimentalPythonWorkspaces": true
+  },
+  "tasks": {
+    "build": {},
+    "test": {},
+    "lint": {},
+    "check": {},
+    "peanut-count-rust#test": {
+      "passThroughEnv": ["PEANUT_TEST_LIBSQL_URL"]
+    }
+  }
+}

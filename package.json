@@ -1,0 +1,22 @@
+{
+  "name": "peanut-count",
+  "private": true,
+  "workspaces": [
+    "apps/*"
+  ],
+  "devEngines": {
+    "packageManager": {
+      "name": "npm",
+      "version": "11.21.3"
+    }
+  },
+  "scripts": {
+    "build": "turbo run build",
+    "test": "turbo run test",
+    "lint": "turbo run lint",
+    "check": "turbo run check"
+  },
+  "devDependencies": {
+    "turbo": "2.11.14"
+  }
+}

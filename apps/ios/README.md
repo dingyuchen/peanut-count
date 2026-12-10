@@ -6,13 +6,21 @@ The source PDF is never sent to the sync server.
 
 ## Build
 
-Install Xcode, CocoaPods, and Node.js. From this directory:
+Install Xcode, CocoaPods, and Node.js. From the repository root, install
+dependencies, then switch to the iOS app directory.
 
 ```sh
 npm ci
-npx expo prebuild --platform ios
+cd apps/ios
+npx expo prebuild --clean --platform ios
 npm run ios
 ```
+
+If you installed dependencies or generated the iOS project before the npm
+workspace migration, save any manual native changes, then delete
+`apps/ios/node_modules` and `apps/ios/ios` before running the commands above.
+Clean prebuild regenerates the pods and Share Extension references for the
+hoisted install.
 
 The app and its Share Extension require a native build. For a physical
 device, assign both targets to your Apple development team and register
