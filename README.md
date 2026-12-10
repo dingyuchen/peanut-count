@@ -13,7 +13,7 @@ the shared history. Beancount text is generated on demand.
 | [services/edge](services/edge) | Cloudflare sync, passkeys, magic links and ledger backups |
 | [crates/peanut-core](crates/peanut-core) | Ledger validation, booking, and Beancount export |
 | [crates/peanut-core-wasm](crates/peanut-core-wasm) | WASM build and TypeScript loader for the ledger core |
-| [apps/ios](apps/ios) | React Native iOS client with PDF statement import |
+| [apps/ios](apps/ios) | React Native iOS client: manual entry, PDF statement import, email review and budgets |
 | [training/statement-parser](training/statement-parser) | Training and evaluation for statement-row classification |
 
 ## Monorepo / Turborepo
@@ -237,23 +237,23 @@ client that supports custom authorization headers.
 ## Mobile accounts and statement sync
 
 The iOS client keeps an encrypted ledger on the device by default. It
-contacts a server only after the user signs in to a mobile sync server. Start the mobile API with a private data directory:
+contacts a server only after the user signs in, with a passkey or an emailed
+link, and then syncs ops through the [edge service](#edge-service). See the
+[iOS setup guide](apps/ios/README.md) for sign-in, sync and the share and
+import flow.
+
+`peanut-count mobile-serve` is the username-and-password statement API used
+by iOS builds before the edge service. Current builds don't use it. To keep
+serving older builds, start it with a private data directory:
 
 ```sh
 umask 077
 peanut-count mobile-serve --data ./mobile-data
 ```
 
-Expose the loopback listener at port 8766 behind an HTTPS reverse proxy.
-Configure login and signup rate limits at the proxy before exposing it.
-The app accepts the HTTPS base URL when the user signs up or signs in.
-Each account has an isolated SQLite ledger. The API returns its ledger ID
-at signup and sign-in. An operator can use the CLI with
-`--db mobile-data/<ledger-id>.db` to report on it, export it, or sync its
-entries to a dedicated self-hosted libSQL database. Mobile devices exchange
-statement imports through the mobile API.
-
-See the [iOS setup guide](apps/ios/README.md) for the share and import flow.
+Expose the loopback listener at port 8766 behind an HTTPS reverse proxy, with
+login and signup rate limits. Each account has an isolated SQLite ledger,
+which `--db mobile-data/<ledger-id>.db` opens with the CLI.
 
 ## Verification
 

@@ -1,6 +1,9 @@
 # Peanut Count for iOS
 
-The iOS app is built with React Native and Expo. It receives PDFs through
+The iOS app is built with React Native and Expo. It records transactions,
+imports PDF statements, reviews entries made from forwarded bank emails, and
+tracks budgets. It works fully offline and syncs through the
+[edge service](../../services/edge) once you sign in. It receives PDFs through
 the iOS Share Sheet and uses PDFKit to extract selectable text on-device.
 The source PDF is never sent to the sync server.
 
@@ -37,12 +40,42 @@ Expo's share-to-app handoff is experimental on iOS. Use the in-app file
 picker if the Share Sheet does not open Peanut Count.
 [Expo Sharing documentation](https://docs.expo.dev/versions/v56.0.0/sdk/sharing/).
 
+### Server and domain
+
+`app.config.js` adds the `webcredentials:` and `applinks:` associated domains
+for the edge's `APP_DOMAIN`, which is the passkey relying party and the host
+of magic-link universal links. Set it, and optionally a different sync server,
+when building:
+
+```sh
+EXPO_PUBLIC_APP_DOMAIN=ledger.example.org npx expo prebuild --clean --platform ios
+EXPO_PUBLIC_SERVER_URL=http://127.0.0.1:8787 npm run ios   # wrangler dev
+```
+
+The default is the edge's placeholder, `ledger.example.com`. The domain's
+`/.well-known/apple-app-site-association` (served by the edge from
+`APPLE_APP_ID`) must name the app's team and bundle ID. Passkeys need the
+associated domain and a signed build; in the simulator and against
+`wrangler dev`, sign in with an emailed link instead. The server address can
+also be changed under **Settings › Server** before signing in. Plain HTTP is
+accepted only for `localhost` and `127.0.0.1`.
+
+`modules/passkey` is a local Expo module that creates and uses platform
+passkeys with `ASAuthorizationPlatformPublicKeyCredentialProvider`. It takes
+the WebAuthn options JSON from the edge and returns the credential in the
+JSON form the edge verifies.
+
 ## Import a statement
 
 1. Open the app. It starts with an encrypted ledger on the device. No account is needed.
 2. Share a PDF from Files or another app to **Peanut Count**. You can also choose a PDF from inside the app.
 3. Enter the account shown on the statement, its currency, and the date format.
 4. Review the imported rows. Edit the proposed counter-accounts or exclude rows, then choose **Add transactions**.
+
+Imported rows become ordinary transactions in the op log, tagged with the
+statement's fingerprint, and sync like any other entry. Statements imported
+by earlier builds are added to the op log once, at the first launch of this
+build.
 
 The parser handles single-line text rows with a full date, description, and
 a two-decimal amount. Amounts need an explicit sign, parentheses for
@@ -81,24 +114,92 @@ in `src/db/schema.ts`. After changing the schema, run
 pending migrations when it opens the ledger. The first migration uses
 `CREATE TABLE IF NOT EXISTS` so it adopts ledgers created before Drizzle.
 
+The op log is the `ops` table: each op's body, its server sequence once
+synced, and its state (`pending`, `synced` or `conflict`). `directives` and
+`postings` are the ledger the app shows, rebuilt from synced ops and the
+pending ops that still apply. `cursors` keeps `last_synced_seq`.
+
 The app uses Drizzle's `sqlite-proxy` driver because the Expo driver in
 drizzle-orm 0.45 is synchronous. Drizzle 1.0 adds an async Expo driver. Switch
 to it once 1.0 is stable; `src/db/client.ts` notes what to replace and what to
 keep.
 
+## Ledger, review and budgets
+
+- **Ledger** lists transactions by month under the spending chart. **Add
+  transaction** records an amount, payee, category and source account in a
+  few taps, offline too. Accounts that are not open yet are opened for you.
+  Entries waiting for review show a dot; tap one to edit it. A confirmed
+  entry is cancelled by reversing it.
+- **Review** collects draft (`!`) entries to confirm, edit or void;
+  possible duplicates, with **Merge** (the email's details join your entry)
+  or **Keep both**; forwarded emails the server could not read, to fill in;
+  and changes the server rejected, to edit, retry or discard.
+- **Budgets** sets a weekly, monthly, quarterly or yearly amount for an
+  expense category. A budget covers the category and every account under
+  it. Confirmed spending and spending still to review are shown separately.
+- **Activity** lists merges, automatic ones included, each with **Undo**,
+  which queues an `unmerge` and restores both entries exactly.
+- **Settings** shows the sync status and **Sync now**, the inbound address
+  for forwarded bank emails (copy or replace it), the Gmail forwarding
+  confirmation code, the bank sender allowlist, card-to-account hints,
+  category rules and the auto-merge switch.
+
 ## Sync
 
 Sync is optional and off by default. Without an account, the app never
-contacts a server. To turn on sync, tap **Sync** and sign in or create an
-account. See the [server setup guide](../../README.md#mobile-accounts-and-statement-sync).
-An account-backed import is written locally first and queued for upload if
-the server is unreachable. Use **Sync now** in **Account**, or pull down on
-the ledger, to retry or pull from other devices. The device-only ledger stays separate from account-backed ledgers.
-Signing up does not upload existing local-only imports.
+contacts a server. To turn it on, open **Settings** and sign in with a
+passkey, or request a sign-in link by email and open it on the same iPhone.
+The link only works with the PKCE verifier this iPhone keeps for 15 minutes,
+so a link requested elsewhere is refused. If Mail opens it in Safari, copy it
+and paste it into **Settings**. Tokens are kept in the Keychain; the access
+token is refreshed before it expires, and a refused refresh asks you to sign
+in again without touching the ledger.
+
+Every change is an op (OPS.md in `crates/peanut-core`) with a UUIDv7 id.
+`src/ops.ts` is the only place that builds and reads op bodies. Ops are
+checked on the device first (account and amount grammar, open accounts,
+per-currency balance, and the op target rules) by a TypeScript port of the
+core's checks. The server stays authoritative. The shared fixture
+`crates/peanut-core/fixtures/client-checks.json` holds both to the same
+answers. A change is saved at once and shown with **Not synced** until the
+server accepts it.
+
+`src/sync/engine.ts` syncs when the app comes to the foreground, two seconds
+after a change, on **Sync now** and on pull-to-refresh. Each round pulls every
+page since the last synced sequence, replays the pending outbox on top (ops
+that no longer apply become conflicts in **Review**), pushes the outbox in
+chunks of at most 500 ops and 2 MiB, and pulls again to pick up the server's
+annotations and other devices' ops. A push whose response was lost is retried
+with the same op ids. Offline, changes wait in the outbox.
+
+The on-device ledger belongs to the first account it syncs with. Signing in
+to another account offers to erase it first.
+
+### Try it against `wrangler dev`
+
+1. Start the edge service as its README describes and note the port.
+2. Build with `EXPO_PUBLIC_SERVER_URL=http://127.0.0.1:8787` and run it in
+   the simulator.
+3. In **Settings**, request a sign-in link. Copy the link from the newest file
+   in `services/edge/.wrangler/tmp/email/`, paste it, and sign in.
+4. Add a transaction. It syncs within seconds; `GET /v1/export.beancount`
+   shows it.
+
+Email ingestion (the inbound address, matching and auto-merge) arrives with
+the M4 and M5 server work. Until then **Settings** says it isn't available,
+and the device ↔ email merge is covered by `tests/sync.test.ts` against a
+fake server. Once the server ingests email: forward a card alert for an
+amount you also entered on the iPhone to the inbound address, sync, and the
+alert appears merged under **Activity**; **Undo** splits it back into a
+draft in **Review**.
 
 ## Development
 
 The app is written in TypeScript. `npm run typecheck` checks the types, and
-`npm test` runs the parser, spending, and storage tests with Node's built-in type
-stripping (Node 24 or later). The storage tests run the real queries against
+`npm test` runs the tests with Node's built-in type stripping (Node 24 or
+later): parser, spending and storage, the op log and its checks, budget
+rollups, the shared client-checks fixture, sign-in, and the sync engine
+against a fake edge server (`tests/support/fake-server.ts`), including an
+offline-then-online scenario. The tests run the real queries against
 `node:sqlite` through test doubles in `tests/support/`.

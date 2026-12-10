@@ -13,6 +13,7 @@
   "dependencies": {
     "drizzle-orm": "~0.45.4",
     "expo": "~56.0.24",
+    "expo-clipboard": "~56.0.4",
     "expo-crypto": "~56.0.5",
     "expo-document-picker": "~56.0.4",
     "expo-secure-store": "~56.0.4",
