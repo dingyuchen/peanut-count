@@ -1,7 +1,7 @@
+mod edge_sync;
 mod mcp;
 mod mobile;
 mod store;
-mod sync;
 
 use std::{
     io::{self, BufWriter, Read, Write},
@@ -11,6 +11,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
+use peanut_core::{ledger::Entry, ops::Op};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -51,15 +52,39 @@ enum Command {
     },
     /// Validate the visible ledger and print its Beancount representation.
     Export,
-    /// Exchange entries with the shared libSQL ledger.
+    /// Exchange operations with the edge ledger.
     Sync {
-        #[arg(long, env = "PEANUT_LIBSQL_URL")]
+        #[arg(long, env = "PEANUT_SYNC_URL")]
         url: String,
+        /// Use an edge access JWT for this run.
+        #[arg(long, env = "PEANUT_SYNC_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+    },
+    /// Sign in to the edge with an email magic link.
+    Login {
+        #[arg(long, env = "PEANUT_SYNC_URL")]
+        url: String,
+        #[arg(long)]
+        email: String,
+    },
+    /// Replace a draft transaction or budget with a JSON directive from standard input.
+    Amend {
+        target: Uuid,
+        #[arg(long)]
+        id: Option<Uuid>,
+    },
+    /// Void a draft transaction or budget.
+    Void {
+        target: Uuid,
+        #[arg(long)]
+        id: Option<Uuid>,
     },
     /// Show the confirmed remote sequence and local entries awaiting sync.
     Status,
     /// Withdraw a pending entry from the local queue.
     DiscardPending { id: Uuid },
+    /// Queue a rejected operation for another sync attempt.
+    RetryPending { id: Uuid },
     /// Serve account signup and statement sync for mobile clients.
     MobileServe {
         #[arg(long, default_value = "127.0.0.1:8766")]
@@ -116,15 +141,21 @@ async fn main() -> Result<()> {
             Store::open(&db)?;
         }
         Command::Add { id } => {
-            const MAX_ENTRY_BYTES: u64 = 1_048_576;
-            let mut input = Vec::new();
-            io::stdin()
-                .take(MAX_ENTRY_BYTES + 1)
-                .read_to_end(&mut input)?;
-            ensure!(input.len() as u64 <= MAX_ENTRY_BYTES, "entry exceeds 1 MiB");
-            let entry = serde_json::from_slice(&input).context("read one JSON ledger directive")?;
-            let id = Store::open(&db)?.add(entry, id)?;
+            let id = Store::open(&db)?.add(read_entry()?, id)?;
             println!("{id}");
+        }
+        Command::Amend { target, id } => {
+            let op = Op::Amend {
+                target: target.to_string(),
+                entry: read_entry()?,
+            };
+            println!("{}", Store::open(&db)?.add_op(op, id)?);
+        }
+        Command::Void { target, id } => {
+            let op = Op::Void {
+                target: target.to_string(),
+            };
+            println!("{}", Store::open(&db)?.add_op(op, id)?);
         }
         Command::Report { report, account } => {
             let snapshot = Store::open(&db)?.snapshot()?;
@@ -151,16 +182,19 @@ async fn main() -> Result<()> {
             out.write_all(snapshot.ledger.export().as_bytes())?;
             out.flush()?;
         }
-        Command::Sync { url } => {
-            let token = match std::env::var("PEANUT_LIBSQL_TOKEN") {
-                Ok(value) => value,
-                Err(std::env::VarError::NotPresent) => String::new(),
-                Err(error) => return Err(error).context("read PEANUT_LIBSQL_TOKEN"),
-            };
-            sync::sync(&db, &url, &token).await?;
-        }
+        Command::Sync { url, token } => edge_sync::sync(&db, &url, token).await?,
+        Command::Login { url, email } => edge_sync::login(&db, &url, &email).await?,
         Command::Status => print_json(&Store::open(&db)?.status()?)?,
-        Command::DiscardPending { id } => Store::open(&db)?.discard_pending(&id.to_string())?,
+        Command::DiscardPending { id } => {
+            let store = Store::open(&db)?;
+            let _lock = edge_sync::lock(&db.canonicalize()?)?;
+            store.discard_pending(&id.to_string())?;
+        }
+        Command::RetryPending { id } => {
+            let store = Store::open(&db)?;
+            let _lock = edge_sync::lock(&db.canonicalize()?)?;
+            store.retry_pending(&id.to_string())?;
+        }
         Command::MobileServe { listen, data } => {
             mobile::serve(listen, data).await?;
         }
@@ -182,4 +216,14 @@ fn print_json(value: &Value) -> Result<()> {
     writeln!(out)?;
     out.flush()?;
     Ok(())
+}
+
+fn read_entry() -> Result<Entry> {
+    const MAX_ENTRY_BYTES: u64 = 1_048_576;
+    let mut input = Vec::new();
+    io::stdin()
+        .take(MAX_ENTRY_BYTES + 1)
+        .read_to_end(&mut input)?;
+    ensure!(input.len() as u64 <= MAX_ENTRY_BYTES, "entry exceeds 1 MiB");
+    serde_json::from_slice(&input).context("read one JSON ledger directive")
 }

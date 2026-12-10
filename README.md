@@ -2,8 +2,7 @@
 
 A double-entry ledger for a small server and its clients. The Rust executable
 bundles SQLite and serves MCP directly. Each device has its own SQLite file and
-can record entries offline. An optional self-hosted libSQL server (sqld) holds
-the shared history. Beancount text is generated on demand.
+can record entries offline. The Cloudflare edge service holds the shared history. Beancount text is generated on demand.
 
 ## Repository layout
 
@@ -181,9 +180,10 @@ letters, digits, `-`, `_`, `/` and `.`. Metadata keys start with a lowercase
 letter and have at least two characters. Budgets export as Fava
 `custom "budget"` directives. Only confirmed (`*`) transactions can be
 reversed, each once, and a confirmed transaction cannot carry
-`possible_duplicate_of` metadata. The CLI cannot yet edit or void a `!`
-draft. A reversal uses opposite postings
-and the same lots. Reversing a purchase requires enough units in that lot.
+`possible_duplicate_of` metadata. To replace a draft transaction or budget,
+run `peanut-count amend UUID < replacement.json` with the complete replacement
+directive. Use `peanut-count void UUID` to remove a draft or budget from the
+active ledger. A reversal uses opposite postings and the same lots. Reversing a purchase requires enough units in that lot.
 The supported investment workflow covers long lots acquired at a positive
 cost and sold in the cost currency. Beancount plugins, lot transfers, short
 selling with cost basis, and BQL are outside this release.
@@ -199,47 +199,51 @@ local entries. Export stops when unresolved sync conflicts would leave entries
 out. The SQLite file remains the ledger, and `bean-check` is optional
 verification of the exported file.
 
-## Sync through self-hosted libSQL
+## Syncing with the edge service
 
-Use a dedicated sqld database. The following runs a local instance with
-persistent storage and exposes it only on the host loopback interface.
-
-```sh
-docker run --rm --name peanut-libsql \
-  -p 127.0.0.1:8080:8080 \
-  -v peanut-libsql:/var/lib/sqld \
-  --entrypoint /bin/sqld ghcr.io/tursodatabase/libsql-server:latest \
-  --http-listen-addr 0.0.0.0:8080 --db-path /var/lib/sqld/ledger.db
-```
-
-Use the `:latest-arm` tag for ARM64. For remote access, forward the
-loopback port over SSH or place sqld behind authenticated HTTPS. Use sqld's
-JWT authentication when network clients connect directly, and set
-`PEANUT_LIBSQL_TOKEN` on those clients. Every sync client with database
-write access is trusted to follow the ledger protocol. See the
-[libSQL self-hosting guide](https://github.com/tursodatabase/libsql/blob/main/docs/USER_GUIDE.md).
+Set `PEANUT_SYNC_URL` to the HTTPS origin of your edge service, or pass the
+origin as `--url`. For local development you can use a loopback HTTP origin.
 
 ```sh
-export PEANUT_LIBSQL_URL=http://127.0.0.1:8080
-peanut-count --db server.db sync
+export PEANUT_SYNC_URL=https://ledger.example.com
+peanut-count --db client.db init
+peanut-count --db client.db login --email you@example.com
 peanut-count --db client.db sync
 peanut-count --db client.db status
 ```
 
-The shared ledger uses format 2, which allows flags, tags, links,
-metadata and budgets. The first format 2 client to sync upgrades a format 1
-ledger in place, and older clients then stop with an unsupported-format
-error, so upgrade every client.
+Keep the login command open and paste the link from your email into its prompt.
+That command holds the verifier needed to redeem the link. For a local Worker,
+take the link from the email Wrangler writes under `services/edge/.wrangler/tmp/email/`.
+On Unix the CLI writes the session to `client.db.sync.json` with permissions
+`0600`. It rotates the refresh token automatically when the access token is
+rejected. If refresh returns 401, run `login` again with the same account.
+For CI, sign in with a test device and read `session.access_token` from its
+`client.db.sync.json`. Pass the value as `PEANUT_SYNC_TOKEN` or `sync --token`.
+These access tokens expire after 15 minutes. Token overrides use the supplied
+token for that run and require a fresh value after expiration.
 
-Each sync pulls the shared history and pushes compatible queued entries.
-The remote sequence orders accepted changes and ensures that concurrent
-authors validate against the same history they extend. For example, if
-two clients consume the same investment lot offline, the later conflicting
-sale stays pending on its originating device. Inspect it with `status`.
-Use `discard-pending UUID` to withdraw that draft and record a corrected
-entry. Correct a confirmed transaction with a reversal. Schedule the same
-`sync` command on the server to keep its MCP ledger current. Back up the
-sqld ledger and any local databases containing unsynced work.
+Sync a fresh database before adding entries that use the edge's default
+accounts, `Assets:Cash` and `Expenses:Uncategorized`. Each sync pulls from its
+saved cursor, submits queued operations and pulls again. If two devices submit
+incompatible changes, the rejected operation stays in `status` with its
+code and reason. `sync` exits unsuccessfully while conflicts remain. Use
+`retry-pending UUID` to move the same operation to the end of the queue after a
+temporary failure or after fixing a dependency. Use `discard-pending UUID` to
+withdraw a rejected operation and record a corrected one. If the edge already has a different
+operation with the same ID, the replacement needs a new ID. Correct a
+confirmed transaction with a reversal.
+
+An existing CLI database upgrades on first open. Its saved entries and their
+IDs become local operations eligible to upload, and its edge cursor starts at
+zero. Back up the local database and sync a device that holds the full history
+you want to migrate. If you followed the offline example above, the old ledger
+already opened `Assets:Cash` and the edge rejects that opening as a duplicate.
+The conflict blocks `export` and new `mobile-serve` statement imports for that
+database. Check `status` and verify that the edge account's date, currencies
+and booking policy suit your transactions before using `discard-pending UUID`
+on the old opening. Discarding it keeps the edge's provisioned account settings,
+including its currencies and booking policy.
 
 ## MCP server
 
@@ -278,8 +282,8 @@ The app accepts the HTTPS base URL when the user signs up or signs in.
 Each account has an isolated SQLite ledger. The API returns its ledger ID
 at signup and sign-in. An operator can use the CLI with
 `--db mobile-data/<ledger-id>.db` to report on it, export it, or sync its
-entries to a dedicated self-hosted libSQL database. Mobile devices exchange
-statement imports through the mobile API.
+ledger with the edge service. Mobile devices exchange statement imports
+through the mobile API.
 
 See the [iOS setup guide](apps/ios/README.md) for the share and import flow.
 
@@ -296,9 +300,9 @@ Build just the WASM module with `npm run build -w @peanut/core-wasm`. The
 package exports the TypeScript loader as `@peanut/core-wasm` and the compiled
 module as `@peanut/core-wasm/peanut_core.wasm`.
 
-Run the ignored sqld test directly with Cargo against a disposable empty database.
+Run the CLI integration test with the edge workspace tests. This builds the
+Rust CLI and starts Wrangler locally on an available port.
 
 ```sh
-PEANUT_TEST_LIBSQL_URL=http://127.0.0.1:8080 \
-  cargo test --locked --test sync_cli -- --ignored
+PEANUT_TEST_EDGE_CLI=1 npx turbo run test --filter=peanut-count-edge
 ```

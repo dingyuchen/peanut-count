@@ -51,7 +51,9 @@ jobs:
       - name: Check Beancount exports with bean-check
         run: cargo test --locked -p peanut-core beancount_accepts -- --ignored
 
-      - name: Build WASM and run other workspace tests
+      - name: Run other workspace tests, including CLI sync against the edge
+        env:
+          PEANUT_TEST_EDGE_CLI: '1'
         run: npx turbo run test --filter='!peanut-count-rust' --filter='!peanut-count' --filter='!peanut-core' --filter='!peanut-core-wasm'
 
       - name: Report email-capable WASM size

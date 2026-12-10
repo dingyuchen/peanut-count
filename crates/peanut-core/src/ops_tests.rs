@@ -148,6 +148,14 @@ fn snapshot(state: &LedgerState) -> Value {
     })
 }
 
+/// `snapshot` without directive `id`, which must not be active.
+fn snapshot_without(state: &LedgerState, id: &str) -> Value {
+    let mut snapshot = snapshot(state);
+    let directives = snapshot["directives"].as_array_mut().unwrap();
+    directives.retain(|directive| directive["id"] != id);
+    snapshot
+}
+
 fn outcome(state: &mut LedgerState, id: &str, body: Value) -> &'static str {
     let before = snapshot(state);
     match state.commit(id, op(body)) {
@@ -1231,4 +1239,138 @@ fn an_absorbed_keep_blocks_undo_until_the_later_merge_is_undone() {
     );
     assert_eq!(outcome(&mut state, "u2", unmerge("m2")), "ok");
     assert_eq!(outcome(&mut state, "u1", unmerge("m1")), "ok");
+}
+
+// Integration review I1: once its merge can no longer be undone, a draft keep can be
+// voided, and the void returns the absorbed email to review.
+
+fn amend_narration(state: &mut LedgerState, id: &str, target: &str) {
+    let mut entry = serde_json::to_value(state.entry(target).unwrap()).unwrap();
+    entry["narration"] = json!("Dinner");
+    let amend = json!({"op": "amend", "target": target, "entry": entry});
+    state.commit(id, op(amend)).unwrap();
+}
+
+fn void(target: &str) -> Value {
+    json!({"op": "void", "target": target})
+}
+
+fn changes(pairs: &[(&str, Status)]) -> Vec<(String, Status)> {
+    pairs
+        .iter()
+        .map(|(id, status)| (id.to_string(), *status))
+        .collect()
+}
+
+#[test]
+fn voiding_an_amended_hold_keep_returns_the_absorbed_email() {
+    let mut state = hold_absorbed();
+    let hold = state.entry("hold").cloned();
+    amend_narration(&mut state, "categorize", "keep");
+
+    let voided = state.commit("drop", op(void("keep"))).unwrap();
+    assert_eq!(
+        voided.status_changes,
+        changes(&[("keep", Status::Voided), ("hold", Status::Active)])
+    );
+    assert!(voided.changed.is_empty());
+    assert_eq!(
+        voided.alias_changes,
+        [("SQ *BLUE BOTTLE".to_string(), None)]
+    );
+    assert!(state.merges().is_empty());
+    assert!(state.learned_aliases().is_empty());
+    // The email is back exactly as it was, and in the ledger in place of the draft.
+    assert_eq!(state.entry("hold").cloned(), hold);
+    let export = voided.ledger.export();
+    assert!(export.contains("^email-h"), "{export}");
+    assert!(!export.contains("Dinner"), "{export}");
+
+    let error = state.clone().commit("u", op(unmerge("m1"))).unwrap_err();
+    assert_eq!(error.code, ErrorCode::StaleTarget);
+    assert!(
+        error
+            .message
+            .contains("ended when its keep keep was voided"),
+        "{error}"
+    );
+    // It can be reviewed again, for example merged into the right entry.
+    let other = op(create(manual("!", "55.00", json!({}))));
+    state.commit("right", other).unwrap();
+    let merge = json!({"op": "merge", "keep": "right", "absorb": "hold"});
+    assert_eq!(outcome(&mut state, "m2", merge), "ok");
+}
+
+#[test]
+fn voiding_a_keep_waits_for_undo_then_ends_every_merge_it_keeps() {
+    let mut ops = base();
+    ops.extend([
+        ("keep", create(manual("!", "50.00", json!({})))),
+        ("h1", create(email("52.00", "h1", "auth_hold"))),
+        ("h2", create(email("55.00", "h2", "auth_hold"))),
+        ("m1", json!({"op": "merge", "keep": "keep", "absorb": "h1"})),
+        ("m2", json!({"op": "merge", "keep": "keep", "absorb": "h2"})),
+    ]);
+    let mut state = state(&ops);
+    // The latest merge can still be undone, so the void waits for it.
+    let error = state.clone().commit("v", op(void("keep"))).unwrap_err();
+    assert_eq!(error.code, ErrorCode::Invariant);
+    assert!(
+        error.message.contains("keep of merge m2; unmerge first"),
+        "{error}"
+    );
+
+    amend_narration(&mut state, "categorize", "keep");
+    let voided = state.commit("v", op(void("keep"))).unwrap();
+    assert_eq!(
+        voided.status_changes,
+        changes(&[
+            ("keep", Status::Voided),
+            ("h1", Status::Active),
+            ("h2", Status::Active)
+        ])
+    );
+    assert!(state.merges().is_empty());
+    for merge_op in ["m1", "m2"] {
+        assert_eq!(outcome(&mut state, "u", unmerge(merge_op)), "stale_target");
+    }
+}
+
+#[test]
+fn voiding_a_keep_gives_back_a_chained_draft_hold_that_can_still_be_undone() {
+    let mut ops = base();
+    ops.extend([
+        ("h0", create(email("50.00", "h0", "auth_hold"))),
+        ("hold", create(email("52.00", "h", "auth_hold"))),
+        ("m0", json!({"op": "merge", "keep": "hold", "absorb": "h0"})),
+    ]);
+    let mut state = state(&ops);
+    let before_m0 = {
+        let mut undo = state.clone();
+        undo.commit("u0", op(unmerge("m0"))).unwrap();
+        snapshot(&undo)
+    };
+    let after_m0 = snapshot(&state);
+    state
+        .commit("keep", op(create(manual("!", "50.00", json!({})))))
+        .unwrap();
+    let chain = json!({"op": "merge", "keep": "keep", "absorb": "hold"});
+    assert_eq!(outcome(&mut state, "m1", chain), "ok");
+    amend_narration(&mut state, "categorize", "keep");
+
+    let voided = state.commit("v", op(void("keep"))).unwrap();
+    assert_eq!(
+        voided.status_changes,
+        changes(&[("keep", Status::Voided), ("hold", Status::Active)])
+    );
+    // `hold` is back with its pre-chain version, so its own merge can still be undone.
+    let merges = state.merges();
+    assert_eq!(merges.len(), 1);
+    assert_eq!(
+        (merges[0].merge_op.as_str(), merges[0].undoable),
+        ("m0", true)
+    );
+    assert_eq!(snapshot_without(&state, "keep"), after_m0);
+    assert_eq!(outcome(&mut state, "u0", unmerge("m0")), "ok");
+    assert_eq!(snapshot_without(&state, "keep"), before_m0);
 }

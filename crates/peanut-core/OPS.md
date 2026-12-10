@@ -15,9 +15,8 @@ and the CLI. The Rust types are in [src/ops.rs](src/ops.rs) and
 
 ## Format versions
 
-`peanut_core::FORMAT` and the WASM `version` function report `2`. The CLI's libSQL
-`peanut_ledger.format` is `2`. A format 2 client upgrades a format 1 libSQL ledger in
-place, and format 1 clients then stop with an "unsupported remote ledger format" error.
+`peanut_core::FORMAT` and the WASM `version` function report `2`. The CLI and edge
+write format 2 bodies and can still replay format 1 bodies.
 
 | Format | Body |
 | --- | --- |
@@ -106,7 +105,7 @@ transaction that is not a reversal and has not been reversed. Drafts are voided 
 amended, not reversed. A confirmed (`*`) transaction cannot carry
 `possible_duplicate_of`: creating one fails with `invariant`. Both rules are ledger
 rules too, so every path that builds a ledger applies them, including the CLI and
-libSQL store. The canonical body holds the booked entry: sales name their lots.
+edge. The canonical body holds the booked entry: sales name their lots.
 
 ### `amend`
 
@@ -133,8 +132,27 @@ drafts only.
 ```
 
 Marks a draft (`!`) transaction or a budget `voided`. Voided directives stay in the
-log but leave balances, budgets, reports and export. A draft that is the `keep` of a
-merge in effect (a draft hold that absorbed an email) cannot be voided: unmerge first.
+log but leave balances, budgets, reports and export.
+
+A draft can be the `keep` of a merge in effect: a merge that absorbed a hold leaves
+`keep` a draft (see `merge` step 2).
+
+- **Undo still possible:** while the latest merge keeping the target can still be
+  undone, `void` fails with `invariant` ("unmerge first"). Undo is the way back.
+- **Past Undo:** once that merge can no longer be undone (`keep` was amended), `void`
+  ends every merge in effect that keeps the target:
+  - each absorbed entry returns to `active` exactly as it was before its merge, so the
+    email reappears for review;
+  - the aliases those merges learned are forgotten;
+  - the ended merges leave `merges`, and unmerging one gives `stale_target`.
+
+`status_changes` lists the target `voided` first, then each absorbed entry `active`,
+in merge order. This extends PLAN §4.2, which does not say how `void` affects merges.
+
+Example: `keep` absorbed the hold `h` (merge `m1`) and was then amended. The void
+`{"op": "void", "target": "keep"}` returns
+`"status_changes": [{"id": "keep", "status": "voided"}, {"id": "h", "status": "active"}]`
+and `"alias_changes": [{"pattern": "SQ *BLUE BOTTLE", "alias": null}]`.
 
 ### `merge`
 
@@ -216,14 +234,18 @@ Unmerge is rejected with `invariant` if `keep` changed after the merge:
 - `keep` was amended or reversed. That is permanent: the merge can no longer be undone.
 
 Only a merge that leaves `keep` a draft, one that absorbed a hold, allows an amend of
-`keep` at all. Such a `keep` cannot be voided while the merge is in effect (`void`
-fails with `invariant`, "unmerge first"), so the absorbed email never disappears with
-it. Ledger validation still applies. For example, a balance assertion that depends on
-a settled amount can block undoing a hold→settled merge.
+`keep` at all. While Undo is possible, such a `keep` cannot be voided ("unmerge
+first"). After an amend, voiding it ends the merge and returns the absorbed email to
+`active` (see `void`), so the email never disappears with it. Ledger validation still
+applies. For example, a balance assertion that depends on a settled amount can block
+undoing a hold→settled merge.
 
-**For clients (M6):** after a hold-absorb merge, `undoable` turns false on any edit of
-`keep`. Offer Undo before the edit, for example when the user opens the draft to
-categorize it.
+**For clients (M6):**
+
+- After a hold-absorb merge, `undoable` turns false on any edit of `keep`. Offer Undo
+  before the edit, for example when the user opens the draft to categorize it.
+- Deleting such a draft is a `void`. Past Undo it brings the absorbed email back to the
+  review inbox as its own draft, and the merge's Undo disappears from `merges`.
 
 ### `dismiss_duplicate`
 
@@ -248,18 +270,21 @@ last on the resulting ledger and fail with `invariant`.
 | voided or merged | `merged` | `merged` | `merged` | `merged` | `merged` |
 | `*` transaction | `invariant` | `invariant` | ok | `invariant` | ok |
 | `*` transaction that was reversed | `invariant` | `invariant` | `invariant` | `invariant` | `invariant` |
-| `!` transaction | ok, except `void` of the `keep` of a merge in effect: `invariant` | ok with `possible_duplicate_of`, else `invariant` | ok | ok if `meta.source = "email"`, else `invariant` | `invariant` |
+| `!` transaction | ok, except `void` of the `keep` of a merge that can still be undone: `invariant` | ok with `possible_duplicate_of`, else `invariant` | ok | ok if `meta.source = "email"`, else `invariant` | `invariant` |
 | budget | ok (`amend` with a budget) | `invariant` | `invariant` | `invariant` | `invariant` |
 | other directive (open, close, balance, price, reversal, ...) | `invariant` | `invariant` | `invariant` | `invariant` | `invariant` |
 
-This table extends PLAN §4.2 in two places: budgets accept `amend` and `void`, and a
-reversed transaction cannot be the `keep` of a merge.
+This table extends PLAN §4.2 in three places:
+
+- budgets accept `amend` and `void`;
+- a reversed transaction cannot be the `keep` of a merge;
+- `void` of a draft `keep` waits for Undo to lapse, then ends its merges.
 
 | `unmerge` of | Result |
 | --- | --- |
 | an unknown op id | `stale_target` |
 | an op that is not a merge | `invariant` |
-| a merge already undone | `stale_target` |
+| a merge already undone, or ended by a `void` of its `keep` | `stale_target` |
 | a merge whose `keep` changed since | `invariant` |
 | a merge in effect | ok |
 
@@ -423,8 +448,9 @@ Inputs and outputs follow CONTRACTS C1. `ops` is the committed history in `seq` 
   (`create`, `amend`, `merge` and `unmerge` keep, `dismiss_duplicate`). Upsert them, and
   replace all posting rows of each with the `postings` that carry its `directive_id`.
   `void` returns no rows.
-- `status_changes`: `void` gives `voided`, `merge` gives the absorbed entry `merged`,
-  and `unmerge` gives it back `active`. Apply them as
+- `status_changes`: `void` gives `voided`, plus `active` for each entry absorbed by a
+  merge it ended (see `void`). `merge` gives the absorbed entry `merged`, and `unmerge`
+  gives it back `active`. Apply them as
   `UPDATE directives SET status = ? WHERE id = ?`. Rows keep their last content.
   Postings of non-active directives remain. Every aggregate over `postings`
   (balances, budget spend) must join `directives` and filter
@@ -432,7 +458,7 @@ Inputs and outputs follow CONTRACTS C1. `ops` is the committed history in `seq` 
 - `alias_changes`: patterns whose effective learned alias changed. Upsert
   `merchant_aliases` when `alias` is an object and delete the pattern when it is `null`.
   When merges in effect learned the same pattern, the latest wins, so an unmerge can
-  restore an earlier alias.
+  restore an earlier alias. A `void` that ends merges forgets their aliases the same way.
 
 `ledger.apply` `{ ops, op, match }` runs the matcher (see "Matcher") on `op` and commits
 the outcome. `match` is
