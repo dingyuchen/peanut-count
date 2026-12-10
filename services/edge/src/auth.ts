@@ -1,0 +1,92 @@
+import { generateAuthenticationOptions, generateRegistrationOptions, verifyAuthenticationResponse, verifyRegistrationResponse,
+  type AuthenticationResponseJSON, type RegistrationResponseJSON } from '@simplewebauthn/server'
+import type { Bindings } from './env'
+import { deviceId, field, HttpError, invalid, json, object, readBody, unauthorized } from './http'
+import { mailer } from './mailer'
+import { Registry } from './registry'
+import { randomToken, sign, verify } from './tokens'
+
+export async function authenticate(request: Request, env: Bindings, registry: Registry, deleting = false) {
+  const match = /^Bearer ([^ ]+)$/i.exec(request.headers.get('Authorization') ?? '')
+  if (!match) unauthorized()
+  const identity = await verify(env.JWT_SECRET, match[1])
+  await registry.authorize(identity, deleting)
+  return identity
+}
+
+export async function auth(request: Request, env: Bindings, registry: Registry, path: string) {
+  const body = await readBody(request)
+  const origin = 'https://' + env.APP_DOMAIN
+  const caller = async () => request.headers.has('Authorization') ? (await authenticate(request, env, registry)).sub : null
+  async function sessionResponse(user: string, device: string) {
+    if (!await registry.activeUser(user)) unauthorized()
+    await env.LEDGER.getByName(user).init()
+    const token = randomToken()
+    const session = await registry.createSession(user, device, token)
+    return tokens(session, token)
+  }
+  async function tokens(session: { id: string; user_id: string; device_id: string }, token: string) {
+    return json({ access_token: await sign(env.JWT_SECRET, { sub: session.user_id, device_id: session.device_id, sid: session.id }),
+      refresh_token: token, expires_in: 900, device_id: session.device_id, user_id: session.user_id })
+  }
+  switch (path) {
+    case '/v1/auth/magic/request': {
+      const email = field(body, 'email', 254).trim().toLowerCase()
+      if (!/^[^\s@<>(),;:"\\]+@[^\s@<>(),;:"\\]+\.[^\s@<>(),;:"\\]+$/.test(email)) invalid('Invalid email')
+      const user = await caller()
+      await registry.limit(email, request.headers.get('CF-Connecting-IP') ?? 'local')
+      const token = randomToken()
+      await registry.saveLink(token, email, user)
+      await mailer(env).send(email, origin + '/v1/auth/magic/verify#token=' + token)
+      return json({ sent: true }, 202)
+    }
+    case '/v1/auth/magic/verify': {
+      const device = deviceId(body)
+      const link = await registry.consumeLink(field(body, 'token'), await caller())
+      return sessionResponse(await registry.verifiedEmailUser(link.email, link.user_id), device)
+    }
+    case '/v1/auth/refresh': {
+      const token = randomToken()
+      return tokens(await registry.rotateSession(field(body, 'refresh_token'), token), token)
+    }
+    case '/v1/auth/passkey/register/options': {
+      const device = deviceId(body)
+      const existing = await caller()
+      const user = existing ?? crypto.randomUUID()
+      const options = await generateRegistrationOptions({ rpName: 'peanut-count', rpID: env.APP_DOMAIN,
+        userID: new TextEncoder().encode(user), userName: user,
+        authenticatorSelection: { residentKey: 'required', userVerification: 'required' } })
+      const id = await registry.saveChallenge(existing ? 'enroll' : 'signup', options.challenge, user, device)
+      return json({ challenge_id: id, options })
+    }
+    case '/v1/auth/passkey/register/verify': {
+      const existing = await caller()
+      const c = await registry.consumeChallenge(field(body, 'challenge_id'), existing ? 'enroll' : 'signup')
+      if (!c.user_id || (existing && existing !== c.user_id)) unauthorized()
+      if (!object(body.response)) invalid('Expected a registration response')
+      const verified = await verifyRegistrationResponse({ response: body.response as unknown as RegistrationResponseJSON,
+        expectedChallenge: c.challenge, expectedOrigin: origin, expectedRPID: env.APP_DOMAIN, requireUserVerification: true })
+        .catch(() => unauthorized())
+      if (!verified.verified) unauthorized()
+      await registry.saveCredential(c.user_id, !existing, verified.registrationInfo.credential)
+      return sessionResponse(c.user_id, c.device_id)
+    }
+    case '/v1/auth/passkey/login/options': {
+      const device = deviceId(body)
+      const options = await generateAuthenticationOptions({ rpID: env.APP_DOMAIN, userVerification: 'required' })
+      return json({ challenge_id: await registry.saveChallenge('login', options.challenge, null, device), options })
+    }
+    case '/v1/auth/passkey/login/verify': {
+      const c = await registry.consumeChallenge(field(body, 'challenge_id'), 'login')
+      if (!object(body.response)) invalid('Expected an authentication response')
+      const { user, credential } = await registry.getCredential(field(body.response, 'id', 2048))
+      const result = await verifyAuthenticationResponse({ response: body.response as unknown as AuthenticationResponseJSON,
+        credential, expectedChallenge: c.challenge, expectedOrigin: origin, expectedRPID: env.APP_DOMAIN,
+        requireUserVerification: true }).catch(() => unauthorized())
+      if (!result.verified) unauthorized()
+      await registry.updateCounter(credential.id, credential.counter, result.authenticationInfo.newCounter)
+      return sessionResponse(user, c.device_id)
+    }
+    default: throw new HttpError(404, 'not_found', 'Unknown auth route')
+  }
+}

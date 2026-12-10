@@ -1,0 +1,149 @@
+import type { AuthenticatorTransport, WebAuthnCredential } from '@simplewebauthn/server'
+import { HttpError, unauthorized } from './http'
+import { decode, encode, hash, now, randomToken, type Identity } from './tokens'
+
+type Credential = { credential_id: string; user_id: string; public_key: string; sign_count: number; transports: string }
+type Session = { id: string; user_id: string; device_id: string }
+type Challenge = { kind: string; user_id: string | null; device_id: string; challenge: string }
+const aliasToken = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('')
+const sessionLifetime = 30 * 86400
+
+export class Registry {
+  constructor(private db: D1Database) {}
+  private query(sql: string, ...args: (string | number | null)[]) {
+    return this.db.prepare(sql).bind(...args)
+  }
+
+  async limit(email: string, ip: string) {
+    const t = now()
+    const keys = await Promise.all(['email:' + email, 'ip:' + ip].map(hash))
+    const [, address, origin] = await this.db.batch<{ count: number }>([
+      this.query('DELETE FROM rate_limits WHERE expires_at <= ?', t),
+      ...keys.map(key => this.query(`INSERT INTO rate_limits(key,count,expires_at) VALUES(?,1,?)
+        ON CONFLICT(key) DO UPDATE SET count=count+1 RETURNING count`, key, t + 900)),
+    ])
+    if (address.results[0].count > 5 || origin.results[0].count > 20)
+      throw new HttpError(429, 'rate_limited', 'Too many link requests')
+  }
+
+  async saveLink(token: string, email: string, linkedUser: string | null) {
+    await this.db.batch([
+      this.query('DELETE FROM magic_links WHERE expires_at <= ?', now()),
+      this.query('INSERT INTO magic_links(token_hash,email,user_id,expires_at) VALUES(?,?,?,?)',
+        await hash(token), email, linkedUser, now() + 900),
+    ])
+  }
+  async consumeLink(token: string, linkedUser: string | null) {
+    const t = now()
+    const link = await this.query(`UPDATE magic_links SET used_at=? WHERE token_hash=? AND expires_at>?
+      AND used_at IS NULL AND (user_id IS NULL OR user_id=?) RETURNING email,user_id`, t, await hash(token), t, linkedUser)
+      .first<{ email: string; user_id: string | null }>()
+    return link ?? unauthorized()
+  }
+
+  private newUser(id: string) {
+    return [this.query('INSERT INTO users(id) VALUES(?)', id),
+      this.query('INSERT INTO inbound_aliases(token,user_id) VALUES(?,?)', aliasToken(), id)]
+  }
+  async verifiedEmailUser(email: string, linkedUser: string | null) {
+    const id = linkedUser ?? crypto.randomUUID()
+    // Check and create together. Concurrent verifications of one email resolve to the same account.
+    await this.db.batch([
+      ...(!linkedUser ? [
+        this.query('INSERT INTO users(id) SELECT ? WHERE NOT EXISTS(SELECT 1 FROM user_emails WHERE email=?)', id, email),
+        this.query('INSERT INTO inbound_aliases(token,user_id) SELECT ?,id FROM users WHERE id=?', aliasToken(), id),
+      ] : []),
+      this.query('INSERT INTO user_emails(email,user_id) VALUES(?,?) ON CONFLICT(email) DO NOTHING', email, id),
+    ])
+    const user = await this.query('SELECT user_id FROM user_emails WHERE email=?', email).first<string>('user_id')
+    if (!user || (linkedUser && linkedUser !== user)) throw new HttpError(409, 'email_in_use', 'Address already registered')
+    return user
+  }
+  async saveChallenge(kind: string, challenge: string, user: string | null, device: string) {
+    const id = randomToken()
+    await this.db.batch([
+      this.query('DELETE FROM challenges WHERE expires_at <= ?', now()),
+      this.query('INSERT INTO challenges(id,kind,challenge,user_id,device_id,expires_at) VALUES(?,?,?,?,?,?)',
+        id, kind, challenge, user, device, now() + 300),
+    ])
+    return id
+  }
+  async consumeChallenge(id: string, kind: string) {
+    return await this.query('DELETE FROM challenges WHERE id=? AND kind=? AND expires_at>? RETURNING *', id, kind, now())
+      .first<Challenge>() ?? unauthorized()
+  }
+  async saveCredential(user: string, create: boolean, c: WebAuthnCredential) {
+    await this.db.batch([
+      ...(create ? this.newUser(user) : []),
+      this.query('INSERT INTO credentials(credential_id,user_id,public_key,sign_count,transports) VALUES(?,?,?,?,?)',
+        c.id, user, encode(c.publicKey), c.counter, JSON.stringify(c.transports ?? [])),
+    ])
+  }
+  async getCredential(id: string) {
+    const row = await this.query('SELECT * FROM credentials WHERE credential_id=?', id).first<Credential>()
+    if (!row) unauthorized()
+    const credential: WebAuthnCredential = { id, publicKey: decode(row.public_key), counter: row.sign_count,
+      transports: JSON.parse(row.transports) as AuthenticatorTransport[] }
+    return { user: row.user_id, credential }
+  }
+  async updateCounter(id: string, before: number, after: number) {
+    const update = await this.query('UPDATE credentials SET sign_count=? WHERE credential_id=? AND sign_count=?', after, id, before).run()
+    if (!update.meta.changes) unauthorized()
+  }
+
+  async createSession(user: string, device: string, refresh: string): Promise<Session> {
+    const id = crypto.randomUUID()
+    await this.db.batch([
+      this.query('INSERT OR IGNORE INTO devices(user_id,id) VALUES(?,?)', user, device),
+      this.query(`INSERT INTO sessions(id,user_id,device_id,refresh_hash,expires_at,family_id)
+        SELECT ?,id,?,?,?,? FROM users WHERE id=? AND deleting=0`, id, device, await hash(refresh), now() + sessionLifetime, id, user),
+    ]).then(([, session]) => { if (!session.meta.changes) unauthorized() })
+    return { id, user_id: user, device_id: device }
+  }
+
+  async rotateSession(oldToken: string, newToken: string): Promise<Session> {
+    const id = crypto.randomUUID()
+    const previous = await hash(oldToken)
+    const [insert] = await this.db.batch<Session>([
+      this.query(`INSERT INTO sessions(id,user_id,device_id,refresh_hash,expires_at,family_id,rotated_from)
+        SELECT ?,s.user_id,s.device_id,?,s.expires_at,s.family_id,s.id FROM sessions s JOIN users u ON u.id=s.user_id
+        WHERE s.refresh_hash=? AND s.expires_at>? AND s.revoked_at IS NULL AND u.deleting=0
+        AND NOT EXISTS(SELECT 1 FROM sessions child WHERE child.rotated_from=s.id)
+        RETURNING id,user_id,device_id`, id, await hash(newToken), previous, now()),
+      // An existing child other than the one just issued means the parent token was replayed.
+      this.query(`UPDATE sessions SET revoked_at=? WHERE family_id IN
+        (SELECT old.family_id FROM sessions old JOIN sessions child ON child.rotated_from=old.id
+         WHERE old.refresh_hash=? AND child.id<>?)`, now(), previous, id),
+    ])
+    return insert.results[0] ?? unauthorized()
+  }
+  async authorize(identity: Identity, deleting = false) {
+    const active = await this.query(`SELECT 1 FROM sessions s JOIN users u ON s.user_id=u.id
+      WHERE s.id=? AND s.user_id=? AND s.device_id=? AND s.revoked_at IS NULL AND s.expires_at>?
+      AND (u.deleting=0 OR ?=1)`, identity.sid, identity.sub, identity.device_id, now(), Number(deleting)).first()
+    if (!active) unauthorized()
+  }
+  async activeUser(user: string) {
+    return !!await this.query('SELECT 1 FROM users WHERE id=? AND deleting=0', user).first()
+  }
+  async alias(user: string) {
+    return await this.query('SELECT token FROM inbound_aliases WHERE user_id=? AND revoked_at IS NULL', user)
+      .first<string>('token') ?? unauthorized()
+  }
+  async rotateAlias(user: string) {
+    const token = aliasToken()
+    await this.db.batch([
+      this.query('UPDATE inbound_aliases SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL', now(), user),
+      this.query('INSERT INTO inbound_aliases(token,user_id) VALUES(?,?)', token, user),
+    ])
+    return token
+  }
+  async beginDeletion(user: string) { await this.query('UPDATE users SET deleting=1 WHERE id=?', user).run() }
+  async deleteUser(user: string) {
+    await this.db.batch([
+      this.query('DELETE FROM magic_links WHERE email IN (SELECT email FROM user_emails WHERE user_id=?)', user),
+      this.query('DELETE FROM challenges WHERE user_id=?', user),
+      this.query('DELETE FROM users WHERE id=?', user),
+    ])
+  }
+}
