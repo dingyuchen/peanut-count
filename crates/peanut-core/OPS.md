@@ -169,10 +169,14 @@ zero, so it fails with `invariant`. `auto` defaults to
 merges. Effects:
 
 1. `absorb` becomes `merged` and leaves the ledger like a voided entry.
-2. `keep` becomes confirmed (`*`), unless `absorb` is a hold
-   (`absorb.meta.kind = "auth_hold"`). Then `keep`'s flag is unchanged and step 3
+2. `keep` becomes confirmed (`*`), unless the merge is automatic or `absorb` is a hold.
+   Only the user confirms an entry: with `auto: true`, `keep`'s flag is unchanged, so a
+   draft `keep` (a manual draft or an email hold) stays a draft, with the absorbed
+   details, for the user to review. When `absorb` is a hold
+   (`absorb.meta.kind = "auth_hold"`), `keep`'s flag is unchanged and step 3
    gives it `kind: auth_hold`: a draft `keep` becomes a draft hold, which the settled
-   alert later merges into (step 5) and confirms. A `*` `keep` becomes a confirmed
+   alert later merges into (step 5). A user's merge of the settled alert confirms it.
+   A `*` `keep` becomes a confirmed
    hold, whose amount is final. A draft hold is email-sourced, so a later merge may
    absorb it too. Such chained merges unwind latest first, like stacked ones.
 3. `keep.meta` loses `possible_duplicate_of`, then takes every key of `absorb.meta`

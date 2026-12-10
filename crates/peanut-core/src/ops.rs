@@ -853,9 +853,10 @@ fn merged_keep(id: &str, keep: &Entry, absorb: &Entry, auto: bool) -> Result<Ent
             links.push(link.clone());
         }
     }
-    // An absorbed hold leaves the flag alone: a draft stays a draft hold until the
-    // settled alert is merged in and confirms the final amount.
-    if !is_hold(absorb_meta) {
+    // Only the user confirms an entry. An automatic merge leaves the flag alone, so a
+    // draft keep stays a draft for review. An absorbed hold leaves it alone too: a draft
+    // stays a draft hold until the settled alert is merged in and confirms the amount.
+    if !auto && !is_hold(absorb_meta) {
         *flag = Flag::Cleared;
     }
     Ok(entry)
