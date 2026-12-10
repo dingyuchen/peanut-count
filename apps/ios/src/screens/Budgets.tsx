@@ -1,5 +1,5 @@
 import { useState, type ReactElement } from 'react';
-import { KeyboardAvoidingView, ScrollView, Text, View } from 'react-native';
+import { Keyboard, KeyboardAvoidingView, ScrollView, Text, View } from 'react-native';
 import { remaining, type BudgetLine } from '../budgets';
 import { add, formatDecimal, isDecimal, parseDecimal, sign, toHundredths } from '../decimal';
 import { isAccount, isCommodity } from '../ledger/checks';
@@ -95,6 +95,7 @@ export function BudgetsScreen({ lines, accounts, currency, banner, busy, onSave,
             onChangeText={(value) => update({ currency: value.toUpperCase() })} />
         </View>
         <Button label={editing ? 'Save budget' : 'Add budget'} disabled={!valid || busy} onPress={() => {
+          Keyboard.dismiss();
           onSave({ ...form, account, amount: form.amount.trim(), currency: form.currency.trim() }, editing);
           setForm(blank);
           setEditing(null);

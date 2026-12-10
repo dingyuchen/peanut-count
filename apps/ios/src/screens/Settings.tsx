@@ -1,5 +1,5 @@
 import { useState, type ReactElement, type ReactNode } from 'react';
-import { KeyboardAvoidingView, Pressable, ScrollView, Switch, Text, View } from 'react-native';
+import { Keyboard, KeyboardAvoidingView, Pressable, ScrollView, Switch, Text, View } from 'react-native';
 import type { Session } from '../auth';
 import { isAccount } from '../ledger/checks';
 import type { AccountHint, CategoryRule, GmailConfirmation, Settings } from '../remote';
@@ -178,7 +178,7 @@ export function SettingsScreen(props: {
               onRemove={() => props.onSenders(settings.allowed_senders.filter((value) => value !== domain))} />)}
             <Field placeholder="alerts.bank.example" value={sender} onChangeText={setSender} keyboardType="url" />
             <Button compact variant="secondary" label="Add sender" disabled={busy || !/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(sender.trim())}
-              onPress={() => { props.onSenders([...settings.allowed_senders, sender.trim().toLowerCase()]); setSender(''); }} />
+              onPress={() => { Keyboard.dismiss(); props.onSenders([...settings.allowed_senders, sender.trim().toLowerCase()]); setSender(''); }} />
           </Section>
 
           <Section title="Cards and accounts">
@@ -194,6 +194,7 @@ export function SettingsScreen(props: {
             <Field placeholder="Liabilities:Card" value={hint.account} onChangeText={(account) => setHint({ ...hint, account })} />
             <Button compact variant="secondary" label="Add card" disabled={busy || !hint.bank.trim() || !/^\d{4}$/.test(hint.card_last4) || !isAccount(hint.account.trim())}
               onPress={() => {
+                Keyboard.dismiss();
                 props.onHints([...settings.account_hints, { bank: hint.bank.trim(), card_last4: hint.card_last4, account: hint.account.trim() }]);
                 setHint({ bank: '', card_last4: '', account: '' });
               }} />
@@ -207,6 +208,7 @@ export function SettingsScreen(props: {
             <Field placeholder="Expenses:Transport" value={rule.account} onChangeText={(account) => setRule({ ...rule, account })} />
             <Button compact variant="secondary" label="Add rule" disabled={busy || !rule.match.trim() || !isAccount(rule.account.trim())}
               onPress={() => {
+                Keyboard.dismiss();
                 const priority = settings.category_rules.reduce((max, item) => Math.max(max, item.priority), 0) + 1;
                 props.onRules([...settings.category_rules, { id: `${Date.now()}`, priority, match: rule.match.trim(), account: rule.account.trim() }]);
                 setRule({ match: '', account: '' });
