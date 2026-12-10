@@ -4,7 +4,8 @@ import type { AccountHint, Applied, CategoryRule, EmailLookups, EmailParse, Gmai
 import { ledgerCore } from './core-wasm'
 import { attachedOriginal, emailInput, maxEmailBytes, parseMime, signedInput, type EmailDelivery, type EmailInput } from './email'
 import type { ReviewCorrection } from './inbox'
-import { schemaV1, schemaV2, schemaV3, schemaV4, schemaV5 } from './ledger-schema'
+import { authPolicyVersion } from './email-policy'
+import { schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6 } from './ledger-schema'
 import { errorCode, uuid } from './http'
 import { decryptRawEmail, encryptRawEmail, rawEmailKeys, rawEmailTtl } from './raw-email'
 import { readRawMessage } from './raw-message'
@@ -19,7 +20,7 @@ type Rejection = { op_id: string; code: RejectionCode; reason: string }
 export type ExportResult = { beancount: string } | { error: { code: string; message: string } }
 const backupDelay = 10 * 60_000
 export const dailySnapshots = 30
-export const schemaVersion = 5
+export const schemaVersion = 6
 // Authenticated mail per inbound token and hour: the first 200 distinct messages are parsed, the next 800 are held
 // for review with their raw copy, and any beyond the 1,000 ceiling are held without it. Mail is never bounced.
 export const intakeParsed = 200
@@ -55,6 +56,7 @@ export function migrate(storage: DurableObjectStorage) {
     if (version < 3) storage.sql.exec(schemaV3)
     if (version < 4) storage.sql.exec(schemaV4)
     if (version < 5) storage.sql.exec(schemaV5)
+    if (version < 6) storage.sql.exec(schemaV6)
     storage.kv.put('user_version', schemaVersion)
     if (pragma !== null && pragma !== schemaVersion) storage.sql.exec(`PRAGMA user_version = ${schemaVersion}`)
     return version
@@ -379,14 +381,14 @@ export class UserLedger extends DurableObject<Bindings> {
   // (`auth_outcome`), whether its Message-ID was signed, and whether the verified-forward path chose the attached
   // message. Reparse honours that decision and re-runs parsing and mapping with current settings only. It does not
   // re-verify DKIM (keys may have rotated and x= may have passed since) or re-read the allowlist and verified
-  // addresses, and it does not reapply the rate-limit hold: the user asked for this item to be parsed. A row
-  // without a policy version predates this record and stays in review.
+  // addresses, and it does not reapply the rate-limit hold: the user asked for this item to be parsed. A row admitted
+  // under another policy version than the current one stays in review: what it was checked for is not known.
   reparseEmail(fingerprint: string): Promise<ReparseResult> {
     return this.ctx.blockConcurrencyWhile(async () => {
       const row = this.sql.exec<{
         status: ReviewStatus; raw_r2_key: string | null; expires_at: string | null; attached_original: number
-        auth_version: number | null; auth_outcome: string | null; auth_message_id: number
-      }>(`SELECT status,raw_r2_key,expires_at,attached_original,auth_version,auth_outcome,auth_message_id
+        auth_version: number | null; auth_outcome: string | null; auth_message_id: number; auth_date: number
+      }>(`SELECT status,raw_r2_key,expires_at,attached_original,auth_version,auth_outcome,auth_message_id,auth_date
         FROM ingest_emails WHERE fingerprint=?`, fingerprint).toArray()[0]
       if (!row?.raw_r2_key || !row.expires_at || row.expires_at <= new Date().toISOString())
         return { error: 'not_found' }
@@ -405,11 +407,11 @@ export class UserLedger extends DurableObject<Bindings> {
         const mail = await parseMime(message.bytes)
         const original = row.attached_original ? await attachedOriginal(mail) : emailInput(mail)
         if (!original) return { error: 'raw_unreadable' }
-        email = signedInput(original, !!row.auth_message_id)
+        email = signedInput(original, { messageIdSigned: !!row.auth_message_id, dateSigned: !!row.auth_date })
       } catch {
         return { error: 'raw_unreadable' }
       }
-      const review = row.auth_version === null ? 'legacy_intake'
+      const review = row.auth_version !== authPolicyVersion ? 'legacy_intake'
         : row.auth_outcome !== 'bookable' ? row.auth_outcome ?? 'legacy_intake' : undefined
       const result = this.ctx.storage.transactionSync(() => this.reparseStored(fingerprint, email, review))
       if ('status' in result && result.status === 'parsed') await this.scheduleBackup()
@@ -475,11 +477,11 @@ export class UserLedger extends DurableObject<Bindings> {
         const path = expires === null ? null : `users/${owner}/emails/${fingerprint}.mime.enc`
         const expiresAt = expires === null ? null : new Date(expires).toISOString()
         this.sql.exec(`INSERT INTO ingest_emails(fingerprint,received_at,sender,subject,raw_r2_key,expires_at,
-            raw_fingerprint,attached_original,auth_version,auth_outcome,auth_message_id,
+            raw_fingerprint,attached_original,auth_version,auth_outcome,auth_message_id,auth_date,
             status,directive_id,snippet,gmail_code,gmail_link,review_reason,parsed_fields)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         fingerprint, new Date(received).toISOString(), email.from, email.subject.slice(0, 512), path, expiresAt,
-        rawFingerprint, Number(email.forwarded), auth.version, auth.outcome, Number(auth.messageIdSigned),
+        rawFingerprint, Number(email.forwarded), auth.version, auth.outcome, Number(auth.messageIdSigned), Number(auth.dateSigned),
         ...emailOutcomeValues(outcome))
         return { status, fingerprint, path, expires, expiresAt }
       })

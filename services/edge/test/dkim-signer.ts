@@ -37,7 +37,8 @@ export interface SignOptions {
   bodyLength?: number
 }
 
-const defaultHeaders = ['from', 'to', 'subject', 'date', 'message-id', 'mime-version', 'content-type', 'from', 'subject']
+const defaultHeaders = ['from', 'to', 'subject', 'date', 'message-id', 'mime-version', 'content-type', 'content-transfer-encoding',
+  'from', 'subject']
 
 function relaxedHeader(field: string) {
   const colon = field.indexOf(':')

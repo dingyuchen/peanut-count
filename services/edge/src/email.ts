@@ -1,17 +1,15 @@
-import PostalMime, { addressParser, type Email } from 'postal-mime'
+import { addressParser, type Email } from 'postal-mime'
 import { defaultKeyResolver } from './dkim'
 import type { Bindings } from './env'
 import { BoundedResolver, gmailConfirmationSender, senderDomain, senderPolicy, TemporaryFailure,
   type IntakeAuth, type Sender } from './email-policy'
 import { ledgerClient } from './ledger-client'
-import { fieldValue, readRawMessage, type RawMessage } from './raw-message'
+import { fieldValue, parseMime, readRawMessage, type RawMessage } from './raw-message'
 import { Registry } from './registry'
 
 export const maxEmailBytes = 512 * 1024
 
-export function parseMime(raw: ArrayBuffer | Uint8Array | string) {
-  return PostalMime.parse(raw, { forceRfc822Attachments: true, maxNestingDepth: 32, maxPartCount: 128, maxHeadersSize: 64 * 1024 })
-}
+export { parseMime }
 
 export function emailInput(mail: Email, forwarded = false) {
   return {
@@ -34,12 +32,17 @@ export type EmailInput = ReturnType<typeof emailInput>
 export type EmailDelivery = { email: EmailInput; raw: ArrayBuffer | null; rawFingerprint: string; token: string; auth: IntakeAuth }
 
 /**
- * The email the core sees. A wrapper's Message-ID that no qualifying signature covers is withheld, so the core
- * keys deduplication on From, Date, Subject and body instead. An attached original's Message-ID is part of the
- * signed body.
+ * The email the core sees. A wrapper's Message-ID or Date that the qualifying signature does not sign is withheld.
+ * Without a signed Message-ID the core keys deduplication on From, Date, Subject and body, and the policy then
+ * requires a signed Date. An attached original's fields are part of the signed body and are kept.
  */
-export function signedInput(email: EmailInput, messageIdSigned: boolean): EmailInput {
-  return email.forwarded || messageIdSigned ? email : { ...email, message_id: null, headers: [] }
+export function signedInput(email: EmailInput, signed: Pick<IntakeAuth, 'messageIdSigned' | 'dateSigned'>): EmailInput {
+  if (email.forwarded) return email
+  return {
+    ...email,
+    ...signed.messageIdSigned ? {} : { message_id: null, headers: [] },
+    ...signed.dateSigned ? {} : { date: null },
+  }
 }
 
 /**
@@ -140,7 +143,7 @@ export async function receiveEmail(message: ForwardableEmailMessage, env: Bindin
   const email = (trust.verified ? await attachedOriginal(mail) : null) ?? emailInput(mail)
   // The ledger debits the booking budget once per distinct message, and decides whether to keep the raw copy.
   await ledgerClient(env.LEDGER.getByName(user)).ingestEmail({
-    email: signedInput(email, auth.messageIdSigned), raw: env.RAW_EMAIL_KEY ? raw : null,
+    email: signedInput(email, auth), raw: env.RAW_EMAIL_KEY ? raw : null,
     rawFingerprint: await rawMimeFingerprint(raw), token, auth,
   })
 }

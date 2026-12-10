@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import { parseMime } from '../src/email'
-import { fieldValue, readRawMessage } from '../src/raw-message'
+import { fieldValue, maxHeaderBytes, readRawMessage } from '../src/raw-message'
 
 const message = `From: Example Bank <alerts@example-bank.test>
 To: customer@example.org
@@ -61,4 +61,25 @@ it('ends the header block at the first empty line only', () => {
   expect(readRawMessage(' folded\n' + message).ambiguity).toBe('continuation line before the first field')
   // A bare CR in the body belongs to the body and is kept as received.
   expect(readRawMessage('From: a@example.org\n\na\rb\n').body).toBe('a\rb\r\n')
+})
+
+it('refuses a header block over 64 KiB without splitting it into fields', async () => {
+  const header = (size: number) => {
+    const fields = 'From: a@example.org\n'
+    const filler = 'X-F: ' + 'x'.repeat(70) + '\n'
+    let text = fields
+    while (text.replace(/\n/g, '\r\n').length + filler.length + 1 <= size) text += filler
+    const length = text.replace(/\n/g, '\r\n').length - 2
+    return text + 'X-Last: ' + 'y'.repeat(size - length - 2 - 8) + '\n\nbody\n'
+  }
+  const fits = readRawMessage(header(maxHeaderBytes))
+  expect(fits.ambiguity).toBeUndefined()
+  expect(fits.body).toBe('body\r\n')
+  const over = readRawMessage(header(maxHeaderBytes + 1))
+  expect(over).toMatchObject({ ambiguity: 'header block over 64 KiB', fields: [], body: 'body\r\n' })
+  expect(over.byName.size).toBe(0)
+  // 130,000 one-line fields are refused at the same cap.
+  expect(readRawMessage('X: y\n'.repeat(130_000) + '\nbody').ambiguity).toBe('header block over 64 KiB')
+  // The cap counts line breaks, which PostalMime's own 64 KiB limit does not, so it is the stricter of the two.
+  expect((await parseMime(over.bytes)).headers.length).toBeGreaterThan(800)
 })

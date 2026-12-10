@@ -1,6 +1,14 @@
 // One reading of a received message, shared by DKIM verification and MIME parsing. DKIM hashes `bytes`,
 // PostalMime parses the same `bytes`, and a header block the two could split differently is refused, so a
 // signature can never cover one From, Subject or body while the parser reads another.
+import PostalMime from 'postal-mime'
+
+/** PostalMime's header limit. A longer header block is refused before it is split into fields. */
+export const maxHeaderBytes = 64 * 1024
+
+export function parseMime(raw: ArrayBuffer | Uint8Array | string) {
+  return PostalMime.parse(raw, { forceRfc822Attachments: true, maxNestingDepth: 32, maxPartCount: 128, maxHeadersSize: maxHeaderBytes })
+}
 
 export interface RawField {
   /** Lowercased field name. */
@@ -49,6 +57,8 @@ export function readRawMessage(raw: ArrayBuffer | Uint8Array | string | RawMessa
   const split = text.startsWith('\r\n') ? 0 : text.indexOf('\r\n\r\n')
   const header = split < 0 ? text : text.slice(0, split)
   const body = split < 0 ? '' : text.slice(split + (split ? 4 : 2))
+  if (header.length > maxHeaderBytes)
+    return { bytes: octets(text), fields: [], byName: new Map(), body, ambiguity: 'header block over 64 KiB' }
   const fields: RawField[] = []
   let ambiguity: string | undefined
   if (/\r(?!\n)|\0/.test(header)) ambiguity = 'bare CR or NUL in the header'

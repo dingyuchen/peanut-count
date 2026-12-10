@@ -1,7 +1,7 @@
 import { expect, it, vi } from 'vitest'
 import { CachingResolver, type KeyResolver } from '../src/dkim'
 import { parseMime, rawSender } from '../src/email'
-import { aligned, BoundedResolver, gmailConfirmationSender, maxConcurrentLookups, organizationalDomain,
+import { aligned, BoundedResolver, gmailConfirmationSender, mailboxKey, maxConcurrentLookups, organizationalDomain,
   parseAuthenticationResults, senderPolicy, TemporaryFailure, type IntakeAuth } from '../src/email-policy'
 import { readRawMessage } from '../src/raw-message'
 import { fakeResolver, rsaKey, signMessage, type SignOptions } from './dkim-signer'
@@ -32,7 +32,7 @@ Amount: SGD 12.50
 `
 const signed = (from: string, domain: string, selector = 'bank', text = mail(from), options: Partial<SignOptions> = {}) =>
   signMessage(text, { domain, selector, key, ...options })
-const bookable = { version: 2, outcome: 'bookable', messageIdSigned: true }
+const bookable = { version: 3, outcome: 'bookable', messageIdSigned: true, dateSigned: true }
 
 interface Trust { verified?: boolean; allowlisted?: boolean; addresses?: string[]; keys?: KeyResolver }
 /** The intake path: one raw reading, the sender read from its sole From field, then the policy. */
@@ -104,30 +104,102 @@ it('refuses a header block that readers could split differently, before any look
   expect(await decide('Content-Type: text/html\r\n' + good, { allowlisted: true })).toBeUndefined()
 })
 
-it('books only when one aligned signature covers From, Subject, Date and a present Content-Type', async () => {
+it('refuses an ambiguous reading in the policy itself, before any lookup', async () => {
+  const good = await signed(bank, 'example-bank.test')
+  for (const added of ['From : attacker@evil.test\r\n', 'not a header line\r\n', 'Subject: Example Bank refund alert\r\n',
+    'X-Padding: ' + 'x'.repeat(64 * 1024) + '\r\n']) {
+    const message = readRawMessage(added + good)
+    expect(message.ambiguity, added.slice(0, 20)).toBeDefined()
+    // A caller that skipped the ambiguity check still gets no admission.
+    const sender = { field: message.byName.get('from')?.[0] ?? 0, address: bank, domain: 'example-bank.test' }
+    const log = vi.fn()
+    const lookups = resolver.names.length
+    expect(await senderPolicy(message, sender, 'bounce@forwarder.test', { verified: false, allowlisted: true, addresses: [customer] },
+      { resolver, log })).toBeUndefined()
+    expect(resolver.names).toHaveLength(lookups)
+    expect(log).toHaveBeenCalledWith(expect.objectContaining({ verdict: 'reject', ambiguity: message.ambiguity }))
+  }
+})
+
+it('books only when one aligned signature signs the interpreted fields, present or absent', async () => {
   const sign = (headers: string[], text = mail(bank)) => signed(bank, 'example-bank.test', 'bank', text, { headers })
-  const all = ['from', 'to', 'subject', 'date', 'message-id', 'content-type']
-  const without = (name: string) => all.filter(field => field !== name)
+  const all = ['from', 'to', 'subject', 'date', 'message-id', 'content-type', 'content-transfer-encoding']
+  const without = (...names: string[]) => all.filter(field => !names.includes(field))
   const typed = mail(bank).replace('Message-ID:', 'Content-Type: text/plain; charset=UTF-8\nMessage-ID:')
   const decided = async (raw: Promise<string> | string) => (await decide(await raw, { allowlisted: true }) as IntakeAuth).outcome
   expect(await decided(sign(all, typed))).toBe('bookable')
-  for (const name of ['subject', 'date', 'content-type']) expect(await decided(sign(without(name), typed)), name).toBe('dkim_coverage')
-  // An absent Content-Type needs no signature. An absent Subject must be listed, so adding one breaks the signature.
-  expect(await decided(sign(without('content-type')))).toBe('bookable')
+  for (const name of ['subject', 'content-type', 'content-transfer-encoding'])
+    expect(await decided(sign(without(name), typed)), name).toBe('dkim_coverage')
+  // An absent interpreted field must be signed too (its name listed in h=): an unsigned one may have been deleted,
+  // and adding one breaks the signature.
+  expect(await decided(sign(without('content-type')))).toBe('dkim_coverage')
+  expect(await decided(sign(all))).toBe('bookable')
   const untitled = mail(bank).replace('Subject: Example Bank card alert\n', '')
   expect(await decided(sign(all, untitled))).toBe('bookable')
   expect(await decided(sign(without('subject'), untitled))).toBe('dkim_coverage')
   expect(await decide('Subject: Example Bank refund alert\r\n' + await sign(all, untitled), { allowlisted: true })).toBeUndefined()
-  // A Message-ID outside the signature still admits the mail, but must not key deduplication.
+  // A Message-ID outside the signature still admits the mail, but must not key deduplication, so Date must be signed.
   expect(await decide(await sign(without('message-id')), { allowlisted: true })).toEqual({ ...bookable, messageIdSigned: false })
   const log = vi.fn()
-  await decide(await sign(without('date')), { allowlisted: true }, log)
+  await decide(await sign(without('message-id', 'date')), { allowlisted: true }, log)
   expect(log).toHaveBeenCalledWith(expect.objectContaining({ verdict: 'accept', outcome: 'dkim_coverage', unsigned: ['date'] }))
+  const anonymous = mail(bank).replace('Message-ID: <alert-1@example-bank.test>\n', '')
+  expect(await decided(sign(without('date'), anonymous))).toBe('dkim_coverage')
+  expect(await decide(await sign(all, anonymous), { allowlisted: true })).toEqual({ ...bookable, messageIdSigned: false })
+  // With a signed Message-ID, an unsigned Date is allowed and withheld from the core.
+  expect(await decide(await sign(without('date')), { allowlisted: true })).toEqual({ ...bookable, dateSigned: false })
+})
+
+it('holds single-part mail whose Content-Transfer-Encoding or Content-Type is unsigned, present or absent', async () => {
+  const qp = mail(bank).replace('Message-ID:', 'Content-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: quoted-printable\nMessage-ID:')
+    .replace('Amount:', 'Merchant: Caf=C3=A9 Mart\nAmount:')
+  const outcome = async (raw: string) => (await decide(raw, { allowlisted: true }) as IntakeAuth).outcome
+  const base = ['from', 'to', 'subject', 'date', 'message-id', 'content-type']
+  const genuine = await signed(bank, 'example-bank.test', 'bank', qp, { headers: base })
+  // An unsigned CTE, kept, changed or deleted, decides how the signed body bytes decode.
+  expect(await outcome(genuine)).toBe('dkim_coverage')
+  expect(await outcome(genuine.replace('quoted-printable', '8bit'))).toBe('dkim_coverage')
+  expect(await outcome(genuine.replace('Content-Transfer-Encoding: quoted-printable\r\n', ''))).toBe('dkim_coverage')
+  // Deleting an unsigned Content-Type must not make mail bookable either (new finding 2).
+  const untyped = await signed(bank, 'example-bank.test', 'bank', qp,
+    { headers: ['from', 'to', 'subject', 'date', 'message-id', 'content-transfer-encoding'] })
+  expect(await outcome(untyped)).toBe('dkim_coverage')
+  expect(await outcome(untyped.replace('Content-Type: text/plain; charset=UTF-8\r\n', ''))).toBe('dkim_coverage')
+  // A signed instance, or a signed absence (the name listed in h=), books.
+  const all = [...base, 'content-transfer-encoding']
+  expect(await outcome(await signed(bank, 'example-bank.test', 'bank', qp, { headers: all }))).toBe('bookable')
+  expect(await outcome(await signed(bank, 'example-bank.test', 'bank', mail(bank), { headers: all }))).toBe('bookable')
+  // A multipart top level ignores its own CTE; each part's CTE is inside the signed body.
+  const multipart = mail(bank).replace('Message-ID:', 'Content-Type: multipart/alternative; boundary="b"\nMessage-ID:')
+    .replace('Kind: purchase', '--b\nContent-Type: text/plain\nContent-Transfer-Encoding: quoted-printable\n\nKind: purchase') + '--b--\n'
+  expect(await outcome(await signed(bank, 'example-bank.test', 'bank', multipart, { headers: base }))).toBe('bookable')
+})
+
+it('exempts a top-level CTE only for a signed multipart that PostalMime parses as one', async () => {
+  const outcome = async (raw: string) => (await decide(raw, { allowlisted: true }) as IntakeAuth).outcome
+  const base = ['from', 'to', 'subject', 'date', 'message-id', 'content-type']
+  const multipart = (contentType: string) => signed(bank, 'example-bank.test', 'bank', mail(bank)
+    .replace('Message-ID:', `Content-Type: ${contentType}\nContent-Transfer-Encoding: base64\nMessage-ID:`)
+    .replace('Kind: purchase', '--b\nContent-Type: text/plain\n\nKind: purchase') + '--b--\n', { headers: base })
+  expect(await outcome(await multipart('multipart/mixed; boundary=b'))).toBe('bookable')
+  expect(await outcome(await multipart('Multipart/Related; type="text/plain"; boundary="b"'))).toBe('bookable')
+  // Without a usable boundary PostalMime reads the body as text/plain, which the CTE then decodes.
+  expect(await outcome(await multipart('multipart/mixed'))).toBe('dkim_coverage')
+  expect(await outcome(await multipart('multipart/mixed; boundary=""'))).toBe('dkim_coverage')
+  expect(await outcome(await multipart('multipart/mixed; boundary="b\xc3\xa9"'))).toBe('dkim_coverage')
+  expect(await outcome(await multipart('text/plain; boundary=b'))).toBe('dkim_coverage')
+  // The multipart Content-Type itself must be signed.
+  const unsigned = await signed(bank, 'example-bank.test', 'bank', mail(bank)
+    .replace('Message-ID:', 'Content-Type: multipart/mixed; boundary=b\nMessage-ID:')
+    .replace('Kind: purchase', '--b\nContent-Type: text/plain\n\nKind: purchase') + '--b--\n',
+  { headers: ['from', 'to', 'subject', 'date', 'message-id'] })
+  expect(await outcome(unsigned)).toBe('dkim_coverage')
 })
 
 it('takes coverage from a single signature', async () => {
   // A full signature without Message-ID and a partial one with it: the Message-ID does not key deduplication.
-  const full = await signed(bank, 'example-bank.test', 'bank', mail(bank), { headers: ['from', 'to', 'subject', 'date'] })
+  const full = await signed(bank, 'example-bank.test', 'bank', mail(bank),
+    { headers: ['from', 'to', 'subject', 'date', 'content-type', 'content-transfer-encoding'] })
   const both = await signed(bank, 'mail.example-bank.test', 'mail', full, { headers: ['from', 'message-id'] })
   expect(await decide(both, { allowlisted: true })).toEqual({ ...bookable, messageIdSigned: false })
   const complete = await signed(bank, 'mail.example-bank.test', 'mail', full)
@@ -143,12 +215,23 @@ it('books a bank alert only when a signed To or Cc names one of the user\'s veri
   expect(await outcome(await signed(bank, 'example-bank.test', 'bank', mail(bank, 'Card holders: x@example.org, customer@example.org;'))))
     .toBe('bookable')
   const copied = mail(bank, 'someone@example.org').replace('Subject:', `Cc: ${customer}\nSubject:`)
+  const signedFields = ['subject', 'date', 'message-id', 'content-type', 'content-transfer-encoding']
   expect(await outcome(await signed(bank, 'example-bank.test', 'bank', copied, {
-    headers: ['from', 'to', 'cc', 'subject', 'date', 'message-id'] }))).toBe('bookable')
+    headers: ['from', 'to', 'cc', ...signedFields] }))).toBe('bookable')
   // The recipient must be signed, and a blind copy names nobody.
   expect(await outcome(await signed(bank, 'example-bank.test', 'bank', mail(bank), {
-    headers: ['from', 'subject', 'date', 'message-id'] }))).toBe('unverified_recipient')
+    headers: ['from', ...signedFields] }))).toBe('unverified_recipient')
   expect(await outcome(await signed(bank, 'example-bank.test', 'bank', mail(bank).replace(`To: ${customer}\n`, '')))).toBe('unverified_recipient')
+  // A Gmail address matches whatever Gmail delivers to the same mailbox: dots, a +tag, googlemail.com. Other
+  // domains match exactly, since a +tag or a dot may be a different mailbox there.
+  const gmailUser = ['john.smith@gmail.com']
+  expect(await outcome(await signed(bank, 'example-bank.test', 'bank', mail(bank, 'J.ohn.Smith+alerts@googlemail.com')), gmailUser))
+    .toBe('bookable')
+  expect(await outcome(await signed(bank, 'example-bank.test', 'bank', mail(bank, 'johnsmith@gmail.com')), gmailUser)).toBe('bookable')
+  expect(await outcome(await signed(bank, 'example-bank.test', 'bank', mail(bank, 'john.smith.x@gmail.com')), gmailUser))
+    .toBe('unverified_recipient')
+  expect(await outcome(await signed(bank, 'example-bank.test', 'bank', mail(bank, 'customer+bank@example.org'))))
+    .toBe('unverified_recipient')
   // A manual forward and a Gmail confirmation are not bound to a recipient.
   expect(await decide(await signed(me, 'gmail.com', 'bank', mail(me, 'tx+0@ingest.example.com')), { verified: true, addresses: [me] }))
     .toEqual(bookable)
@@ -223,6 +306,14 @@ it.each([
   ['mail.alice.github.io', 'alice.github.io'], ['github.io', 'github.io'], ['github.com', 'github.com'],
 ])('organizational domain of %s is %s', (domain, organization) => {
   expect(organizationalDomain(domain)).toBe(organization)
+})
+
+it.each([
+  ['John.Smith+Bank@Gmail.com', 'johnsmith@gmail.com'], ['j.s@googlemail.com', 'js@gmail.com'],
+  ['+tag@gmail.com', '+tag@gmail.com'], ['first.last+x@example.org', 'first.last+x@example.org'],
+  ['A@Example.ORG', 'a@example.org'], ['no-at-sign', 'no-at-sign'],
+])('matches the mailbox %s as %s', (address, key) => {
+  expect(mailboxKey(address)).toBe(key)
 })
 
 it('aligns only within one organizational domain', () => {

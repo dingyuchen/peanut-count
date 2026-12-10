@@ -104,7 +104,8 @@ describe('signature verification', () => {
 
   it('never selects the signature being verified as a signed DKIM-Signature instance (RFC 6376 §3.5)', async () => {
     const first = await sign(message)
-    const defaults = ['from', 'to', 'subject', 'date', 'message-id', 'mime-version', 'content-type', 'from', 'subject']
+    const defaults = ['from', 'to', 'subject', 'date', 'message-id', 'mime-version', 'content-type', 'content-transfer-encoding',
+      'from', 'subject']
     // The second signer covers the first signature and over-signs DKIM-Signature against later additions.
     const second = await sign(first, { headers: [...defaults, 'dkim-signature', 'dkim-signature'] })
     expect(await verify(second)).toEqual([passed, passed])
@@ -204,7 +205,7 @@ describe('signature verification', () => {
     expect(await edit('v=1', 'v=2')).toEqual([result('permerror', 'unsupported version')])
     expect(await edit('v=1;', 'v=1; v=1;')).toEqual([result('permerror', 'malformed tag list', '', '')])
     expect(await edit('c=relaxed/relaxed', 'c=relaxed/fancy')).toEqual([result('permerror', 'unsupported canonicalization')])
-    expect(await edit('h=from:to:subject:date:message-id:mime-version:content-type:from:subject', 'h=to:subject'))
+    expect(await edit('h=from:to:subject:date:message-id:mime-version:content-type:content-transfer-encoding:from:subject', 'h=to:subject'))
       .toEqual([result('permerror', 'h= does not sign From')])
     expect(await edit('h=from:', 'q=dns/other; h=from:')).toEqual([result('permerror', 'unsupported q= query method')])
     expect(await edit('h=from:', 'i=alerts@evil.test; h=from:')).toEqual([result('permerror', 'i= is not within d=')])
@@ -236,9 +237,13 @@ describe('signature verification', () => {
   })
 
   it('stays fast on adversarial whitespace', async () => {
+    // The header stays under the 64 KiB header cap; the body has no cap below the 512 KiB message limit.
     const spaces = ' \t'.repeat(100_000)
-    const hostile = message.replace('Subject: Card alert', `Subject: Card${spaces}alert`) + `x${spaces}y${spaces}\n${spaces}`
+    const hostile = message.replace('Subject: Card alert', `Subject: Card${spaces.slice(0, 60_000)}alert`) +
+      `x${spaces}y${spaces}\n${spaces}`
     expect(await verify(await sign(hostile))).toEqual([passed])
+    // Over the cap, the header block is not read at all, so no signature is found.
+    expect(await verify(await sign(message.replace('Subject: Card alert', `Subject: Card${spaces}alert`)))).toEqual([])
   })
 })
 

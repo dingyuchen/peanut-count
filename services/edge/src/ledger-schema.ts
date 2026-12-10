@@ -63,3 +63,9 @@ ALTER TABLE ingest_emails ADD COLUMN auth_version INTEGER;
 ALTER TABLE ingest_emails ADD COLUMN auth_outcome TEXT;
 ALTER TABLE ingest_emails ADD COLUMN auth_message_id INTEGER NOT NULL DEFAULT 0;
 `;
+
+// Policy v3 (email-policy.ts) may admit mail whose Date is unsigned when a signed Message-ID keys deduplication.
+// Such a Date is withheld from the core, at intake and on reparse.
+export const schemaV6 = `
+ALTER TABLE ingest_emails ADD COLUMN auth_date INTEGER NOT NULL DEFAULT 0;
+`;
