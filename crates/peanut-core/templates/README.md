@@ -43,3 +43,33 @@ values while preserving their format. Pair every `.eml` with a `.expected.json`.
    mapping `lookups` and the complete `result` of `email.parse`.
 
 Run `npx turbo run test --filter=peanut-count-edge` from the worktree root.
+
+## WASM API
+
+Both functions use the existing JSON ABI. Pass decoded MIME fields in
+`email`. The core chooses the body representation and unwraps inline forwards.
+
+| Function | Input | Result |
+| --- | --- | --- |
+| `email.fingerprint` | `email` | `{fingerprint}` |
+| `email.parse` | `{email, lookups?}` | `{status, fingerprint, snippet, op_body?, gmail_confirmation?}` |
+
+`email` carries `from`, `to` (an address array), `subject`, `date`,
+`message_id`, `text`, `html`, and `headers` (an array of `{key, value}`).
+Absent message IDs, dates and bodies can be omitted or passed as `null`.
+The fingerprint uses the original Message-ID and canonical body. For an inline
+forward whose original Message-ID is missing, it uses the original sender,
+date and subject with the body.
+
+`lookups` accepts `account_hints`, `category_rules`, `merchant_aliases` and
+`payee_history`, all arrays. Account hints map `{bank, card_last4}` to
+`account`. An empty `card_last4` defines a bank-wide fallback. Category rules
+have `{id, priority, match, account}`. Merchant aliases have
+`{pattern, payee, account}`, where `account` can be `null`. Supply payee
+history as newest-first `{payee, source_account, account}` rows.
+
+A `parsed` result supplies a format-2 draft `op_body` for `ledger.apply`.
+A `needs_review` result supplies a snippet for the inbox. A
+`gmail_confirmation` result supplies `gmail_confirmation: {code, link}`.
+Sender authentication belongs at the delivery boundary before calling this API.
+[Ledger op contract](../OPS.md)
