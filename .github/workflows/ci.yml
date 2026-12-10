@@ -35,13 +35,13 @@ jobs:
       - run: npm ci
 
       - name: Build release binary
-        run: npx turbo run build -- --release
+        run: npx turbo run build --filter=peanut-count -- --release
 
       - name: Run Rust workspace tests
         run: cargo test --workspace --locked
 
-      - name: Run other workspace tests
-        run: npx turbo run test --filter='!peanut-count-rust' --filter='!peanut-count'
+      - name: Build WASM and run other workspace tests
+        run: npx turbo run test --filter='!peanut-count-rust' --filter='!peanut-count' --filter='!peanut-core' --filter='!peanut-core-wasm'
 
-      - name: Typecheck mobile
+      - name: Typecheck TypeScript workspaces
         run: npx turbo run typecheck

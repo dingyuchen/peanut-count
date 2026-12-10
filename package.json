@@ -2,7 +2,8 @@
   "name": "peanut-count",
   "private": true,
   "workspaces": [
-    "apps/*"
+    "apps/*",
+    "crates/peanut-core-wasm"
   ],
   "devEngines": {
     "packageManager": {
