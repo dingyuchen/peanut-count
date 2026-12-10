@@ -22,6 +22,8 @@ export function wrapCore(core: { call<T>(fn: string, input: unknown): T }, onFau
     check: ops => call('ledger.check', { ops }),
     export: ops => call('ledger.export', { ops }),
     stateSummary: ops => call('ledger.state_summary', { ops }),
+    fingerprint: email => call('email.fingerprint', email),
+    parseEmail: (email, lookups) => call('email.parse', { email, lookups }),
   }
 }
 

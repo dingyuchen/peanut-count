@@ -11,7 +11,9 @@
   },
   "dependencies": {
     "@peanut/core-wasm": "0.1.0",
-    "@simplewebauthn/server": "14.2.0"
+    "@simplewebauthn/server": "14.2.0",
+    "postal-mime": "4.2.1",
+    "tldts": "7.6.6"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "1.11.1",
