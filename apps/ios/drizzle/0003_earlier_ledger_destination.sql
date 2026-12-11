@@ -1,0 +1,1 @@
+ALTER TABLE `legacy_scopes` ADD `destination` text;

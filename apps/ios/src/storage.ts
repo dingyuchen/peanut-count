@@ -1,13 +1,21 @@
-import { DrizzleQueryError, and, asc, count, desc, eq, inArray, sql } from 'drizzle-orm';
+import { DrizzleQueryError, and, asc, desc, eq, inArray, ne, sql } from 'drizzle-orm';
 import * as Crypto from 'expo-crypto';
 import * as SecureStore from 'expo-secure-store';
 import * as SQLite from 'expo-sqlite';
 import migrations from '../drizzle/migrations';
-import { LedgerClient } from './db/client';
-import { CONFLICT, PENDING, SENT, cursors, preferences, statements as statementTable, type Statement } from './db/schema';
+import { LedgerClient, type LedgerDb } from './db/client';
+import type { Runner } from './db/oplog';
+import { StaleSessionError } from './net';
+import {
+  CONFLICT, PENDING, SENT, legacyImports, legacyScopes, preferences, statements as statementTable, type LegacyChoice, type LegacyOutcome, type Statement,
+} from './db/schema';
+import { formatDecimal, negate, parseDecimal } from './decimal';
+import { createOp, posting, transaction, voidOp, type Op } from './ops';
+import type { LedgerState } from './ledger/state';
+import { today } from './present';
+import type { SyncEngine } from './sync/engine';
 
 export type { Statement, StatementRow } from './db/schema';
-export type LedgerMode = 'local' | 'synced';
 
 // The ledger is always stored with SQLCipher (see the expo-sqlite plugin in app.json).
 // A random 256-bit key lives in the iOS Keychain; the file on disk is never plaintext.
@@ -23,6 +31,17 @@ export class LockedLedgerError extends Error {}
 
 let database: Promise<LedgerClient> | undefined;
 let erasing: Promise<void> | undefined;
+// Bumped by every erase. Work bound to an older ledger (see ledgerRunner) never touches
+// the new one.
+let ledgerGeneration = 0;
+
+// The ledger this work was bound to has been erased since.
+export class StaleLedgerError extends StaleSessionError {
+  constructor() {
+    super();
+    this.message = 'The ledger on this iPhone was erased, so this change was not saved.';
+  }
+}
 
 // expo-sqlite reports a missing file and a failed deletion with the same error code,
 // so only the message tells them apart.
@@ -143,6 +162,7 @@ function open(): Promise<LedgerClient> {
 // Erase a ledger that can no longer be decrypted (for example, after its Keychain
 // entry was lost) and start over with a new key. Overlapping calls share one erase.
 export function eraseLocalLedger(): Promise<void> {
+  ledgerGeneration += 1;
   erasing ??= (async () => {
     const previous = database;
     database = undefined;
@@ -164,7 +184,6 @@ function encode({ id, source, currency, rows }: Statement): Statement {
   };
 }
 
-const sameStatement = (a: Statement, b: Statement): boolean => JSON.stringify(encode(a)) === JSON.stringify(encode(b));
 const inScope = (scope: string) => eq(statementTable.scope, scope);
 // Statements have no timestamp column; rowid order is import order.
 const rowid = sql`rowid`;
@@ -176,7 +195,26 @@ function driverError(error: unknown): unknown {
   return error instanceof DrizzleQueryError && error.cause instanceof Error ? error.cause : error;
 }
 
-async function withLedger<T>(work: (ledger: LedgerClient) => Promise<T>): Promise<T> {
+// Closes the ledger; the next use opens it again, as after a relaunch.
+export async function closeLedger(): Promise<void> {
+  const previous = database;
+  database = undefined;
+  const ledger = await previous?.catch(() => null);
+  await ledger?.close();
+}
+
+// A Runner bound to the ledger as it is now: after an erase it refuses all work, so a
+// late sync answer or edit for the erased ledger is never written to the new one.
+export function ledgerRunner(): Runner {
+  const generation = ledgerGeneration;
+  return (work) => {
+    if (generation !== ledgerGeneration) return Promise.reject(new StaleLedgerError());
+    return withLedger(work);
+  };
+}
+
+// Runs work on the open ledger. This is the Runner the op log and queries use.
+export async function withLedger<T>(work: (ledger: LedgerClient) => Promise<T>): Promise<T> {
   const ledger = await open();
   try {
     return await work(ledger);
@@ -184,6 +222,15 @@ async function withLedger<T>(work: (ledger: LedgerClient) => Promise<T>): Promis
     throw driverError(error);
   }
 }
+
+// Since the op log, imported statements are kept in one scope. Each row becomes a
+// transaction through the outbox; the statement record (the marker) only remembers the
+// PDF, so the same file is never imported twice. The marker is written in the same
+// transaction as the ops, so a PDF is either fully imported or not at all.
+export const IMPORT_SCOPE = 'ledger';
+// The ledger kept on the device without an account, before the op log.
+export const DEVICE_SCOPE = 'device';
+const ARCHIVED = sql`${statementTable.scope} LIKE 'archive:%'`;
 
 export function statements(scope: string): Promise<Statement[]> {
   return withLedger(async ({ db }) => {
@@ -193,121 +240,327 @@ export function statements(scope: string): Promise<Statement[]> {
   });
 }
 
-export function addStatement(scope: string, statement: Statement, sync: boolean): Promise<void> {
+export function isImported(id: string): Promise<boolean> {
+  return withLedger(async ({ db }) => {
+    const found = await db.select({ id: statementTable.id }).from(statementTable)
+      .where(and(eq(statementTable.id, id), inScope(IMPORT_SCOPE))).get();
+    return found !== undefined;
+  });
+}
+
+export function addStatement(scope: string, statement: Statement): Promise<void> {
   return withLedger(async ({ db }) => {
     const inserted = await db.insert(statementTable)
-      .values({ scope, id: statement.id, body: encode(statement), pending: sync ? PENDING : SENT })
+      .values({ scope, id: statement.id, body: encode(statement), pending: SENT })
       .onConflictDoNothing().returning({ id: statementTable.id }).all();
     if (inserted.length === 0) {
-      throw new Error('This PDF is already in this ledger.');
+      throw new AlreadyImportedError();
     }
   });
 }
 
-export function pendingStatements(scope: string): Promise<Statement[]> {
-  return withLedger(async ({ db }) => {
-    const found = await db.select({ body: statementTable.body }).from(statementTable)
-      .where(and(inScope(scope), eq(statementTable.pending, PENDING))).orderBy(asc(rowid)).all();
-    return found.map(({ body }) => body);
-  });
+export class AlreadyImportedError extends Error {
+  constructor() {
+    super('This PDF is already in this ledger.');
+  }
 }
 
-export function markSent(scope: string, id: string): Promise<void> {
-  return withLedger(async ({ db }) => {
-    await db.update(statementTable).set({ pending: SENT })
-      .where(and(inScope(scope), eq(statementTable.id, id))).run();
-  });
+// Writes the ledger's marker for a PDF inside an op transaction. Throws when the PDF is
+// already there, which rolls the ops back with it.
+async function claim(tx: LedgerDb, statement: Statement): Promise<void> {
+  const inserted = await tx.insert(statementTable)
+    .values({ scope: IMPORT_SCOPE, id: statement.id, body: encode(statement), pending: SENT })
+    .onConflictDoNothing().returning({ id: statementTable.id }).all();
+  if (inserted.length === 0) throw new AlreadyImportedError();
 }
 
-export function getCursor(scope: string): Promise<number> {
-  return withLedger(async ({ db }) => {
-    const row = await db.select({ after: cursors.after }).from(cursors).where(eq(cursors.scope, scope)).get();
-    return row?.after ?? 0;
-  });
+// The transactions a statement adds: each row moves its amount between the statement
+// account and the row's counter-account.
+export function statementOps(statement: Statement): Op[] {
+  return statement.rows.map((row) => createOp(transaction({
+    date: row.date, narration: row.description,
+    meta: { source: 'statement', statement: statement.id },
+    postings: [
+      posting(statement.source, row.amount, statement.currency),
+      posting(row.account, formatDecimal(negate(parseDecimal(row.amount))), statement.currency),
+    ],
+  })));
 }
 
-// Statements are looked up and written a chunk at a time. Each statement row binds
-// four values, so a chunk stays far below SQLite's bound-parameter limit.
-const PAGE_CHUNK = 100;
+// Imports a reviewed statement: its transactions go through the outbox like manual
+// entries, and are checked the same way first.
+export async function importStatement(engine: SyncEngine, statement: Statement): Promise<void> {
+  if (await isImported(statement.id)) throw new AlreadyImportedError();
+  await engine.submit(() => statementOps(statement), { within: (tx) => claim(tx, statement) });
+}
 
-export function applyPage(scope: string, items: Statement[], after: number): Promise<number> {
-  return withLedger(async (ledger) => {
-    return ledger.transaction(async (tx) => {
-      let conflicts = 0;
-      for (let start = 0; start < items.length; start += PAGE_CHUNK) {
-        const chunk = items.slice(start, start + PAGE_CHUNK);
-        const found = await tx.select({ id: statementTable.id, body: statementTable.body }).from(statementTable)
-          .where(and(inScope(scope), inArray(statementTable.id, chunk.map(({ id }) => id)))).all();
-        const local = new Map(found.map(({ id, body }) => [id, body]));
-        // Decide each row in page order, as one-at-a-time processing would: a new ID is
-        // inserted on first sight, and a repeated ID ends with its last outcome.
-        const added: Statement[] = [];
-        const outcome = new Map<string, typeof SENT | typeof CONFLICT>();
-        for (const statement of chunk) {
-          const existing = local.get(statement.id);
-          if (existing && !sameStatement(existing, statement)) {
-            // The server already accepted this PDF on another device. Preserve both versions.
-            outcome.set(statement.id, CONFLICT);
-            conflicts++;
-          } else {
-            outcome.set(statement.id, SENT);
-            if (!existing) {
-              local.set(statement.id, statement);
-              added.push(statement);
-            }
-          }
+// --- Earlier ledgers ------------------------------------------------------------------
+//
+// Before the op log, statements lived in scopes: `device` for the ledger kept without an
+// account, and one scope per account of the old sync server. They are left exactly as
+// they were (rows, upload state, conflicts). The user links the ones that belong to the
+// account they sign in to; only linked scopes become ops. Each statement is converted in
+// one transaction with its ops, the ledger's marker and its outcome row, so an app that
+// is killed part way resumes without duplicating anything.
+
+// Profile of the old sync server's last signed-in account, to name its scope.
+const OLD_PROFILE_ITEM = 'peanut.account';
+
+export interface EarlierStatement {
+  id: string;
+  source: string;
+  currency: string;
+  rows: number;
+  first: string | null;
+  last: string | null;
+  // Upload state on the old sync server.
+  state: 'sent' | 'not uploaded' | 'differs from the server';
+  outcome: LegacyOutcome | null;
+  reason: string | null;
+}
+
+export interface EarlierLedger {
+  scope: string;
+  label: string;
+  choice: LegacyChoice | null;
+  statements: EarlierStatement[];
+}
+
+const sameBody = (a: Statement, b: Statement) => JSON.stringify(encode(a)) === JSON.stringify(encode(b));
+const legacyRows = and(sql`${statementTable.scope} NOT LIKE 'archive:%'`, ne(statementTable.scope, IMPORT_SCOPE));
+
+async function oldProfile(): Promise<{ scope: string; server: string; username: string } | null> {
+  try {
+    const stored = await SecureStore.getItemAsync(OLD_PROFILE_ITEM);
+    return stored ? JSON.parse(stored) as { scope: string; server: string; username: string } : null;
+  } catch {
+    return null;
+  }
+}
+
+// Every earlier ledger on this device with its statements and what became of each.
+export async function earlierLedgers(): Promise<EarlierLedger[]> {
+  const profile = await oldProfile();
+  const [rows, choices, outcomes] = await withLedger(async ({ db }) => Promise.all([
+    db.select({ scope: statementTable.scope, body: statementTable.body, pending: statementTable.pending })
+      .from(statementTable).where(legacyRows).orderBy(asc(rowid)).all(),
+    db.select().from(legacyScopes).all(),
+    db.select().from(legacyImports).all(),
+  ]));
+  const choiceOf = new Map(choices.map(({ scope, choice }) => [scope, choice]));
+  const outcomeOf = new Map(outcomes.map((row) => [`${row.scope}\u0000${row.id}`, row]));
+  const ledgers = new Map<string, EarlierLedger>();
+  for (const { scope, body, pending } of rows) {
+    let ledger = ledgers.get(scope);
+    if (!ledger) {
+      let host = '';
+      try { host = profile ? new URL(profile.server).host : ''; } catch { host = ''; }
+      const label = scope === DEVICE_SCOPE ? 'Kept on this iPhone'
+        : profile?.scope === scope ? `${profile.username} on ${host || 'the old sync server'}` : 'An account on the old sync server';
+      ledger = { scope, label, choice: choiceOf.get(scope) ?? null, statements: [] };
+      ledgers.set(scope, ledger);
+    }
+    const dates = body.rows.map((row) => row.date).sort();
+    const outcome = outcomeOf.get(`${scope}\u0000${body.id}`);
+    ledger.statements.push({
+      id: body.id, source: body.source, currency: body.currency, rows: body.rows.length,
+      first: dates[0] ?? null, last: dates.at(-1) ?? null,
+      state: pending === CONFLICT ? 'differs from the server' : pending === PENDING ? 'not uploaded' : 'sent',
+      outcome: outcome?.outcome ?? null, reason: outcome?.reason ?? null,
+    });
+  }
+  return [...ledgers.values()];
+}
+
+// Earlier ledgers the user has not linked or kept yet.
+export async function undecidedLedgers(): Promise<EarlierLedger[]> {
+  return (await earlierLedgers()).filter((ledger) => ledger.choice === null);
+}
+
+// The account this device's ledger syncs with (an app setting holding its user id). Its
+// ops never go to another account.
+export const BOUND_USER = 'sync.user';
+
+export class BoundElsewhereError extends Error {
+  constructor() {
+    super('This iPhone’s ledger belongs to another account.');
+    this.name = 'BoundElsewhereError';
+  }
+}
+
+const boundUser = (db: LedgerDb) => db.select({ value: preferences.value }).from(preferences).where(eq(preferences.key, BOUND_USER));
+
+// Records which earlier ledgers to link to this ledger and which to keep as they are.
+// Signed in, the choices are for `destination` (a user id): they are written with it, in
+// the same transaction that binds this ledger to that account, before anything is
+// converted. So an interrupted conversion resumes for that account only, and another
+// account that signs in later finds the ledger bound to the first, not the scopes decided.
+// Signed out (null), they stay on this iPhone until the first sign-in binds the ledger.
+export function chooseEarlierLedgers(choices: ReadonlyMap<string, LegacyChoice>, destination: string | null = null): Promise<void> {
+  return withLedger((ledger) => ledger.transaction(async (tx) => {
+    if (destination !== null) {
+      const bound = (await boundUser(tx).get())?.value;
+      if (bound !== undefined && bound !== destination) throw new BoundElsewhereError();
+      await tx.insert(preferences).values({ key: BOUND_USER, value: destination })
+        .onConflictDoUpdate({ target: preferences.key, set: { value: destination } }).run();
+    }
+    for (const [scope, choice] of choices) {
+      await tx.insert(legacyScopes).values({ scope, choice, destination })
+        .onConflictDoUpdate({ target: legacyScopes.scope, set: { choice, destination } }).run();
+    }
+  }));
+}
+
+export interface LinkReport {
+  imported: number;
+  failed: number;
+  divergent: number;
+}
+
+// Converts every statement of the linked scopes that has no outcome yet: those linked
+// signed out, and those linked for the account this ledger is bound to. Safe to call
+// again at any time: the outcome rows say what is done. Statements whose rows fail the
+// checks are recorded as failed (see retryEarlier); copies of one PDF with different rows
+// wait in review (see keepCopy).
+export async function linkEarlier(engine: SyncEngine): Promise<LinkReport> {
+  const report: LinkReport = { imported: 0, failed: 0, divergent: 0 };
+  const { copies, decided } = await withLedger(async ({ db }) => {
+    const linked = db.select({ scope: legacyScopes.scope }).from(legacyScopes).where(and(eq(legacyScopes.choice, 'linked'),
+      sql`(${legacyScopes.destination} IS NULL OR ${legacyScopes.destination} = (${boundUser(db)}))`));
+    const [copies, decided] = await Promise.all([
+      db.select({ scope: statementTable.scope, body: statementTable.body, pending: statementTable.pending }).from(statementTable)
+        .where(inArray(statementTable.scope, linked)).orderBy(asc(rowid)).all(),
+      db.select({ scope: legacyImports.scope, id: legacyImports.id, outcome: legacyImports.outcome }).from(legacyImports).all(),
+    ]);
+    return { copies, decided };
+  });
+  const done = new Set(decided.map(({ scope, id }) => `${scope}\u0000${id}`));
+  const inReview = new Set(decided.filter(({ outcome }) => outcome === 'divergent').map(({ id }) => id));
+  const byId = new Map<string, typeof copies>();
+  for (const copy of copies) {
+    if (done.has(`${copy.scope}\u0000${copy.body.id}`)) continue;
+    byId.set(copy.body.id, [...(byId.get(copy.body.id) ?? []), copy]);
+  }
+  for (const [id, group] of byId) {
+    const record = (tx: LedgerDb, outcome: (scope: string, index: number) => LegacyOutcome, reason: string | null = null) =>
+      tx.insert(legacyImports).values(group.map(({ scope }, index) => ({ scope, id, outcome: outcome(scope, index), reason })))
+        .onConflictDoUpdate({ target: [legacyImports.scope, legacyImports.id], set: { outcome: sql`excluded.outcome`, reason: sql`excluded.reason` } }).run();
+    const write = (outcome: LegacyOutcome, reason: string | null = null) =>
+      withLedger((ledger) => ledger.transaction((tx) => record(tx, () => outcome, reason)));
+    const first = group[0].body;
+    const agree = group.every(({ body }) => sameBody(body, first));
+    // A copy that already differed from the old server's copy is never picked silently.
+    if (inReview.has(id) || !agree || group.some(({ pending }) => pending === CONFLICT)) {
+      await write('divergent', agree && !inReview.has(id)
+        ? 'This copy differed from the copy on the old sync server.' : 'Copies of this PDF have different rows.');
+      report.divergent += group.length;
+      continue;
+    }
+    // Two tries: if the PDF turns out to be in the ledger already, compare with that copy.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const marker = await withLedger(async ({ db }) => (await db.select({ body: statementTable.body }).from(statementTable)
+        .where(and(inScope(IMPORT_SCOPE), eq(statementTable.id, id))).get())?.body);
+      if (marker) {
+        if (sameBody(marker, first)) await write('duplicate');
+        else {
+          await write('divergent', 'The ledger already has this PDF with different rows.');
+          report.divergent += group.length;
         }
-        if (added.length) {
-          await tx.insert(statementTable)
-            .values(added.map((statement): typeof statementTable.$inferInsert => ({ scope, id: statement.id, body: encode(statement), pending: SENT })))
-            .run();
-        }
-        // Rows added above are already SENT, so only rows that existed before need it.
-        const existed = new Set(found.map(({ id }) => id));
-        for (const state of [SENT, CONFLICT] as const) {
-          const ids = [...outcome].filter(([id, value]) => value === state && (state === CONFLICT || existed.has(id))).map(([id]) => id);
-          if (ids.length) {
-            await tx.update(statementTable).set({ pending: state })
-              .where(and(inScope(scope), inArray(statementTable.id, ids))).run();
-          }
-        }
+        break;
       }
-      await tx.insert(cursors).values({ scope, after })
-        .onConflictDoUpdate({ target: cursors.scope, set: { after: sql`max(${cursors.after}, excluded.${sql.identifier('after')})` } }).run();
-      return conflicts;
-    });
-  });
+      try {
+        await engine.submit(() => statementOps(first), {
+          within: async (tx) => {
+            await claim(tx, first);
+            await record(tx, (_, index) => (index === 0 ? 'imported' : 'duplicate'));
+          },
+        });
+        report.imported += 1;
+        break;
+      } catch (error) {
+        if (error instanceof AlreadyImportedError) continue;
+        await write('failed', error instanceof Error ? error.message : String(error));
+        report.failed += 1;
+        break;
+      }
+    }
+  }
+  return report;
 }
 
-export function conflictCount(scope: string): Promise<number> {
+// Tries the statements that failed again (for example after an account they need was
+// opened), or one scope's only.
+export async function retryEarlier(engine: SyncEngine, scope?: string): Promise<LinkReport> {
+  await withLedger(({ db }) => db.delete(legacyImports)
+    .where(and(eq(legacyImports.outcome, 'failed'), scope ? eq(legacyImports.scope, scope) : undefined)).run());
+  return linkEarlier(engine);
+}
+
+export interface CopyChoice {
+  // `ledger` for the copy already imported, otherwise the earlier ledger's scope.
+  scope: string;
+  statement: Statement;
+}
+
+// Copies of one PDF waiting for the user to pick one: the ledger's, if imported, first.
+export async function divergentCopies(): Promise<{ id: string; copies: CopyChoice[] }[]> {
   return withLedger(async ({ db }) => {
-    const row = await db.select({ total: count() }).from(statementTable)
-      .where(and(inScope(scope), eq(statementTable.pending, CONFLICT))).get();
-    return row?.total ?? 0;
+    const waiting = await db.select({ scope: legacyImports.scope, id: legacyImports.id }).from(legacyImports)
+      .where(eq(legacyImports.outcome, 'divergent')).all();
+    const groups = new Map<string, CopyChoice[]>();
+    for (const { scope, id } of waiting) {
+      const copies = groups.get(id) ?? [];
+      if (!copies.length) {
+        const marker = await db.select({ body: statementTable.body }).from(statementTable)
+          .where(and(inScope(IMPORT_SCOPE), eq(statementTable.id, id))).get();
+        if (marker) copies.push({ scope: IMPORT_SCOPE, statement: marker.body });
+      }
+      const copy = await db.select({ body: statementTable.body }).from(statementTable)
+        .where(and(inScope(scope), eq(statementTable.id, id))).get();
+      if (copy) copies.push({ scope, statement: copy.body });
+      groups.set(id, copies);
+    }
+    return [...groups].map(([id, copies]) => ({ id, copies }));
   });
 }
 
-export function resolveConflicts(scope: string): Promise<void> {
-  return withLedger(async (ledger) => {
-    await ledger.transaction(async (tx) => {
-      // Keep the discarded device copy in a separate local-only archive.
-      await tx.update(statementTable).set({ scope: `archive:${scope}:${Date.now()}` })
-        .where(and(inScope(scope), eq(statementTable.pending, CONFLICT))).run();
-      await tx.delete(cursors).where(eq(cursors.scope, scope)).run();
-    });
+// Settles copies of one PDF: `scope` names the copy to keep (IMPORT_SCOPE for the one
+// already imported), or null to leave the PDF out. The other copies are dismissed. Keeping
+// an earlier copy instead of an imported one reverses the imported entries and adds the
+// kept copy's, in one transaction.
+export async function keepCopy(engine: SyncEngine, id: string, scope: string | null): Promise<void> {
+  const groups = await divergentCopies();
+  const group = groups.find((candidate) => candidate.id === id);
+  if (!group) return;
+  const others = group.copies.filter((copy) => copy.scope !== IMPORT_SCOPE);
+  const settle = (tx: LedgerDb, kept: string | null) => tx.update(legacyImports)
+    .set({ outcome: sql`CASE WHEN ${legacyImports.scope} = ${kept ?? ''} THEN 'imported' ELSE 'dismissed' END`, reason: null })
+    .where(and(eq(legacyImports.id, id), eq(legacyImports.outcome, 'divergent'), inArray(legacyImports.scope, others.map((copy) => copy.scope)))).run();
+  const chosen = group.copies.find((copy) => copy.scope === scope);
+  if (!chosen || chosen.scope === IMPORT_SCOPE) {
+    await withLedger((ledger) => ledger.transaction((tx) => settle(tx, null)));
+    return;
+  }
+  const marker = group.copies.find((copy) => copy.scope === IMPORT_SCOPE);
+  // The entries the imported copy has in effect now: its transactions that are still active
+  // and not reversed. Earlier replacements already reversed or voided theirs, and a target
+  // is never reversed twice. Confirmed entries are reversed, drafts voided (OPS.md: only
+  // drafts can be voided).
+  const undo = (state: LedgerState): Op[] => state.directives().flatMap((directive) => {
+    const { entry } = directive;
+    if (directive.status !== 'active' || entry.type !== 'transaction' || entry.meta?.statement !== id) return [];
+    if (state.isReversed(directive.id)) return [];
+    return [entry.flag === '!' ? voidOp(directive.id) : createOp({ type: 'reverse', date: today(), target: directive.id })];
   });
-}
-
-export function loadMode(): Promise<string | undefined> {
-  return withLedger(async ({ db }) => {
-    const row = await db.select({ value: preferences.value }).from(preferences).where(eq(preferences.key, 'mode')).get();
-    return row?.value;
-  });
-}
-
-export function saveMode(mode: LedgerMode): Promise<void> {
-  return withLedger(async ({ db }) => {
-    await db.insert(preferences).values({ key: 'mode', value: mode })
-      .onConflictDoUpdate({ target: preferences.key, set: { value: mode } }).run();
+  await engine.submit((state) => [...(marker ? undo(state) : []), ...statementOps(chosen.statement)], {
+    within: async (tx) => {
+      if (marker) {
+        const replaced = await tx.update(statementTable).set({ body: encode(chosen.statement) })
+          .where(and(inScope(IMPORT_SCOPE), eq(statementTable.id, id), sql`${statementTable.body} = ${JSON.stringify(encode(marker.statement))}`))
+          .returning({ id: statementTable.id }).all();
+        if (!replaced.length) throw new Error('This PDF changed meanwhile. Open review again.');
+      } else await claim(tx, chosen.statement);
+      await settle(tx, chosen.scope);
+    },
   });
 }

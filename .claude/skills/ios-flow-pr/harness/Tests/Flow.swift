@@ -41,6 +41,27 @@ final class Flow: XCTestCase {
         pause()
     }
 
+    // A tab in the tab bar. Its label can also be a screen's title, so take the last match,
+    // which is the tab bar's.
+    func tab(_ label: String) throws {
+        let matches = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", label))
+        guard matches.firstMatch.waitForExistence(timeout: 8),
+              let element = matches.allElementsBoundByIndex.last(where: \.isHittable) else {
+            print(app.debugDescription)
+            throw NSError(domain: "Missing tab " + label, code: 4)
+        }
+        element.tap()
+        pause()
+    }
+
+    // Taps a button that may sit below the keyboard, scrolling up until it can be reached.
+    func tapScrolling(_ label: String) throws {
+        let element = item(label)
+        XCTAssertTrue(element.waitForExistence(timeout: 8))
+        for _ in 0..<4 where !element.isHittable { drag(0.55, 0.3) }
+        try tap(label)
+    }
+
     func drag(_ from: Double = 0.82, _ to: Double = 0.18) {
         let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: from))
         let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: to))
@@ -55,7 +76,11 @@ final class Flow: XCTestCase {
         pause()
         // An empty field reports its placeholder; Find is enabled only once both fields hold
         // text, so a value equal to the placeholder with Find enabled is a prefilled default.
-        if let old = field.value as? String, old != placeholder || app.buttons["Find transactions"].isEnabled {
+        if let old = field.value as? String, old != placeholder || (app.buttons["Find transactions"].exists && app.buttons["Find transactions"].isEnabled) {
+            // The tap can leave the cursor inside the value: tap the trailing edge of the
+            // focused field so the deletes remove all of it.
+            field.coordinate(withNormalizedOffset: CGVector(dx: 0.96, dy: 0.5)).tap()
+            pause(0.3)
             field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: old.count))
         }
         for (index, key) in text.enumerated() {
@@ -77,8 +102,11 @@ final class Flow: XCTestCase {
         let picker = app.descendants(matching: .any).matching(NSPredicate(
             format: "label IN %@ OR label BEGINSWITH[c] %@", ["Browse", "On My iPhone"], prefix)).firstMatch
         XCTAssertTrue(picker.waitForExistence(timeout: 35))
+        // Always browse On My iPhone: Recents lists the newest file first, and taps on the
+        // first row can land on the search field.
+        let browse = app.buttons.matching(identifier: "Browse").firstMatch
+        if browse.exists && !browse.isSelected { try tap("Browse") }
         if !file(prefix).exists {
-            if app.buttons["Browse"].exists && !app.buttons["Browse"].isSelected { try tap("Browse") }
             if !item("On My iPhone").exists && app.buttons["BackButton"].exists { app.buttons["BackButton"].tap() }
             if item("On My iPhone").exists { try tap("On My iPhone") }
         }
@@ -102,6 +130,25 @@ final class Flow: XCTestCase {
         throw NSError(domain: "Picker did not open " + prefix, code: 3)
     }
 
+    // With the keyboard shown in the entry sheet, Save and Save for review are hittable
+    // (nothing covers them, the suggestion bar included) and above every key, and the
+    // keyboard can be hidden.
+    func saveButtonsAboveKeyboard() {
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        pause()
+        let keysTop = keyboard.keys.allElementsBoundByIndex.map(\.frame.minY).min() ?? keyboard.frame.minY
+        for label in ["Save", "Save for review"] {
+            let buttons = app.buttons.matching(NSPredicate(format: "label == %@", label)).allElementsBoundByIndex
+            let button = buttons.first(where: { $0.isHittable })
+            XCTAssertNotNil(button, "\(label) can be tapped: \(buttons.map(\.frame))")
+            if let button {
+                XCTAssertLessThanOrEqual(button.frame.maxY, keysTop, "\(label) \(button.frame) is above the keys (top \(keysTop))")
+            }
+        }
+        XCTAssertTrue(item("Hide keyboard").exists)
+    }
+
     var homeVisible: Bool { app.buttons["Previous month"].waitForExistence(timeout: 20) }
 
     func monthColumn(_ month: String) -> XCUIElement {
@@ -118,12 +165,12 @@ final class Flow: XCTestCase {
         capture("01-empty-ledger")
         capture("stop")
 
-        capture("start-02-sync-sheet")
-        try tap("Sync")
-        capture("02-sync-top")
+        capture("start-02-settings")
+        try tab("Settings")
+        capture("02-settings-top")
         drag(0.77, 0.27)
-        capture("03-sync-bottom")
-        try tap("Done")
+        capture("03-settings-bottom")
+        try tab("Ledger")
         capture("stop")
 
         try clip03PickStatement()
@@ -214,17 +261,84 @@ final class Flow: XCTestCase {
         XCTAssertTrue(homeVisible)
         capture("23-home-after-second-import")
         capture("stop")
-        try clip08Dark()
+        try clip08ManualEntry()
     }
 
-    func clip08Dark() throws {
-        capture("start-08-dark-mode")
+    // Entries are dated today, so the home screen moves to the current month.
+    func clip08ManualEntry() throws {
+        capture("start-08-manual-entry")
+        try tap("Add transaction")
+        XCTAssertTrue(item("New transaction").waitForExistence(timeout: 8))
+        // The amount has focus, so the decimal pad is up: both save buttons stay above it.
+        capture("24-entry-empty")
+        saveButtonsAboveKeyboard()
+        type("4.50", into: "0.00")
+        type("Blue Bottle", into: "Where the money went")
+        type("Expenses:Coffee", into: "Expenses:Groceries")
+        capture("25-entry-filled")
+        saveButtonsAboveKeyboard()
+        // The decimal pad has no return key: Done in the navigation bar hides the keyboard.
+        try tap("Hide keyboard")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
+        try tap("Save")
+        XCTAssertTrue(file("Blue Bottle").waitForExistence(timeout: 8))
+        capture("26-home-manual-entry")
+        capture("stop")
+        try clip09ReviewDraft()
+    }
+
+    func clip09ReviewDraft() throws {
+        capture("start-09-review-draft")
+        try tap("Add transaction")
+        type("18.20", into: "0.00")
+        type("Hawker Centre", into: "Where the money went")
+        type("Expenses:Food", into: "Expenses:Groceries")
+        try tap("Save for review")
+        XCTAssertTrue(item("1 item to review.").waitForExistence(timeout: 8))
+        capture("27-home-draft")
+        try tap("Open review")
+        XCTAssertTrue(item("Confirm").waitForExistence(timeout: 8))
+        capture("28-review-draft")
+        try tap("Confirm")
+        XCTAssertTrue(item("Confirmed.").waitForExistence(timeout: 8))
+        capture("29-review-empty")
+        capture("stop")
+        try clip10Budgets()
+    }
+
+    func clip10Budgets() throws {
+        capture("start-10-budgets")
+        try tab("Budgets")
+        capture("30-budgets-empty")
+        type("Expenses:Food", into: "Expenses:Groceries")
+        type("100", into: "300.00")
+        try tapScrolling("Add budget")
+        XCTAssertTrue(item("Budget added.").waitForExistence(timeout: 8))
+        drag(0.3, 0.8)
+        capture("31-budget-food")
+        capture("stop")
+        try clip11Activity()
+    }
+
+    func clip11Activity() throws {
+        capture("start-11-activity")
+        try tab("Activity")
+        XCTAssertTrue(item("No merges yet.").waitForExistence(timeout: 8))
+        capture("32-activity-empty")
+        try tab("Ledger")
+        XCTAssertTrue(homeVisible)
+        capture("stop")
+        try clip12Dark()
+    }
+
+    func clip12Dark() throws {
+        capture("start-12-dark-mode")
         capture("dark")
-        capture("24-dark-home")
+        capture("33-dark-home")
         try tap("Previous month")
-        capture("25-dark-previous-month")
+        capture("34-dark-previous-month")
         try tap("Previous month")
-        capture("26-dark-two-months-back")
+        capture("35-dark-two-months-back")
         capture("stop")
     }
 
@@ -233,7 +347,7 @@ final class Flow: XCTestCase {
     // Opening each fixture once (relaunching until it works) warms the Files provider.
     // Nothing is imported, so the ledger stays empty.
     func testWarmUp() throws {
-        for fixture in ["sample-statement", "z-ambiguous-dates"] {
+        for fixture in ["z-ambiguous-dates", "sample-statement"] {
             var opened = false
             for _ in 0..<6 where !opened {
                 app.launch()
@@ -251,5 +365,6 @@ final class Flow: XCTestCase {
     // Resume points for a run that failed partway (the ledger keeps earlier imports).
     func testResumeChart() throws { continueAfterFailure = false; app.launch(); XCTAssertTrue(homeVisible); try clip06Chart() }
     func testResumeAmbiguous() throws { continueAfterFailure = false; app.launch(); XCTAssertTrue(homeVisible); try clip07Ambiguous() }
-    func testResumeDark() throws { continueAfterFailure = false; app.launch(); XCTAssertTrue(homeVisible); try clip08Dark() }
+    func testResumeEntry() throws { continueAfterFailure = false; app.launch(); XCTAssertTrue(homeVisible); try clip08ManualEntry() }
+    func testResumeDark() throws { continueAfterFailure = false; app.launch(); XCTAssertTrue(homeVisible); try clip12Dark() }
 }

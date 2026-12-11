@@ -1,7 +1,6 @@
 import { useMemo } from 'react';
 import { Pressable, Text, View } from 'react-native';
-import { breakdown, shares, shiftMonth, spendingIndex, trend } from './spending';
-import type { Statement } from './storage';
+import { breakdown, shares, shiftMonth, spendingIndex, trend, type SpendingRow } from './spending';
 import { Money, Segmented, formatCents, monthTitle, useTheme } from './ui';
 
 const COLUMN_HEIGHT = 88;
@@ -14,7 +13,7 @@ const ratio = (value: bigint, max: bigint): number => (max > 0n && value > 0n ? 
 // above ranked horizontal bars for that month's expense categories. The selected month
 // is owned by the home screen so the transaction list below follows it.
 export default function SpendingCard({ statements, month, first, last, onMonthChange, currency: chosen, onCurrencyChange }: {
-  statements: Statement[];
+  statements: readonly { currency: string; rows: readonly SpendingRow[] }[];
   month: string | undefined;
   first: string | undefined;
   last: string | undefined;

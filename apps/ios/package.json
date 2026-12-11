@@ -13,8 +13,10 @@
   "dependencies": {
     "drizzle-orm": "~0.45.4",
     "expo": "~56.0.24",
+    "expo-clipboard": "~56.0.4",
     "expo-crypto": "~56.0.5",
     "expo-document-picker": "~56.0.4",
+    "expo-network": "~56.0.5",
     "expo-secure-store": "~56.0.4",
     "expo-sharing": "~56.0.27",
     "expo-sqlite": "~56.0.6",
@@ -23,6 +25,7 @@
     "react-native-safe-area-context": "~5.7.0"
   },
   "devDependencies": {
+    "@peanut/core-wasm": "0.1.0",
     "@types/node": "~26.6.6",
     "@types/react": "~19.2.14",
     "babel-plugin-inline-import": "^3.0.0",

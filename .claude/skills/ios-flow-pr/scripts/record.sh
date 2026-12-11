@@ -82,7 +82,7 @@ run_test "$test" || rc=$?
 curl -s http://127.0.0.1:18745/stop > /dev/null || true
 if [[ $rc != 0 ]]; then
   grep -E "error:|failed|Missing" "$work/$test.log" | tail -20
-  echo "Flow failed. Full log: $work/$test.log. Resume with: $0 $out testResumeChart|testResumeAmbiguous|testResumeDark"
+  echo "Flow failed. Full log: $work/$test.log. Resume with: $0 $out testResumeChart|testResumeAmbiguous|testResumeEntry|testResumeDark"
   exit $rc
 fi
 

@@ -27,7 +27,7 @@ export interface Migrations {
 const STATEMENT_CACHE_SIZE = 32;
 
 // Runs tasks one at a time, in call order. A failed task does not block later ones.
-class SerialQueue {
+export class SerialQueue {
   private tail: Promise<unknown> = Promise.resolve();
 
   run<T>(task: () => Promise<T>): Promise<T> {

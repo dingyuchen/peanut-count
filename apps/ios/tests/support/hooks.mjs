@@ -8,7 +8,9 @@ const doubles = {
   'expo-sqlite': 'expo-sqlite.mjs',
   'expo-secure-store': 'expo-secure-store.mjs',
   'expo-crypto': 'expo-crypto.mjs',
+  vitest: 'vitest.mjs',
   '../drizzle/migrations': 'migrations.mjs',
+  '../../drizzle/migrations': 'migrations.mjs',
 };
 
 registerHooks({

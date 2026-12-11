@@ -23,4 +23,5 @@ __pycache__/
 /.flows/
 /services/edge/.dev.vars*
 /services/edge/.wrangler/
+/apps/ios/.wrangler/
 /services/edge/node_modules/
