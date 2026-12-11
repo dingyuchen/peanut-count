@@ -15,7 +15,9 @@
 //   and local edits stop until an update of the app can read that op.
 // - Transient failures (offline, 408, 429, 5xx) are retried with capped, jittered backoff;
 //   `nudge` retries at once when the network comes back. Any other refusal (a 409 too)
-//   stops sync and is shown, until the user syncs again.
+//   stops sync and is shown, and holds automatic sync for this transport: local edits,
+//   the foreground and the network coming back send nothing (the outbox keeps the ops),
+//   until the user's Sync now or a new session.
 // - When the server asks clients to wait (429, or a Retry-After), the earliest time it named
 //   is kept apart from the backoff and the edit debounce: no automatic trigger (an edit, the
 //   network coming back, the app returning to the foreground) sends anything before it. Only
@@ -157,6 +159,9 @@ export class SyncEngine {
   private attempt = 0;
   // The earliest time the server allows the next automatic request (429 or Retry-After).
   private notBefore = 0;
+  // A permanent refusal (a 4xx other than 408 and 429) stopped sync for this transport:
+  // nothing automatic is sent until the user syncs or the transport is replaced.
+  private held = false;
   status: SyncStatus = { phase: 'idle', pending: 0, conflicts: 0 };
 
   constructor(log: OpLog, options: EngineOptions = {}) {
@@ -187,6 +192,7 @@ export class SyncEngine {
     this.transport = transport;
     this.cancelSchedule();
     this.attempt = 0;
+    this.held = false;
     if (this.status.retryAt) this.status = { ...this.status, retryAt: undefined };
   }
 
@@ -343,12 +349,12 @@ export class SyncEngine {
 
   // Debounced sync after local edits; never before the server's earliest retry time.
   schedule(delay = this.options.debounceMs): void {
-    if (!this.transport) return;
+    if (!this.transport || this.held) return;
     delay = Math.max(delay, this.serverWait());
     this.cancelSchedule();
     this.timer = this.options.timers.set(() => {
       this.timer = null;
-      this.sync().catch(() => {});
+      if (!this.held) this.start().catch(() => {});
     }, delay);
   }
 
@@ -360,7 +366,7 @@ export class SyncEngine {
   // The network came back: retry now instead of waiting out the backoff, unless the server
   // asked to wait: then at the time it named.
   nudge(): void {
-    if (!this.transport || this.status.fault) return;
+    if (!this.transport || this.status.fault || this.held) return;
     if (this.status.phase !== 'offline' && this.status.phase !== 'error' && !this.status.pending && this.timer === null) return;
     if (this.serverWait() > 0) {
       if (this.timer === null) this.schedule(0);
@@ -368,23 +374,30 @@ export class SyncEngine {
     }
     this.attempt = 0;
     this.cancelSchedule();
-    this.sync().catch(() => {});
+    this.start().catch(() => {});
   }
 
   // A sync the app starts by itself (sign-in, foreground, an email filled in): at once,
   // or at the server's earliest retry time if it asked to wait.
   syncSoon(): Promise<SyncReport | null> {
+    if (this.held) return Promise.resolve(null);
     if (this.serverWait() > 0) {
       if (this.timer === null) this.schedule(0);
       return Promise.resolve(null);
     }
-    return this.sync();
+    return this.start();
   }
 
   // One sync round, now: the user's Sync now. (The app's own triggers use syncSoon.) Calls
   // during a round share it and run one more round after it, so an edit made mid-round is
   // pushed without waiting for the next trigger.
   sync(): Promise<SyncReport> {
+    // The user asked: a hold after a permanent refusal ends here.
+    this.held = false;
+    return this.start();
+  }
+
+  private start(): Promise<SyncReport> {
     if (this.running) {
       this.again = true;
       return this.running;
@@ -445,6 +458,10 @@ export class SyncEngine {
       if (error instanceof NetworkError) this.setPhase('offline', error.message);
       else this.setPhase('error', error instanceof Error ? error.message : String(error));
       if (isTransient(error)) this.retryLater(error);
+      else if (error instanceof HttpError) {
+        this.held = true;
+        this.cancelSchedule();
+      }
       throw error;
     } finally {
       if (this.abort === abort) this.abort = null;

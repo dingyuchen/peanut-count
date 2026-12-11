@@ -611,6 +611,73 @@ test('no automatic trigger comes before the server’s earliest retry time; a sy
   }
 });
 
+test('after a permanent sync 409, edits, the foreground and the network send nothing until Sync now or a new session', async () => {
+  const server = new FakeServer();
+  const timers = manualTimers();
+  const phone = await device({ timers, debounceMs: 2000 });
+  try {
+    let answer: Error | null = null;
+    let requests = 0;
+    let gate: Promise<void> | null = null;
+    const connect = () => {
+      const transport = server.transport('phone');
+      phone.engine.setTransport({ ...transport, pull: async (since, limit) => {
+        requests += 1;
+        if (gate) await gate;
+        if (answer) throw answer;
+        return transport.pull(since, limit);
+      } });
+    };
+    connect();
+    await phone.engine.sync();
+    // An edit made during the round is waiting for its debounce when the round fails for good.
+    let release!: () => void;
+    gate = new Promise((resolve) => { release = resolve; });
+    answer = new HttpError(409, 'conflict', 'The ledger changed.');
+    const failing = phone.engine.sync();
+    await phone.engine.submit(() => [coffee()]);
+    assert.equal(timers.pending.size, 1);
+    gate = null;
+    release();
+    await assert.rejects(failing, HttpError);
+    answer = null;
+    const sent = requests;
+    const waiting = phone.engine.status.pending;
+    assert.equal(timers.pending.size, 0, 'the waiting debounce is dropped too');
+
+    await phone.engine.submit(() => [coffee('2026-11-03', '5.00')]);
+    assert.equal(timers.pending.size, 0, 'an edit schedules nothing');
+    phone.engine.nudge();
+    assert.equal(await phone.engine.syncSoon(), null, 'nor do the foreground and sign-in triggers');
+    await settled(phone.engine);
+    assert.equal(requests, sent, 'nothing was sent');
+    assert.equal(phone.engine.status.pending, waiting + 1, 'the outbox keeps both edits');
+    assert.deepEqual([phone.engine.status.phase, phone.engine.status.message], ['error', 'The ledger changed.'], 'the error stays shown');
+
+    // Sync now recovers.
+    await phone.engine.sync();
+    assert.equal(phone.engine.status.pending, 0);
+    assert.equal(phone.engine.status.phase, 'idle');
+    await phone.engine.submit(() => [coffee('2026-11-04', '6.00')]);
+    assert.equal(timers.pending.size, 1, 'automatic sync is back');
+    timers.pending.clear();
+
+    // So does a new session.
+    answer = new HttpError(422, 'invalid', 'No.');
+    await assert.rejects(phone.engine.sync(), HttpError);
+    answer = null;
+    phone.engine.nudge();
+    await settled(phone.engine);
+    assert.equal(phone.engine.status.pending, 1);
+    connect();
+    await phone.engine.syncSoon();
+    assert.equal(phone.engine.status.pending, 0);
+  } finally {
+    phone.engine.setTransport(null);
+    await phone.close();
+  }
+});
+
 test('an activity undo is pushed exactly as served, key order included', async () => {
   // The Durable Object recognizes a stale undo by its body (OPS.md "Matcher"), so the app
   // queues the served body itself (present.ts activityCards), never a rebuilt or parsed one.

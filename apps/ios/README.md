@@ -196,9 +196,11 @@ with the same op ids. Offline, changes wait in the outbox.
   and edits pause with a message naming the op.
 - A failed round is retried after 2 s, doubling up to 5 minutes, with jitter,
   or after the server's `Retry-After`. That covers offline, 408, 429 and 5xx.
-  A refused change, a 409, or any other 4xx stops sync and is shown until the
-  user syncs again. When the network comes back (`expo-network`), the app
-  retries at once.
+  A 409 or any other 4xx stops sync and is shown. Automatic sync is then held
+  for that session: edits stay in the outbox, and neither the foreground nor
+  the network coming back sends them. **Sync now** or a new sign-in resumes
+  sync. When the network comes back (`expo-network`) after a transient
+  failure, the app retries at once.
 - When the server asks clients to wait (a 429, or any `Retry-After`), that
   time is kept apart from the backoff. No automatic trigger goes before it:
   not an edit, the network coming back, or the app coming to the foreground.
@@ -248,7 +250,9 @@ different 409, or a 4xx other than 408 and 429) is shown in **Review** with
 **Try again**.
 
 The inbox, activity, settings and resolutions belong to one sign-in. Their
-calls use the same credential generation as sync. Once the account signs
+calls use the same credential generation as sync. The resolutions stored in
+the ledger are shown, sent, retried or dismissed only once sync has started
+for the account, which confirms the ledger is its own. Once the account signs
 out or another signs in, nothing more is sent in its name, late answers are
 dropped, and the screens start empty for the next account. At the first
 sign-in, choosing which earlier ledgers to link records the choices with the

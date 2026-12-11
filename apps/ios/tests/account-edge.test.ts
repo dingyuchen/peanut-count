@@ -8,6 +8,8 @@ import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { AccountData } from '../src/accountData.ts';
 import { Account } from '../src/auth.ts';
+import type { LedgerDb } from '../src/db/client.ts';
+import { emailResolutions } from '../src/db/schema.ts';
 import { blankForm } from '../src/entryForm.ts';
 import type { Fetch } from '../src/net.ts';
 import { HttpTransport, type UnparsedEmail } from '../src/remote.ts';
@@ -71,6 +73,9 @@ const form = (amount: string, payee = 'Fictional Mart') => blankForm({
   amount, payee, category: 'Expenses:Groceries', source: 'Liabilities:Card', date: '2026-12-09', currency: 'SGD',
 });
 
+// The ledger's resolution rows, read directly.
+const stored = (phone: { client: { db: LedgerDb } }) => phone.client.db.select().from(emailResolutions).all();
+
 const resolves = (sent: Sent[]) => sent.filter((request) => request.path.endsWith('/resolve'));
 
 test('C4: an email is resolved once, after its create is acknowledged, with the create’s fields; edits never resolve again', async () => {
@@ -81,7 +86,7 @@ test('C4: an email is resolved once, after its create is acknowledged, with the 
   try {
     const [email] = await withEmails(signIn, open, 'ana@example.org', 1);
     phone.engine.setTransport(new HttpTransport(account, data.credentials));
-    data.bind();
+    await data.bind();
     const saver = new SheetSaver();
     await saver.save(phone.engine, { kind: 'email', email, initial: blankForm() }, form('1234.50'), '!');
     const draft = () => {
@@ -102,7 +107,7 @@ test('C4: an email is resolved once, after its create is acknowledged, with the 
       op_id: create.opId, date: '2026-12-09', amount: '1234.50', currency: 'SGD', merchant: 'Fictional Mart',
       account: 'Liabilities:Card', category: 'Expenses:Groceries',
     }], 'one resolve, for the create, with the fields it recorded');
-    assert.deepEqual(await data.resolutions.all(), [], 'resolved for good');
+    assert.deepEqual(await stored(phone), [], 'resolved for good');
     assert.deepEqual((await data.remote.inbox()).emails, [], 'the server has it as done');
 
     // A later edit is an ordinary amend.
@@ -132,28 +137,30 @@ test('an account switch right after the resolutions are read sends none of them,
 
     // Cara signs out and Dan signs in between the read of the queue and the first send.
     let switched = false;
+    let armed = false;
     const queue = new AccountData(account, cara, async (work) => {
       const result = await work(phone.client);
-      if (!switched) {
+      if (armed && !switched) {
         switched = true;
         await account.signOut();
         await signIn('dan@example.org');
       }
       return result;
     });
-    queue.bind();
+    await queue.bind();
+    armed = true;
     await queue.flushResolutions();
     assert.ok(switched);
     assert.notEqual(account.credentials()?.userId, cara.userId);
     assert.deepEqual(resolves(sent), [], 'nothing went out for Cara’s queue');
-    assert.equal((await queue.resolutions.all()).filter((row) => row.state === 'waiting').length, 2, 'the queue is kept for Cara');
+    assert.equal((await stored(phone)).filter((row) => row.state === 'waiting').length, 2, 'the queue is kept for Cara');
 
     // The same between two sends: the first goes, the second does not.
     hooks.after = undefined;
     await account.signOut();
     await signIn('cara@example.org');
     const again = new AccountData(account, account.credentials()!, (work) => work(phone.client));
-    again.bind();
+    await again.bind();
     hooks.after = async (request) => {
       if (!request.path.endsWith('/resolve')) return;
       hooks.after = undefined;
@@ -164,7 +171,7 @@ test('an account switch right after the resolutions are read sends none of them,
     assert.equal(resolves(sent).length, 1, 'the second resolution waits for Cara');
     // The first answer arrived after the switch, so it is dropped and that row stays too:
     // sending it again later is harmless, as the edge answers 204 to a completed resolve.
-    assert.equal((await again.resolutions.all()).length, 2);
+    assert.equal((await stored(phone)).length, 2);
   } finally {
     phone.engine.setTransport(null);
     await phone.close();

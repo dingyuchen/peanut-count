@@ -132,7 +132,7 @@ function Ledger() {
     target.setTransport(new HttpTransport(account, credentials));
     // This ledger now belongs to the account: its email resolutions may be sent.
     const data = openAccountData();
-    if (data?.credentials.generation === credentials.generation) data.bind();
+    if (data?.credentials.generation === credentials.generation) void data.bind();
     target.syncSoon().catch(syncFailed);
   }, [syncFailed, openAccountData]);
 
@@ -494,16 +494,8 @@ function Ledger() {
             await loadEarlier();
           })} />}
         onMoreEmails={moreEmails}
-        onRetryResolution={(resolution) => perform(async () => {
-          const current = accountData.current;
-          if (!current) return;
-          await current.resolutions.retry(resolution.fingerprint);
-          await current.flushResolutions();
-        })}
-        onDismissResolution={(resolution) => perform(async () => {
-          await accountData.current?.resolutions.dismiss(resolution.fingerprint);
-          await loadRemote();
-        })}
+        onRetryResolution={(resolution) => perform(async () => { await accountData.current?.retryResolution(resolution.fingerprint); })}
+        onDismissResolution={(resolution) => perform(async () => { await accountData.current?.dismissResolution(resolution.fingerprint); })}
         onConfirm={(draft) => submit(() => [amendOp(draft.id, { ...draft.entry, flag: undefined })], 'Confirmed.')}
         onEdit={editDraft}
         onVoid={(draft) => Alert.alert('Void this entry?', 'It leaves your balances and budgets. The record stays in the history.', [

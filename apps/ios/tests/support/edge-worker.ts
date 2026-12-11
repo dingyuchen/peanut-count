@@ -49,7 +49,7 @@ class MailLog extends Log {
 
 export interface EdgeWorker {
   url: string;
-  // The sign-in link in the next mail not read yet (mail goes out one link at a time here).
+  // The newest sign-in link not returned before (request one link at a time).
   link(): Promise<string>;
   // Signs `mime` for `domain` (selector `bank`) and delivers it to `to` through the Worker's email handler.
   deliver(to: string, mime: string, domain?: string): Promise<void>;
@@ -102,23 +102,24 @@ export async function startEdgeWorker(): Promise<EdgeWorker> {
       .split(/;\s*$/m).map((statement) => statement.replace(/^\s*--.*$/gm, '').trim()).filter(Boolean);
     await registry.batch(statements.map((statement) => registry.prepare(statement)));
   }
-  let read = 0;
+  const used = new Set<string>();
   return {
     url,
     async link() {
+      // The newest link not handed out yet. (Sign-ins must not overlap: mails carry no recipient here.)
       for (let attempt = 0; attempt < 50; attempt += 1) {
-        const file = log.sent[read];
-        if (file && fs.existsSync(file)) {
+        for (const file of [...log.sent].reverse()) {
+          if (!fs.existsSync(file)) continue;
           const text = fs.readFileSync(file, 'utf8').replace(/=\r?\n/g, '').replace(/=3D/g, '=');
-          const found = text.match(/https?:\/\/\S+\/v1\/auth\/magic\/verify#token=[\w%.-]+/g);
-          if (found) {
-            read += 1;
+          const found = (text.match(/https?:\/\/\S+\/v1\/auth\/magic\/verify#token=[\w%.-]+/g) ?? []).filter((link) => !used.has(link));
+          if (found.length) {
+            used.add(found.at(-1)!);
             return found.at(-1)!.replace(/^https?:\/\/[^/]+/, url);
           }
         }
         await new Promise((resolve) => setTimeout(resolve, 100));
       }
-      throw new Error('No sign-in link was sent');
+      throw new Error('No new sign-in link was sent');
     },
     async deliver(to, mime, domain = 'example-bank.test') {
       const signed = await signer.signMessage(mime, { domain, selector: 'bank', key });

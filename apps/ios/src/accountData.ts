@@ -47,10 +47,13 @@ function merged<T>(list: T[], next: T[], key: (item: T) => string, skip: Set<str
 export class AccountData {
   readonly credentials: Credentials;
   readonly remote: Remote;
-  readonly resolutions: Resolutions;
+  // This ledger's queue of email resolutions. Read and changed only once the ledger is
+  // confirmed to be this account's (`bind`): before that it may be another account's.
+  private readonly resolutions: Resolutions;
   private current: AccountView = EMPTY_VIEW;
   private closed = false;
-  // Resolutions are sent only once sync has started for this account: its ledger is bound to it.
+  // Sync has started for this account, so the ledger is confirmed to be its own. Until then
+  // its resolutions are neither shown, sent, retried nor dismissed.
   private bound = false;
   private readonly listeners = new Set<(view: AccountView) => void>();
 
@@ -80,9 +83,23 @@ export class AccountData {
     return this.closed;
   }
 
-  // Sync has started for this account, so this ledger's resolutions are its own.
-  bind(): void {
+  // Sync has started for this account, so this ledger's resolutions are its own: they are
+  // shown, and the emails they resolve are hidden from the inbox.
+  // Resolves once they are shown; the app does not wait for it.
+  async bind(): Promise<void> {
+    if (this.bound || this.closed) return;
     this.bound = true;
+    try {
+      const resolving = await this.resolving();
+      this.update((view) => ({ emails: view.emails.filter(({ fingerprint }) => !resolving.has(fingerprint)) }));
+      await this.loadResolutions();
+    } catch {
+      // Shown at the next load.
+    }
+  }
+
+  get isBound(): boolean {
+    return this.bound;
   }
 
   private update(patch: Partial<AccountView> | ((view: AccountView) => Partial<AccountView>)): void {
@@ -103,8 +120,14 @@ export class AccountData {
     }
   }
 
+  // This ledger's resolutions, once it is confirmed to be this account's; none before.
+  private async owned(): Promise<StoredResolution[]> {
+    if (!this.bound || this.closed) return [];
+    return this.resolutions.all();
+  }
+
   private async resolving(): Promise<Set<string>> {
-    return new Set((await this.resolutions.all().catch(() => [])).map(({ fingerprint }) => fingerprint));
+    return new Set((await this.owned().catch(() => [])).map(({ fingerprint }) => fingerprint));
   }
 
   // The first page of everything, as a screen that shows it opens.
@@ -113,8 +136,8 @@ export class AccountData {
     const [address, settings, inbox, items] = await Promise.allSettled([
       this.remote.inboundAddress(), this.remote.settings(), this.remote.inbox(), this.remote.activity(),
     ]);
-    const resolving = await this.resolving();
-    const failed = await this.resolutions.all().catch(() => []);
+    const failed = await this.owned().catch(() => []);
+    const resolving = new Set(failed.map(({ fingerprint }) => fingerprint));
     if (this.closed) return;
     const note = (result: PromiseSettledResult<unknown>) => (result.status === 'rejected'
       ? unavailable(result.reason) ? NOT_AVAILABLE : message(result.reason) : null);
@@ -164,8 +187,23 @@ export class AccountData {
   }
 
   async loadResolutions(): Promise<void> {
-    const all = await this.guarded(() => this.resolutions.all());
+    const all = await this.guarded(() => this.owned());
     if (all) this.update({ failedResolutions: all.filter((resolution) => resolution.state === 'failed') });
+  }
+
+  // Review's Try again: sends a refused resolution again. Nothing before the ledger is bound.
+  async retryResolution(fingerprint: string): Promise<void> {
+    if (!this.bound || this.closed) return;
+    await this.resolutions.retry(fingerprint);
+    await this.flushResolutions();
+  }
+
+  // Review's Show the email again: stops trying; the email is back in the inbox. Nothing
+  // before the ledger is bound.
+  async dismissResolution(fingerprint: string): Promise<void> {
+    if (!this.bound || this.closed) return;
+    await this.resolutions.dismiss(fingerprint);
+    await this.load();
   }
 
   // Local edits of what is shown, after a call that changed it on the server.
