@@ -1,0 +1,72 @@
+{
+  "lookups": {
+    "account_hints": [
+      {
+        "bank": "example-bank",
+        "card_last4": "4242",
+        "account": "Liabilities:Card"
+      }
+    ],
+    "category_rules": [
+      {
+        "id": "shopping",
+        "priority": 10,
+        "match": "fictional mart",
+        "account": "Expenses:Shopping"
+      }
+    ]
+  },
+  "result": {
+    "status": "parsed",
+    "fingerprint": "07a81da9aef6c0b152d459c3072ff5be26f6f860d4c93ab000536fd347cc6dfa",
+    "snippet": "Kind: auth_hold Date: 2026-12-09 Merchant: Fictional Fuel & Goods Amount: SGD 150.00 Card: ****4242",
+    "op_body": {
+      "op": "create",
+      "entry": {
+        "type": "transaction",
+        "date": "2026-12-09",
+        "flag": "!",
+        "payee": "Fictional Fuel & Goods",
+        "narration": "Email auth hold",
+        "links": [
+          "email-07a81da9aef6"
+        ],
+        "meta": {
+          "source": "email",
+          "email_fingerprint": "07a81da9aef6c0b152d459c3072ff5be26f6f860d4c93ab000536fd347cc6dfa",
+          "card_last4": "4242",
+          "bank_merchant": "Fictional Fuel & Goods",
+          "extractor_id": "template:example-bank:v1",
+          "confidence": "1",
+          "kind": "auth_hold"
+        },
+        "postings": [
+          {
+            "account": "Liabilities:Card",
+            "units": {
+              "number": "-150.00",
+              "currency": "SGD"
+            }
+          },
+          {
+            "account": "Expenses:Uncategorized",
+            "units": {
+              "number": "150.00",
+              "currency": "SGD"
+            }
+          }
+        ]
+      }
+    },
+    "parsed_fields": {
+      "bank": "example-bank",
+      "date": "2026-12-09",
+      "amount": "150.00",
+      "currency": "SGD",
+      "merchant": "Fictional Fuel & Goods",
+      "card_last4": "4242",
+      "kind": "auth_hold",
+      "outflow": true
+    }
+  }
+}

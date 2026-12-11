@@ -1,64 +1,66 @@
-import { useEffect, useMemo, useRef, useState, type Dispatch, type ReactElement, type ReactNode, type SetStateAction } from 'react';
-import {
-  ActivityIndicator, Alert, FlatList, KeyboardAvoidingView, Linking, Modal, RefreshControl, ScrollView,
-  SectionList, StatusBar, StyleSheet, Switch, Text, View,
-} from 'react-native';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { ActivityIndicator, Alert, AppState, Linking, ScrollView, StatusBar, Text, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { requireNativeModule } from 'expo';
+import { fetch as expoFetch } from 'expo/fetch';
+import * as Clipboard from 'expo-clipboard';
 import * as DocumentPicker from 'expo-document-picker';
+import * as Network from 'expo-network';
 import { useIncomingShare } from 'expo-sharing';
-import { account, clearProfile, storedProfile, syncStatements, type AuthMode, type Profile } from './api';
-import { currencyPattern, detectDateOrder, parseStatement, validAccount, type DateOrder } from './parser';
-import SpendingCard from './SpendingCard';
+import { Account, SignedOutError, isMagicLink, type Credentials, type Session } from './auth';
+import { periodBounds, type BudgetLine } from './budgets';
+import { DEFAULT_SERVER } from './config';
+import { OpLog } from './db/oplog';
+import type { LegacyChoice } from './db/schema';
 import {
-  LockedLedgerError, addStatement, conflictCount, eraseLocalLedger, loadMode, resolveConflicts, saveMode, statements,
-  type LedgerMode, type Statement, type StatementRow,
+  amendOp, budgetEntry, createOp, dismissDuplicateOp, mergeOp, readOp, unmergeOp, voidOp, type Op,
+} from './ops';
+import { detectDateOrder, parseStatement, validAccount, type DateOrder } from './parser';
+import { passkeys } from './passkey';
+import { activityCards, today } from './present';
+import { HttpError, NetworkError, StaleSessionError, type Fetch } from './net';
+import { AccountData, EMPTY_VIEW, type AccountView } from './accountData';
+import { HttpTransport } from './remote';
+import { SheetSaver, type Sheet } from './sheets';
+import { BudgetsScreen, type BudgetForm } from './screens/Budgets';
+import { ActivityScreen } from './screens/Activity';
+import { blankForm, formOf, type EntryForm } from './entryForm';
+import { EntrySheet } from './screens/Entry';
+import { HomeScreen, type HomeItem } from './screens/Home';
+import { ImportReviewScreen, SetupScreen, plural, type Draft as ImportDraft, type ReviewDraft } from './screens/Import';
+import { DivergentCopies, EarlierLedgersSection, LinkLedgersSheet } from './screens/Earlier';
+import { ReviewScreen } from './screens/Review';
+import { SettingsScreen } from './screens/Settings';
+import {
+  BOUND_USER, IMPORT_SCOPE, LockedLedgerError, chooseEarlierLedgers, divergentCopies, earlierLedgers, eraseLocalLedger, importStatement, keepCopy,
+  ledgerRunner, linkEarlier, retryEarlier, statements, withLedger, type CopyChoice, type EarlierLedger, type LinkReport,
 } from './storage';
-import {
-  Banner, Button, Chips, Field, NavBar, Pill, Segmented, formatAmount, formatCents, monthTitle, shortDate, toCents, useTheme,
-  type BannerTone,
-} from './ui';
+import type { SyncEngine } from './sync/engine';
+import { Banner, Button, TabBar, useTheme, type BannerTone } from './ui';
+import { createEngine, useLedger, type Draft } from './useLedger';
 
 const pdf = requireNativeModule<{ read(uri: string): Promise<{ id: string; text: string }> }>('StatementPdf');
 
-const LOCAL_SCOPE = 'device';
-const isStatementAccount = (value: string): boolean => validAccount(value) && /^(Assets|Liabilities):/.test(value);
-const plural = (count: number, word: string): string => `${count} ${word}${count === 1 ? '' : 's'}`;
+const account = new Account(expoFetch as unknown as Fetch, passkeys);
+const preferences = new OpLog(withLedger);
+// Saves each entry sheet at most once.
+const sheets = new SheetSaver();
 
+type Tab = 'ledger' | 'review' | 'budgets' | 'activity' | 'settings';
 type Phase = 'loading' | 'locked' | 'ready';
-type Busy = 'import' | 'post' | 'sync' | 'mode' | 'auth' | 'signout' | null;
 type Notice = { tone: BannerTone; text: string } | null;
 
-interface DraftRow extends StatementRow {
-  excluded?: boolean;
+// What linking earlier ledgers did, for a notice.
+function linkedText(report: LinkReport): string | null {
+  const parts = [
+    report.imported ? `${plural(report.imported, 'earlier statement')} added.` : '',
+    report.failed ? `${plural(report.failed, 'statement')} could not be added; see Settings.` : '',
+    report.divergent ? `${plural(report.divergent, 'statement')} has another copy with different rows; pick one in Review.` : '',
+  ].filter(Boolean);
+  return parts.length ? parts.join(' ') : null;
 }
-
-// A statement being imported: the PDF's text, the details entered on the setup
-// screen, and (after "Find transactions") the parsed rows under review.
-interface Draft {
-  id: string;
-  text: string;
-  source: string;
-  currency: string;
-  order: DateOrder;
-  detected: DateOrder | 'ISO' | null;
-  rows: DraftRow[] | null;
-  skipped: number;
-}
-
-interface ReviewDraft extends Draft {
-  rows: DraftRow[];
-}
-
-type SetDraft = Dispatch<SetStateAction<Draft | null>>;
 
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
-
-function BottomBar({ children }: { children: ReactNode }) {
-  const { s } = useTheme();
-  const insets = useSafeAreaInsets();
-  return <View style={[s.bottomBar, { paddingBottom: Math.max(insets.bottom, 12) }]}>{children}</View>;
-}
 
 export default function App() {
   const { c, dark } = useTheme();
@@ -71,30 +73,143 @@ export default function App() {
 }
 
 function Ledger() {
+  const insets = useSafeAreaInsets();
   const [phase, setPhase] = useState<Phase>('loading');
   const [lockReason, setLockReason] = useState('');
-  const [mode, setMode] = useState<LedgerMode>('local');
-  const [profile, setProfile] = useState<Profile | null>(null);
-  const [showSync, setShowSync] = useState(false);
-  const [busy, setBusy] = useState<Busy>(null);
+  const [engine, setEngine] = useState<SyncEngine | null>(null);
+  const [session, setSession] = useState<Session | null>(null);
+  const [tab, setTab] = useState<Tab>('ledger');
+  const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<Notice>(null);
-  const [items, setItems] = useState<Statement[]>([]);
-  const [conflicts, setConflicts] = useState(0);
-  const [draft, setDraft] = useState<Draft | null>(null);
+  const [sheet, setSheet] = useState<Sheet | null>(null);
+  const [sheetError, setSheetError] = useState<string | null>(null);
+  const [importDraft, setImportDraft] = useState<ImportDraft | null>(null);
+  const [server, setServer] = useState(DEFAULT_SERVER);
+  const [pendingEmail, setPendingEmail] = useState<string | null>(null);
+  // The signed-in account's server data (inbox, activity, settings, resolutions), for one
+  // credential generation and one ledger. Replaced, and so emptied, at every switch.
+  const accountData = useRef<AccountData | null>(null);
+  const [view, setView] = useState<AccountView>(EMPTY_VIEW);
+  const [earlier, setEarlier] = useState<EarlierLedger[]>([]);
+  const [copies, setCopies] = useState<{ id: string; copies: CopyChoice[] }[]>([]);
+  // The first sign-in on a device with earlier ledgers: which to link, before sync starts.
+  const [linking, setLinking] = useState<{ credentials: Credentials; who: string; ledgers: EarlierLedger[] } | null>(null);
   const [defaults, setDefaults] = useState<{ source: string; currency: string; order: DateOrder }>({ source: '', currency: '', order: 'MDY' });
   const active = useRef(false);
   const share = useIncomingShare();
-  // Without an account there is no server to talk to: the device ledger is the only ledger.
-  const synced = mode === 'synced' && !!profile;
-  const scope = phase !== 'ready' ? null : synced ? profile.scope : LOCAL_SCOPE;
+  const data = useLedger(engine);
+
+  const syncFailed = useCallback((error: unknown) => {
+    if (error instanceof StaleSessionError) return;
+    if (error instanceof SignedOutError) setNotice({ tone: 'warning', text: error.message });
+    else if (!(error instanceof NetworkError)) setNotice({ tone: 'error', text: `Sync failed. ${message(error)}` });
+  }, []);
+
+  const loadEarlier = useCallback(async () => {
+    const [ledgers, groups] = await Promise.all([earlierLedgers(), divergentCopies()]);
+    setEarlier(ledgers);
+    setCopies(groups);
+  }, []);
+
+  // Opens the account data for the current credentials and ledger, closing the previous
+  // one: its work still running stops, and the screens start empty. `fresh` after the
+  // ledger was replaced, for the same account.
+  const openAccountData = useCallback((fresh = false): AccountData | null => {
+    const credentials = account.credentials();
+    const current = accountData.current;
+    if (!fresh && current && !current.isClosed && current.credentials.generation === credentials?.generation) return current;
+    current?.close();
+    const next = credentials ? new AccountData(account, credentials, ledgerRunner()) : null;
+    accountData.current = next;
+    setView(next?.view ?? EMPTY_VIEW);
+    next?.subscribe(setView);
+    return next;
+  }, []);
+
+  // Sync for one credential generation: its transport refuses to work for any other.
+  const start = useCallback((target: SyncEngine, credentials: Credentials) => {
+    if (account.credentials()?.generation !== credentials.generation) return;
+    target.setTransport(new HttpTransport(account, credentials));
+    // This ledger now belongs to the account: its email resolutions may be sent.
+    const data = openAccountData();
+    if (data?.credentials.generation === credentials.generation) void data.bind();
+    target.syncSoon().catch(syncFailed);
+  }, [syncFailed, openAccountData]);
+
+  // Starts syncing for the signed-in account. A round of the previous account is stopped
+  // first. Sync waits while this ledger belongs to another account, and at the first
+  // sign-in until the user has said which earlier ledgers belong to this one.
+  const connect = useCallback(async (target: SyncEngine) => {
+    await target.detach();
+    const credentials = account.credentials();
+    if (!credentials) return;
+    const bound = await preferences.preference(BOUND_USER);
+    if (bound && bound !== credentials.userId) {
+      Alert.alert('This iPhone’s ledger belongs to another account',
+        'Entries made here only sync with the account they were made for. Erase this iPhone’s ledger to use the account you signed in to.', [
+          { text: 'Sign out', style: 'cancel', onPress: () => { account.signOut().catch(() => {}); } },
+          { text: 'Erase and continue', style: 'destructive', onPress: () => {
+            // Nothing may still be writing to the ledger that is about to be erased.
+            target.detach().then(eraseLocalLedger).then(boot).catch((error: unknown) => setNotice({ tone: 'error', text: message(error) }));
+          } },
+        ]);
+      return;
+    }
+    if (!bound) {
+      const undecided = (await earlierLedgers()).filter((ledger) => ledger.choice === null);
+      if (undecided.length) {
+        setLinking({ credentials, who: account.session?.email ?? 'this account', ledgers: undecided });
+        return;
+      }
+      await preferences.setPreference(BOUND_USER, credentials.userId);
+    }
+    start(target, credentials);
+  }, [start]);
+
+  async function finishLinking(choices: Map<string, LegacyChoice>) {
+    if (!engine || !linking) return;
+    const { credentials } = linking;
+    await perform(async () => {
+      // The user may have signed out while choosing: then nothing was decided.
+      if (account.credentials()?.generation !== credentials.generation) {
+        setLinking(null);
+        return;
+      }
+      // The choices are recorded for this account, binding the ledger to it, before any
+      // conversion: if it is interrupted, it resumes for this account only.
+      await chooseEarlierLedgers(choices, credentials.userId);
+      const text = linkedText(await linkEarlier(engine));
+      if (text) setNotice({ tone: 'info', text });
+      start(engine, credentials);
+      setLinking(null);
+      await loadEarlier();
+    });
+  }
 
   async function boot() {
     setPhase('loading');
     try {
-      const [session, saved] = await Promise.all([storedProfile().catch(() => null), loadMode()]);
-      setProfile(session);
-      setMode(saved === 'synced' && session ? 'synced' : 'local');
+      const next = createEngine();
+      await next.rebase();
+      // Finish linking earlier ledgers the user chose, if the app stopped part way.
+      const report = await linkEarlier(next).catch((error: unknown) => {
+        setNotice({ tone: 'warning', text: `Earlier ledgers could not be added. ${message(error)}` });
+        return null;
+      });
+      const text = report && linkedText(report);
+      if (text) setNotice({ tone: 'info', text });
+      await loadEarlier();
+      const current = await account.load().catch(() => null);
+      if (!current && !text && (await earlierLedgers()).some((ledger) => ledger.choice === null)) {
+        setNotice({ tone: 'info', text: 'Ledgers from an earlier version of the app are in Settings, under Earlier ledgers. Add them there, or when you sign in.' });
+      }
+      setSession(current);
+      openAccountData(true);
+      if (current) setServer(current.server);
+      setPendingEmail((await account.pendingLink().catch(() => null))?.email ?? null);
+      setEngine(next);
       setPhase('ready');
+      await connect(next);
     } catch (error) {
       if (error instanceof LockedLedgerError) {
         setLockReason(error.message);
@@ -108,52 +223,158 @@ function Ledger() {
 
   useEffect(() => { boot(); }, []);
 
-  useEffect(() => {
-    let current = true;
-    setItems([]);
-    setConflicts(0);
-    if (scope) Promise.all([statements(scope), conflictCount(scope)]).then(([records, count]) => {
-      if (current) { setItems(records); setConflicts(count); }
-    }).catch((error: unknown) => { if (current) setNotice({ tone: 'error', text: message(error) }); });
-    return () => { current = false; };
-  }, [scope]);
+  // A revoked session stops sync, and drops a retry that was waiting; the ledger stays.
+  useEffect(() => account.subscribe((next) => {
+    setSession(next);
+    openAccountData();
+    if (!next) {
+      engine?.detach().catch(() => {});
+      setLinking(null);
+    }
+  }), [engine, openAccountData]);
 
-  async function perform(key: Exclude<Busy, null>, work: () => Promise<void>) {
+  // After each sync that completes, resolve the emails whose entries are now on the server.
+  useEffect(() => {
+    if (!engine) return;
+    let last = engine.status.lastSyncedAt;
+    return engine.subscribe(() => {
+      const { phase, lastSyncedAt } = engine.status;
+      if (phase === 'idle' && lastSyncedAt !== last) {
+        last = lastSyncedAt;
+        accountData.current?.flushResolutions().catch(() => {});
+      }
+    });
+  }, [engine]);
+
+  // Sync when the app comes to the foreground, and retry at once when the network comes back.
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', (state) => {
+      if (state === 'active' && engine?.online) engine.syncSoon().catch(syncFailed);
+    });
+    const network = Network.addNetworkStateListener(({ isConnected, isInternetReachable }) => {
+      if (isConnected && isInternetReachable !== false) engine?.nudge();
+    });
+    return () => {
+      subscription.remove();
+      network.remove();
+    };
+  }, [engine, syncFailed]);
+
+  async function perform(work: () => Promise<void>) {
     if (active.current) return;
     active.current = true;
-    setBusy(key);
+    setBusy(true);
     setNotice(null);
     try { await work(); }
-    catch (error) { setNotice({ tone: 'error', text: message(error) }); }
-    finally { active.current = false; setBusy(null); }
+    catch (error) { setNotice({ tone: error instanceof SignedOutError ? 'warning' : 'error', text: message(error) }); }
+    finally { active.current = false; setBusy(false); }
   }
 
-  async function read(uri: string) {
+  async function signedIn(next: Session) {
+    setSession(next);
+    setPendingEmail(null);
+    setNotice({ tone: 'success', text: `Signed in${next.email ? ` as ${next.email}` : ''}. Syncing…` });
+    if (engine) await connect(engine);
+  }
+
+  // Magic links arrive as universal links, at launch or while the app runs. They are
+  // handled once the ledger is open, and each only once: a link works a single time.
+  const launchLinkHandled = useRef(false);
+  useEffect(() => {
+    if (!engine) return;
+    const open = (url: string | null) => {
+      if (url && isMagicLink(url)) {
+        setTab('settings');
+        perform(async () => signedIn(await account.completeMagicLink(url)));
+      }
+    };
+    if (!launchLinkHandled.current) {
+      launchLinkHandled.current = true;
+      Linking.getInitialURL().then(open).catch(() => {});
+    }
+    const subscription = Linking.addEventListener('url', ({ url }) => {
+      if (url.startsWith('peanutcount://expo-sharing')) share.refreshSharePayloads();
+      else open(url);
+    });
+    return () => subscription.remove();
+  }, [share.refreshSharePayloads, engine]);
+
+  // The server-side email features, loaded when a screen that shows them opens.
+  const loadRemote = useCallback(async () => {
+    await accountData.current?.load();
+  }, []);
+  const moreEmails = () => perform(async () => { await accountData.current?.moreInbox(); });
+  const moreActivity = () => perform(async () => { await accountData.current?.moreActivity(); });
+
+  useEffect(() => {
+    if (session && (tab === 'settings' || tab === 'review' || tab === 'activity')) loadRemote().catch(() => {});
+  }, [session, tab, loadRemote]);
+
+  // Queues local changes. Errors from the checks are shown, and nothing is queued.
+  const submit = (ops: () => Op[], done?: string) => perform(async () => {
+    if (!engine) return;
+    await engine.submit(ops);
+    if (done) setNotice({ tone: 'success', text: done });
+  });
+
+  // Saves the open sheet. A sheet saves once: taps while it is being written do nothing.
+  async function saveSheet(form: EntryForm, flag: '*' | '!') {
+    if (!engine || !sheet) return;
+    setSheetError(null);
+    try {
+      if (!(await sheets.save(engine, sheet, form, flag))) return;
+      if (sheet.kind === 'new') setDefaults((previous) => ({ ...previous, source: form.source, currency: form.currency }));
+      if (sheet.kind === 'email') {
+        accountData.current?.forgetEmail(sheet.email.fingerprint);
+        // The server resolves the email only once the entry is there: push now if online.
+        if (engine.online) engine.syncSoon().catch(syncFailed);
+      }
+      setSheet(null);
+      setNotice(null);
+    } catch (error) {
+      setSheetError(message(error));
+    }
+  }
+
+  function openItem(item: HomeItem) {
+    const { transaction: entry } = item;
+    const draft = data.drafts.find((candidate) => candidate.id === entry.id);
+    if (draft) return editDraft(draft);
+    if (entry.type === 'reverse') return;
+    Alert.alert(item.title, 'Confirmed entries can’t be edited. Reverse it to cancel it in the ledger, then add a corrected entry.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Reverse', style: 'destructive', onPress: () => submit(() => [createOp({ type: 'reverse', date: today(), target: entry.id })], 'Reversed.') },
+    ]);
+  }
+
+  function editDraft(draft: Draft) {
+    const initial = formOf(draft.entry);
+    if (!initial) {
+      Alert.alert('This entry has more than two postings', 'Confirm or void it here, or edit it in your Beancount tools.');
+      return;
+    }
+    setSheetError(null);
+    setSheet({ kind: 'edit', draft, initial });
+  }
+
+  async function readPdf(uri: string) {
     const document = await pdf.read(uri);
     const detected = detectDateOrder(document.text);
-    setDraft({
+    setImportDraft({
       ...document, ...defaults, detected, rows: null, skipped: 0,
       order: detected === 'DMY' || detected === 'MDY' ? detected : defaults.order,
     });
   }
 
   useEffect(() => {
-    const subscription = Linking.addEventListener('url', ({ url }) => {
-      if (url.startsWith('peanutcount://expo-sharing')) share.refreshSharePayloads();
-    });
-    return () => subscription.remove();
-  }, [share.refreshSharePayloads]);
-
-  useEffect(() => {
-    if (!scope || draft || active.current || share.isResolving) return;
-    const resolved = share.resolvedSharedPayloads.find((item) =>
-      item.contentType === 'file' && item.contentUri?.startsWith('file:'));
+    if (phase !== 'ready' || importDraft || active.current || share.isResolving) return;
+    const resolved = share.resolvedSharedPayloads.find((item) => item.contentType === 'file' && item.contentUri?.startsWith('file:'));
     const raw = share.sharedPayloads.find((item) => item.shareType === 'file' && item.value.startsWith('file:'));
     const uri = resolved?.contentUri ?? raw?.value;
     if (uri) {
-      setShowSync(false);
-      perform('import', async () => {
-        try { await read(uri); }
+      setTab('ledger');
+      perform(async () => {
+        try { await readPdf(uri); }
         finally {
           share.clearSharedPayloads();
           share.refreshSharePayloads();
@@ -164,88 +385,59 @@ function Ledger() {
       share.clearSharedPayloads();
       share.refreshSharePayloads();
     }
-  }, [scope, busy, draft, share.sharedPayloads, share.isResolving, share.error, share.resolvedSharedPayloads]);
+  }, [phase, busy, importDraft, share.sharedPayloads, share.isResolving, share.error, share.resolvedSharedPayloads]);
 
-  async function selectMode(next: LedgerMode) {
-    await saveMode(next);
-    setMode(next);
-  }
-
-  async function refresh(target: string) {
-    const [records, count] = await Promise.all([statements(target), conflictCount(target)]);
-    setItems(records);
-    setConflicts(count);
-  }
-
-  async function synchronize(session: Profile) {
-    try {
-      await syncStatements(session);
-    } finally {
-      await refresh(session.scope);
-    }
-  }
+  const [known, setKnown] = useState<{ sources: string[]; currencies: string[] }>({ sources: [], currencies: [] });
+  useEffect(() => {
+    if (!importDraft) return;
+    statements(IMPORT_SCOPE).then((items) => setKnown({
+      sources: [...new Set(items.map((statement) => statement.source))].slice(0, 6),
+      currencies: [...new Set(items.map((statement) => statement.currency))].slice(0, 4),
+    })).catch(() => {});
+  }, [!importDraft]);
 
   function preview() {
-    if (!draft) return;
-    const source = draft.source.trim();
-    const currency = draft.currency.trim().toUpperCase();
+    if (!importDraft) return;
+    const source = importDraft.source.trim();
+    const currency = importDraft.currency.trim().toUpperCase();
     try {
-      const { rows, skipped } = parseStatement(draft.text, currency, draft.order);
+      const { rows, skipped } = parseStatement(importDraft.text, currency, importDraft.order);
       if (!rows.length) throw new Error('No supported transaction rows found. Check the date format and currency.');
       if (rows.length > 500) throw new Error('Choose a statement with at most 500 transaction rows.');
       setNotice(null);
-      setDraft({ ...draft, source, currency, rows, skipped });
+      setImportDraft({ ...importDraft, source, currency, rows, skipped });
     } catch (error) { setNotice({ tone: 'error', text: message(error) }); }
   }
 
-  async function post(draft: ReviewDraft, scope: string) {
-    const rows = draft.rows.filter((row) => !row.excluded).map(({ excluded: _, ...row }) => ({
-      ...row, account: row.account.trim(),
-    }));
+  async function post(draft: ReviewDraft) {
+    if (!engine) return;
+    const rows = draft.rows.filter((row) => !row.excluded).map(({ excluded: _, ...row }) => ({ ...row, account: row.account.trim() }));
     if (!rows.length || rows.some((row) => !validAccount(row.account) || row.account === draft.source)) {
       throw new Error('Select at least one transaction and enter a different valid account for every row.');
     }
-    await addStatement(scope, { id: draft.id, source: draft.source, currency: draft.currency, rows }, synced);
+    await importStatement(engine, { id: draft.id, source: draft.source, currency: draft.currency, rows });
     setDefaults({ source: draft.source, currency: draft.currency, order: draft.order });
-    setDraft(null);
-    await refresh(scope);
-    const added = `Added ${plural(rows.length, 'transaction')}.`;
-    if (!synced) {
-      setNotice({ tone: 'success', text: added });
-      return;
-    }
-    try {
-      await synchronize(profile);
-      setNotice({ tone: 'success', text: `${added} Synced.` });
-    } catch (error) {
-      setNotice({ tone: 'warning', text: `${added} Saved on this iPhone; upload will retry on the next sync. ${message(error)}` });
-    }
+    setImportDraft(null);
+    setNotice({ tone: 'success', text: `Added ${plural(rows.length, 'transaction')}.${engine.online ? ' Syncing…' : ''}` });
   }
-
-  const known = useMemo(() => ({
-    sources: [...new Set(items.map((statement) => statement.source))].slice(0, 6),
-    currencies: [...new Set(items.map((statement) => statement.currency))].slice(0, 4),
-  }), [items]);
 
   if (phase === 'loading') return <View style={{ flex: 1, justifyContent: 'center' }}><ActivityIndicator /></View>;
 
   if (phase === 'locked') return <LockedScreen reason={lockReason} onErase={async () => {
+    await engine?.detach();
     await eraseLocalLedger();
     await boot();
   }} />;
 
   const banner = notice ? <Banner tone={notice.tone} text={notice.text} onDismiss={() => setNotice(null)} /> : null;
 
-  // Past the loading and locked phases, the ledger scope is always known.
-  if (!scope) return null;
-
-  if (draft?.rows) {
-    const review: ReviewDraft = { ...draft, rows: draft.rows };
-    return <ReviewScreen
-      draft={review} setDraft={setDraft} banner={banner} busy={busy}
-      onBack={() => { setNotice(null); setDraft({ ...review, rows: null }); }}
+  if (importDraft?.rows) {
+    const review: ReviewDraft = { ...importDraft, rows: importDraft.rows };
+    return <ImportReviewScreen
+      draft={review} setDraft={setImportDraft} banner={banner} busy={busy}
+      onBack={() => { setNotice(null); setImportDraft({ ...review, rows: null }); }}
       onSubmit={() => {
-        const confirm = () => perform('post', () => post(review, scope));
+        const confirm = () => perform(() => post(review));
         if (review.skipped) Alert.alert('Import the parsed transactions?', `${plural(review.skipped, 'dated line')} could not be read and will be left out.`, [
           { text: 'Cancel', style: 'cancel' }, { text: 'Import', onPress: confirm },
         ]);
@@ -254,405 +446,222 @@ function Ledger() {
     />;
   }
 
-  if (draft) return <SetupScreen
-    draft={draft} setDraft={setDraft} known={known} banner={banner}
-    onCancel={() => { setNotice(null); setDraft(null); }}
+  if (importDraft) return <SetupScreen
+    draft={importDraft} setDraft={setImportDraft} known={known} banner={banner}
+    onCancel={() => { setNotice(null); setImportDraft(null); }}
     onContinue={preview}
   />;
 
-  return <>
-    <HomeScreen
-      items={items} synced={synced} profile={profile} conflicts={conflicts} busy={busy} banner={banner}
-      onImport={() => perform('import', async () => {
-        const result = await DocumentPicker.getDocumentAsync({ type: 'application/pdf', copyToCacheDirectory: true });
-        if (!result.canceled) await read(result.assets[0].uri);
-      })}
-      onOpenSync={() => { setNotice(null); setShowSync(true); }}
-      onSync={() => perform('sync', async () => {
-        if (!profile) return;
-        await synchronize(profile);
-        setNotice({ tone: 'success', text: 'Up to date.' });
-      })}
-      onResolve={() => Alert.alert('Use the server copies?', 'This iPhone’s versions of the conflicting imports will be archived on this device.', [
-        { text: 'Cancel', style: 'cancel' },
-        { text: 'Use server copies', onPress: () => perform('sync', async () => {
-          if (!profile) return;
-          await resolveConflicts(scope);
-          await synchronize(profile);
-        }) },
-      ])}
-    />
-    <SyncSheet
-      visible={showSync} onClose={() => setShowSync(false)}
-      profile={profile} synced={synced} busy={busy} banner={banner}
-      onSync={() => perform('sync', async () => {
-        if (!profile) return;
-        await synchronize(profile);
-        setNotice({ tone: 'success', text: 'Up to date.' });
-      })}
-      onSelectLedger={(next) => perform('mode', () => selectMode(next))}
-      onAuthenticate={(kind, address, username, password) => perform('auth', async () => {
-        const session = await account(kind, address, username, password);
-        setProfile(session);
-        await selectMode('synced');
-        setShowSync(false);
-        await synchronize(session);
-      })}
-      onSignOut={() => Alert.alert('Sign out?', 'The synced ledger stays on the server. This iPhone switches back to its encrypted on-device ledger.', [
-        { text: 'Cancel', style: 'cancel' },
-        { text: 'Sign out', style: 'destructive', onPress: () => perform('signout', async () => {
-          await clearProfile();
-          setProfile(null);
-          await selectMode('local');
-        }) },
-      ])}
-    />
-  </>;
-}
+  const { status } = data;
+  const syncing = status.phase === 'syncing';
+  const waiting = status.pending ? `${status.pending} waiting to sync` : '';
+  const statusLabel = status.fault ? 'Sync paused · update the app'
+    : !session ? 'On this iPhone only'
+      : status.phase === 'offline' ? `Offline${waiting ? ` · ${waiting}` : ''}`
+        : syncing ? 'Syncing…' : waiting || `Synced${session.email ? ` · ${session.email}` : ''}`;
+  const statusLine = [
+    status.lastSyncedAt ? `Last synced ${new Date(status.lastSyncedAt).toLocaleTimeString()}.` : 'Not synced yet.',
+    waiting ? `${waiting}.` : '',
+    status.phase === 'offline' ? 'The server can’t be reached; changes stay on this iPhone until it can.' : '',
+    status.phase === 'error' && status.message ? status.message : '',
+    status.retryAt && !syncing ? `Trying again at ${new Date(status.retryAt).toLocaleTimeString()}.` : '',
+  ].filter(Boolean).join(' ');
+  const reviewCount = data.drafts.length + data.conflicts.length + view.emails.length;
+  const syncNow = () => engine?.sync().then(() => setNotice({ tone: 'success', text: 'Up to date.' })).catch(syncFailed);
+  const lastCurrency = data.transactions.find((item) => item.lines.length)?.lines[0].currency;
 
-function HomeScreen({ items, synced, profile, conflicts, busy, banner, onImport, onOpenSync, onSync, onResolve }: {
-  items: Statement[];
-  synced: boolean;
-  profile: Profile | null;
-  conflicts: number;
-  busy: Busy;
-  banner: ReactElement | null;
-  onImport: () => void;
-  onOpenSync: () => void;
-  onSync: () => void;
-  onResolve: () => void;
-}) {
-  const { c, s } = useTheme();
-  const rows = useMemo(() => items
-    .flatMap((statement) => statement.rows.map((row, index) => ({
-      ...row, source: statement.source, currency: statement.currency, key: `${statement.id}:${index}`,
-    })))
-    .sort((a, b) => b.date.localeCompare(a.date)), [items]);
-  const [chosenMonth, setMonth] = useState<string | null>(null);
-  const [currency, setCurrency] = useState<string | null>(null);
-  const first = rows.at(-1)?.date.slice(0, 7);
-  const last = rows[0]?.date.slice(0, 7);
-  // Follow the newest month by default, and again after an import adds a newer one.
-  const month = chosenMonth && first && last && chosenMonth >= first && chosenMonth <= last ? chosenMonth : last;
-  useEffect(() => { setMonth(null); }, [last]);
-  // The list shows the month picked in the spending card, so the two always agree.
-  const sections = useMemo(() => {
-    const data = rows.filter((row) => row.date.startsWith(month ?? ''));
-    return month ? [{ title: monthTitle(`${month}-01`), data }] : [];
-  }, [rows, month]);
-  const accounts = new Set(items.map((statement) => statement.source)).size;
+  let screen: ReactNode;
+  switch (tab) {
+    case 'ledger':
+      screen = <HomeScreen items={data.transactions} statusLabel={statusLabel} synced={!!session} reviewCount={reviewCount}
+        busy={busy} banner={banner} refreshing={syncing} onSync={syncNow} onReview={() => { setNotice(null); setTab('review'); }} onOpen={openItem}
+        onAdd={() => {
+          setSheetError(null);
+          setSheet({ kind: 'new', initial: blankForm({ ...(defaults.source ? { source: defaults.source } : {}), currency: defaults.currency || lastCurrency || 'SGD' }) });
+        }}
+        onImport={() => perform(async () => {
+          const result = await DocumentPicker.getDocumentAsync({ type: 'application/pdf', copyToCacheDirectory: true });
+          if (!result.canceled) await readPdf(result.assets[0].uri);
+        })} />;
+      break;
+    case 'review':
+      screen = <ReviewScreen synced={!!session} state={data.state} drafts={data.drafts} conflicts={data.conflicts} emails={view.emails} emailsNote={view.emailsNote}
+        moreEmails={!!view.inboxMore} failedResolutions={view.failedResolutions} banner={banner} busy={busy}
+        copies={<DivergentCopies groups={copies} labels={new Map(earlier.map(({ scope, label }) => [scope, label]))} busy={busy}
+          onKeep={(id, scope) => perform(async () => {
+            if (!engine) return;
+            await keepCopy(engine, id, scope);
+            await loadEarlier();
+          })} />}
+        onMoreEmails={moreEmails}
+        onRetryResolution={(resolution) => perform(async () => { await accountData.current?.retryResolution(resolution.fingerprint); })}
+        onDismissResolution={(resolution) => perform(async () => { await accountData.current?.dismissResolution(resolution.fingerprint); })}
+        onConfirm={(draft) => submit(() => [amendOp(draft.id, { ...draft.entry, flag: undefined })], 'Confirmed.')}
+        onEdit={editDraft}
+        onVoid={(draft) => Alert.alert('Void this entry?', 'It leaves your balances and budgets. The record stays in the history.', [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Void', style: 'destructive', onPress: () => submit(() => [voidOp(draft.id)], 'Voided.') },
+        ])}
+        onMerge={(keep, absorb) => submit(() => [mergeOp(keep, absorb)], 'Merged.')}
+        onKeepBoth={(draft) => submit(() => [dismissDuplicateOp(draft.id)])}
+        onUndoMerge={(mergeOp) => submit(() => [unmergeOp(mergeOp)], 'Merge undone. Both entries are back.')}
+        onRetry={(op) => perform(async () => { await engine?.retry([op.opId]); })}
+        onDiscard={(op) => Alert.alert('Discard this change?', 'It was never saved on the server and will be removed from this iPhone.', [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Discard', style: 'destructive', onPress: () => perform(async () => {
+            await engine?.discard([op.opId]);
+            // An email filled in by this change is back in the inbox.
+            if (session) await loadRemote();
+          }) },
+        ])}
+        onEditRejected={(op) => {
+          const parsed = readOp(op.body);
+          const initial = parsed.op === 'create' && parsed.entry.type === 'transaction' ? formOf(parsed.entry) : null;
+          if (!initial) return;
+          setSheetError(null);
+          setSheet({ kind: 'rejected', op, initial });
+        }}
+        onFillEmail={(email) => {
+          setSheetError(null);
+          setSheet({ kind: 'email', email, initial: blankForm({ date: email.received_at.slice(0, 10), currency: lastCurrency || 'SGD' }) });
+        }}
+        onIgnoreEmail={(email) => perform(async () => {
+          const current = accountData.current;
+          if ((await current?.call((remote) => remote.dismissEmail(email.fingerprint).then(() => true))) === true) {
+            current!.forgetEmail(email.fingerprint);
+          }
+        })}
+        onReparseEmail={(email) => perform(async () => {
+          try {
+            const result = await accountData.current?.call((remote) => remote.reparseEmail(email.fingerprint));
+            if (!result) return;
+            const { status } = result;
+            setNotice(status === 'needs_review'
+              ? { tone: 'info', text: 'Read again, but it still needs you to fill it in.' }
+              : { tone: 'success', text: 'Read again with your current settings.' });
+          } catch (error) {
+            if (!(error instanceof HttpError && error.status === 404)) throw error;
+            setNotice({ tone: 'warning', text: 'The original email is no longer stored, so it can’t be read again.' });
+          }
+          await loadRemote();
+        })} />;
+      break;
+    case 'budgets':
+      screen = <BudgetsScreen lines={data.budgets} accounts={data.accounts} currency={lastCurrency || 'SGD'} banner={banner} busy={busy}
+        onSave={(form: BudgetForm, replaces) => {
+          const entry = budgetEntry(periodBounds(form.period, today()).start, form.account, form.period, { number: form.amount, currency: form.currency });
+          if (replaces) {
+            const date = data.state?.get(replaces)?.entry.date ?? entry.date;
+            submit(() => [amendOp(replaces, { ...entry, date })], 'Budget saved.');
+          } else submit(() => [createOp(entry)], 'Budget added.');
+        }}
+        onRemove={(line: BudgetLine) => Alert.alert(`Remove the ${line.account.replace(/^Expenses:/, '')} budget?`, undefined, [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Remove', style: 'destructive', onPress: () => submit(() => [voidOp(line.id)], 'Budget removed.') },
+        ])} />;
+      break;
+    case 'activity':
+      screen = <ActivityScreen synced={!!session} state={data.state} cards={activityCards(data.merges, view.activity)} remoteNote={view.activityNote}
+        more={!!view.activityMore} onMore={moreActivity} banner={banner} busy={busy}
+        onUndo={(undo) => submit(() => [undo], undo.op === 'unmerge' ? 'Merge undone. Both entries are back.' : 'Undone.')} />;
+      break;
+    case 'settings':
+      screen = <SettingsScreen session={session} statusLine={statusLine} server={server} setServer={setServer}
+        pendingEmail={pendingEmail} passkeys={!!passkeys} banner={banner}
+        remote={{ inboundAddress: view.inboundAddress, settings: view.settings, confirmations: view.confirmations, note: view.settingsNote, more: !!view.inboxMore }}
+        onMoreConfirmations={moreEmails} busy={busy} syncing={syncing}
+        earlier={<EarlierLedgersSection ledgers={earlier} busy={busy}
+          onLink={(ledger) => Alert.alert(`Add ${ledger.label} to this ledger?`, session
+            ? `Its statements are added to your ledger and synced to ${session.email ?? 'your account'}.`
+            : 'Its statements are added to your ledger on this iPhone, and synced once you sign in.', [
+            { text: 'Cancel', style: 'cancel' },
+            { text: 'Add', onPress: () => perform(async () => {
+              if (!engine) return;
+              // Signed in, for this account's ledger; signed out, on this iPhone until the first sign-in.
+              await chooseEarlierLedgers(new Map([[ledger.scope, 'linked']]), account.credentials()?.userId ?? null);
+              setNotice({ tone: 'info', text: linkedText(await linkEarlier(engine)) ?? 'Nothing new to add.' });
+              await loadEarlier();
+            }) },
+          ])}
+          onRetry={(ledger) => perform(async () => {
+            if (!engine) return;
+            setNotice({ tone: 'info', text: linkedText(await retryEarlier(engine, ledger.scope)) ?? 'Nothing new to add.' });
+            await loadEarlier();
+          })} />}
+        onPasskeySignIn={() => perform(async () => signedIn(await account.passkeySignIn(server)))}
+        onPasskeySignUp={() => perform(async () => signedIn(await account.passkeySignUp(server)))}
+        onRequestLink={(email) => perform(async () => {
+          await account.requestMagicLink(server, email);
+          setPendingEmail(email.trim().toLowerCase());
+          setNotice({ tone: 'info', text: `Check ${email.trim()} for a sign-in link. It works for 15 minutes, on this iPhone only.` });
+        })}
+        onUseLink={(link) => perform(async () => signedIn(await account.completeMagicLink(link)))}
+        onSync={syncNow}
+        onAddPasskey={() => perform(async () => {
+          await account.addPasskey();
+          setNotice({ tone: 'success', text: 'Passkey added.' });
+        })}
+        onSignOut={() => Alert.alert('Sign out?', 'Your ledger stays on this iPhone and on the server. Changes made while signed out sync when you sign in again.', [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Sign out', style: 'destructive', onPress: () => perform(async () => {
+            // Stop the running round before the credentials go.
+            await engine?.detach();
+            await account.signOut();
+          }) },
+        ])}
+        onCopy={(text) => { Clipboard.setStringAsync(text).then(() => setNotice({ tone: 'success', text: 'Copied.' })).catch(() => {}); }}
+        onRotate={() => Alert.alert('Use a new address?', 'Mail sent to the old address will no longer reach your ledger. Update your forwarding rules afterwards.', [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'New address', style: 'destructive', onPress: () => perform(async () => {
+            const current = accountData.current;
+            const address = await current?.call((remote) => remote.rotateInboundAddress());
+            if (address) current!.showAddress(address);
+          }) },
+        ])}
+        onOpenLink={(url) => { Linking.openURL(url).catch(() => {}); }}
+        onAutoMerge={(enabled) => perform(async () => {
+          const current = accountData.current;
+          if ((await current?.call((remote) => remote.setAutoMerge(enabled).then(() => true))) === true) current!.showSettings({ auto_merge: enabled });
+        })}
+        onSenders={(senders) => perform(async () => {
+          const current = accountData.current;
+          const stored = await current?.call((remote) => remote.setAllowedSenders(senders));
+          if (stored) current!.showSettings({ allowed_senders: stored });
+        })}
+        onHints={(hints) => perform(async () => {
+          const current = accountData.current;
+          const stored = await current?.call((remote) => remote.setAccountHints(hints));
+          if (stored) current!.showSettings({ account_hints: stored });
+        })}
+        onRules={(rules) => perform(async () => {
+          const current = accountData.current;
+          const stored = await current?.call((remote) => remote.setCategoryRules(rules));
+          if (stored) current!.showSettings({ category_rules: stored });
+        })}
+        onConfirmationDone={(confirmation) => perform(async () => {
+          const current = accountData.current;
+          if ((await current?.call((remote) => remote.dismissEmail(confirmation.fingerprint).then(() => true))) === true) {
+            current!.forgetConfirmation(confirmation.fingerprint);
+          }
+        })} />;
+      break;
+  }
 
-  const header = <View style={{ gap: 16, paddingTop: 8 }}>
-    <View style={[s.row, { alignItems: 'flex-start' }]}>
-      <View style={{ flex: 1, gap: 6 }}>
-        <Text style={s.largeTitle} accessibilityRole="header">Peanut Count</Text>
-        <View style={[s.row, { gap: 8, flexWrap: 'wrap' }]}>
-          <Pill label="Encrypted" />
-          <Pill tone={synced ? 'accent' : 'muted'} label={synced && profile ? `Synced · ${profile.username}` : 'On this iPhone only'} />
-        </View>
-      </View>
-      <View style={{ marginTop: 4 }}>
-        <Button compact variant="plain" label={profile ? 'Account' : 'Sync'} onPress={onOpenSync} />
-      </View>
-    </View>
-
-    <SpendingCard statements={items} month={month} first={first} last={last} onMonthChange={setMonth}
-      currency={currency} onCurrencyChange={setCurrency} />
-
-    <View style={{ gap: 8 }}>
-      <Button label="Import statement PDF" loading={busy === 'import'} disabled={!!busy} onPress={onImport} />
-      <Text style={[s.footnote, { textAlign: 'center' }]}>Or share a PDF to Peanut Count from Files, Mail or Safari.</Text>
-    </View>
-
-    {conflicts > 0 && <Banner tone="warning" text={`${plural(conflicts, 'import')} on this iPhone differ from the server copy.`}>
-      <Button compact variant="secondary" label="Use server copies" disabled={!!busy} onPress={onResolve} />
-    </Banner>}
-    {banner}
-  </View>;
-
-  return <SectionList
-    sections={sections}
-    keyExtractor={(item) => item.key}
-    contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: 48 }}
-    stickySectionHeadersEnabled={false}
-    refreshControl={synced ? <RefreshControl refreshing={busy === 'sync'} onRefresh={onSync} tintColor={c.muted} /> : undefined}
-    ListHeaderComponent={header}
-    ListEmptyComponent={<View style={{ marginTop: 16 }}><EmptyState synced={synced} /></View>}
-    renderSectionHeader={({ section }) => <View style={{ marginTop: 24, marginBottom: 8, gap: 2 }}>
-      <Text style={[s.sectionLabel, { marginTop: 0, marginBottom: 0 }]}>{section.title} transactions</Text>
-      {section.data.length === 0 && <Text style={[s.secondary, { marginLeft: 4, marginTop: 6 }]}>No transactions this month.</Text>}
-    </View>}
-    renderItem={({ item, index, section }) => <TransactionRow item={item} showSource={accounts > 1}
-      first={index === 0} last={index === section.data.length - 1} />}
-  />;
-}
-
-function Stat({ value, label }: { value: string; label: string }) {
-  const { s } = useTheme();
-  return <View style={s.stat}>
-    <Text style={s.statValue} numberOfLines={1} adjustsFontSizeToFit>{value}</Text>
-    <Text style={s.statLabel}>{label}</Text>
-  </View>;
-}
-
-type TransactionItem = StatementRow & { source: string; currency: string; key: string };
-
-function TransactionRow({ item, showSource, first, last }: { item: TransactionItem; showSource: boolean; first: boolean; last: boolean }) {
-  const { c, s } = useTheme();
-  const inflow = !item.amount.startsWith('-');
-  return <View style={{
-    backgroundColor: c.surface, paddingHorizontal: 16, paddingVertical: 12,
-    borderTopLeftRadius: first ? 16 : 0, borderTopRightRadius: first ? 16 : 0,
-    borderBottomLeftRadius: last ? 16 : 0, borderBottomRightRadius: last ? 16 : 0,
-    borderBottomWidth: last ? 0 : StyleSheet.hairlineWidth, borderBottomColor: c.border,
-  }} accessible accessibilityLabel={`${item.description}, ${shortDate(item.date)}, ${formatAmount(item.amount)} ${item.currency}, ${item.account}`}>
-    <View style={s.row}>
-      <View style={{ flex: 1, gap: 2 }}>
-        <Text style={s.headline} numberOfLines={1}>{item.description}</Text>
-        <Text style={s.footnote} numberOfLines={1}>{shortDate(item.date)} · {item.account}</Text>
-        {showSource && <Text style={s.footnote} numberOfLines={1}>{item.source}</Text>}
-      </View>
-      <View style={{ alignItems: 'flex-end' }}>
-        <Text style={[s.amount, inflow && { color: c.positive }]}>{formatAmount(item.amount)}</Text>
-        <Text style={s.footnote}>{item.currency}</Text>
-      </View>
-    </View>
-  </View>;
-}
-
-function EmptyState({ synced }: { synced: boolean }) {
-  const { s } = useTheme();
-  const steps = [
-    ['Import a statement', 'Choose a PDF above, or share one from another app. Text is read on this iPhone.'],
-    ['Confirm the account', 'Tell Peanut Count which account the statement belongs to.'],
-    ['Review and add', 'Check each transaction’s category before it goes into your ledger.'],
-  ];
-  return <View style={[s.card, { gap: 16 }]}>
-    <Text style={s.title}>Your ledger is empty</Text>
-    {steps.map(([title, body], index) => <View key={title} style={[s.row, { alignItems: 'flex-start' }]}>
-      <Text style={[s.statValue, { width: 24, fontSize: 17 }]}>{index + 1}</Text>
-      <View style={{ flex: 1, gap: 2 }}>
-        <Text style={s.headline}>{title}</Text>
-        <Text style={s.secondary}>{body}</Text>
-      </View>
-    </View>)}
-    {!synced && <Text style={s.footnote}>Everything stays encrypted on this iPhone. Sync is optional and off until you sign in.</Text>}
-  </View>;
-}
-
-function SetupScreen({ draft, setDraft, known, banner, onCancel, onContinue }: {
-  draft: Draft;
-  setDraft: SetDraft;
-  known: { sources: string[]; currencies: string[] };
-  banner: ReactElement | null;
-  onCancel: () => void;
-  onContinue: () => void;
-}) {
-  const { s } = useTheme();
-  const update = (patch: Partial<Draft>) => setDraft((previous) => previous && { ...previous, ...patch });
-  const source = draft.source.trim();
-  const currency = draft.currency.trim().toUpperCase();
-  const sourceInvalid = source.length > 0 && !isStatementAccount(source);
-  const ready = isStatementAccount(source) && currencyPattern.test(currency);
-  // Only ask about the date format when the statement's dates leave it open. When it
-  // is ambiguous, ask in the bottom bar, which rides above the keyboard and never scrolls away.
-  const dateFormat = draft.detected === 'ISO'
-    ? <Text style={s.footnote}>Dates on this statement use YYYY-MM-DD.</Text>
-    : <Segmented label="Date format on the statement" value={draft.order} onChange={(order) => update({ order })}
-      options={[{ value: 'MDY', label: 'MM/DD/YYYY' }, { value: 'DMY', label: 'DD/MM/YYYY' }]} />;
-  const ambiguous = !draft.detected;
-
-  return <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }}>
-    <NavBar left={<Button compact variant="plain" label="Cancel" onPress={onCancel} />} title="Import" />
-    <ScrollView contentContainerStyle={s.content} keyboardShouldPersistTaps="handled" keyboardDismissMode="interactive">
-      <View style={{ gap: 4, marginTop: 8 }}>
-        <Text style={s.eyebrow}>Step 1 of 2</Text>
-        <Text style={s.title}>Statement details</Text>
-        <Text style={s.secondary}>The PDF was read on this iPhone. It is never uploaded.</Text>
-      </View>
-
-      <View style={s.card}>
-        <Field label="Statement account" placeholder="Assets:Checking" value={draft.source}
-          onChangeText={(value) => update({ source: value })} invalid={sourceInvalid} returnKeyType="next"
-          hint={sourceInvalid ? 'Use an Assets: or Liabilities: account, e.g. Liabilities:CreditCard.' : 'The account this statement belongs to.'} />
-        <Chips values={known.sources.filter((value) => value !== source)} onSelect={(value) => update({ source: value })} />
-        <View style={s.divider} />
-        <Field label="Currency" placeholder="USD" value={draft.currency} maxLength={3}
-          onChangeText={(value) => update({ currency: value.toUpperCase() })} autoCapitalize="characters" returnKeyType="done" />
-        <Chips values={known.currencies.filter((value) => value !== currency)} onSelect={(value) => update({ currency: value })} />
-        {!ambiguous && <View style={s.divider} />}
-        {!ambiguous && dateFormat}
-        {!ambiguous && draft.detected !== 'ISO' && <Text style={s.footnote}>Detected from the dates on the statement.</Text>}
-      </View>
-      {banner}
-    </ScrollView>
-    <BottomBar>
-      {ambiguous && <View style={{ gap: 6, marginBottom: 4 }}>
-        {dateFormat}
-        <Text style={s.footnote}>Look for a date with a day above 12 to tell which format the statement uses.</Text>
-      </View>}
-      <Button label="Find transactions" disabled={!ready} onPress={onContinue} />
-    </BottomBar>
-  </KeyboardAvoidingView>;
-}
-
-function ReviewScreen({ draft, setDraft, banner, busy, onBack, onSubmit }: {
-  draft: ReviewDraft;
-  setDraft: SetDraft;
-  banner: ReactElement | null;
-  busy: Busy;
-  onBack: () => void;
-  onSubmit: () => void;
-}) {
-  const { c, s } = useTheme();
-  const included = draft.rows.filter((row) => !row.excluded);
-  const totals = included.reduce(([inflow, outflow], row) => {
-    const cents = toCents(row.amount);
-    return cents > 0n ? [inflow + cents, outflow] : [inflow, outflow + cents];
-  }, [0n, 0n]);
-  const rowInvalid = (row: DraftRow): boolean => !validAccount(row.account.trim()) || row.account.trim() === draft.source;
-  const invalid = included.filter(rowInvalid).length;
-  const edit = (index: number, patch: Partial<DraftRow>) => setDraft((previous) => previous?.rows ? {
-    ...previous,
-    rows: previous.rows.map((row, position) => position === index ? { ...row, ...patch } : row),
-  } : previous);
-
-  return <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }}>
-    <NavBar left={<Button compact variant="plain" label="‹ Back" disabled={!!busy} onPress={onBack} />} title="Review" />
-    <FlatList
-      data={draft.rows}
-      keyboardShouldPersistTaps="handled"
-      keyboardDismissMode="interactive"
-      contentContainerStyle={[s.content, { gap: 10 }]}
-      keyExtractor={(_, index) => String(index)}
-      ListHeaderComponent={<View style={{ gap: 16, marginTop: 8, marginBottom: 6 }}>
-        <View style={{ gap: 4 }}>
-          <Text style={s.eyebrow}>Step 2 of 2</Text>
-          <Text style={s.title}>{plural(draft.rows.length, 'transaction')} found</Text>
-          <Text style={s.secondary}>{draft.source} · {draft.currency}</Text>
-        </View>
-        <View style={[s.card, s.row, { gap: 0 }]}>
-          <Stat value={formatCents(totals[0])} label="Money in" />
-          <Stat value={formatCents(totals[1])} label="Money out" />
-        </View>
-        {draft.skipped > 0 && <Banner tone="warning"
-          text={`${plural(draft.skipped, 'dated line')} could not be read. Compare these transactions with the PDF before adding them.`} />}
-      </View>}
-      renderItem={({ item, index }) => {
-        const position = draft.rows.slice(0, index).filter((row) => !row.excluded).length;
-        const bad = !item.excluded && rowInvalid(item);
-        return <View style={[s.card, item.excluded && { opacity: 0.55 }]}>
-          <View style={[s.row, { alignItems: 'flex-start' }]}>
-            <View style={{ flex: 1, gap: 2 }}>
-              <Text style={s.headline} numberOfLines={2}>{item.description}</Text>
-              <Text style={s.footnote}>{shortDate(item.date)}, {item.date.slice(0, 4)}</Text>
-            </View>
-            <Text style={[s.amount, !item.amount.startsWith('-') && { color: c.positive }]}>{formatAmount(item.amount)}</Text>
-          </View>
-          {!item.excluded && <Field label="Category" placeholder="Expenses:Groceries" value={item.account} invalid={bad}
-            accessibilityLabel={`Category for ${item.description}`}
-            hint={bad ? 'Enter a valid account that differs from the statement account.'
-              : position === 0 ? 'The account this money came from or went to, e.g. Expenses:Dining.' : undefined}
-            onChangeText={(value) => edit(index, { account: value })} />}
-          <View style={s.row}>
-            <Text style={[s.secondary, { flex: 1 }]}>Include in ledger</Text>
-            <Switch value={!item.excluded} onValueChange={(value) => edit(index, { excluded: !value })}
-              trackColor={{ true: c.accent }} accessibilityLabel={`Include ${item.description}`} />
-          </View>
-        </View>;
-      }}
-      ListFooterComponent={banner}
-    />
-    <BottomBar>
-      {invalid > 0 && <Text style={[s.footnote, { textAlign: 'center', color: c.danger }]}>{plural(invalid, 'row')} need a valid account.</Text>}
-      <Button label={included.length ? `Add ${plural(included.length, 'transaction')}` : 'Select transactions to add'}
-        loading={busy === 'post'} disabled={!included.length || invalid > 0 || !!busy} onPress={onSubmit} />
-    </BottomBar>
-  </KeyboardAvoidingView>;
-}
-
-function SyncSheet({ visible, onClose, profile, synced, busy, banner, onSync, onSelectLedger, onAuthenticate, onSignOut }: {
-  visible: boolean;
-  onClose: () => void;
-  profile: Profile | null;
-  synced: boolean;
-  busy: Busy;
-  banner: ReactElement | null;
-  onSync: () => void;
-  onSelectLedger: (mode: LedgerMode) => void;
-  onAuthenticate: (kind: AuthMode, address: string, username: string, password: string) => void;
-  onSignOut: () => void;
-}) {
-  const { c, s } = useTheme();
-  return <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
-    <View style={[s.screen, { paddingTop: 8 }]}>
-      <NavBar title={profile ? 'Account' : 'Sync'} right={<Button compact variant="plain" label="Done" onPress={onClose} />} />
-      <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }}>
-        <ScrollView contentContainerStyle={[s.content, { paddingTop: 12 }]} keyboardShouldPersistTaps="handled">
-          <Text style={s.sectionLabel}>Storage</Text>
-          <View style={s.card}>
-            <Text style={s.headline}>Encrypted on this iPhone</Text>
-            <Text style={s.secondary}>
-              Your ledger is kept in an AES-256 encrypted database. Its key is generated on this iPhone and stored in the iOS Keychain.
-            </Text>
-          </View>
-
-          {profile ? <>
-            <Text style={s.sectionLabel}>Signed in</Text>
-            <View style={s.card}>
-              <View style={{ gap: 2 }}>
-                <Text style={s.headline}>{profile.username}</Text>
-                <Text style={s.secondary}>{profile.server.replace(/^https:\/\//, '')}</Text>
-              </View>
-              <Segmented label="Show ledger" value={synced ? 'synced' : 'local'} onChange={onSelectLedger}
-                options={[{ value: 'local', label: 'This iPhone' }, { value: 'synced', label: 'Synced' }]} />
-              <Text style={s.footnote}>
-                The on-device ledger and the synced ledger are kept apart. Imports made on this iPhone before signing in are never uploaded.
-              </Text>
-            </View>
-            {synced && <Button variant="secondary" label="Sync now" loading={busy === 'sync'} disabled={!!busy} onPress={onSync} />}
-            {banner}
-            <Button variant="destructive" label="Sign out" loading={busy === 'signout'} disabled={!!busy} onPress={onSignOut} />
-          </> : <>
-            <Text style={s.sectionLabel}>Sync</Text>
-            <View style={s.card}>
-              <Pill tone="muted" label="Off" />
-              <Text style={s.secondary}>
-                Without an account, Peanut Count never connects to a server. Your ledger works fully offline and stays on this iPhone.
-              </Text>
-              <Text style={s.secondary}>
-                To use the same ledger on several devices, sign in to a sync server you host.
-              </Text>
-            </View>
-            <AuthForm busy={busy} onSubmit={onAuthenticate} />
-            {banner}
-          </>}
-          <Text style={[s.footnote, { color: c.faint, textAlign: 'center' }]}>PDF statements are read on-device and are never uploaded.</Text>
-        </ScrollView>
-      </KeyboardAvoidingView>
-    </View>
-  </Modal>;
-}
-
-function AuthForm({ busy, onSubmit }: {
-  busy: Busy;
-  onSubmit: (kind: AuthMode, address: string, username: string, password: string) => void;
-}) {
-  const { s } = useTheme();
-  const [kind, setKind] = useState<AuthMode>('login');
-  const [address, setAddress] = useState('');
-  const [username, setUsername] = useState('');
-  const [password, setPassword] = useState('');
-  return <View style={s.card}>
-    <Segmented value={kind} onChange={setKind}
-      options={[{ value: 'login', label: 'Sign in' }, { value: 'signup', label: 'Create account' }]} />
-    <Field label="Sync server" placeholder="https://ledger.example.com" value={address} onChangeText={setAddress}
-      keyboardType="url" textContentType="URL" />
-    <Field label="Username" value={username} onChangeText={setUsername} textContentType="username" />
-    <Field label="Password" value={password} onChangeText={setPassword} secureTextEntry
-      textContentType={kind === 'signup' ? 'newPassword' : 'password'} />
-    <Button label={kind === 'signup' ? 'Create account and sync' : 'Sign in and sync'} loading={busy === 'auth'}
-      disabled={!address || !username || !password || !!busy} onPress={() => onSubmit(kind, address, username, password)} />
+  const sheetTitle = sheet?.kind === 'new' ? 'New transaction' : sheet?.kind === 'email' ? 'Fill in email' : 'Edit transaction';
+  return <View style={{ flex: 1 }}>
+    <View style={{ flex: 1 }}>{screen}</View>
+    <TabBar value={tab} onChange={(next) => { setNotice(null); setTab(next); }} bottomInset={insets.bottom} tabs={[
+      { value: 'ledger', label: 'Ledger' },
+      { value: 'review', label: 'Review', badge: reviewCount },
+      { value: 'budgets', label: 'Budgets' },
+      { value: 'activity', label: 'Activity' },
+      { value: 'settings', label: 'Settings' },
+    ]} />
+    {sheet && <EntrySheet visible title={sheetTitle} initial={sheet.initial} accounts={data.accounts} error={sheetError}
+      confirmLabel={sheet.kind === 'new' || sheet.kind === 'email' ? 'Save' : 'Save and confirm'}
+      draftLabel={sheet.kind === 'new' ? 'Save for review' : sheet.kind === 'edit' ? 'Save as draft' : undefined}
+      onCancel={() => setSheet(null)} onSave={saveSheet} />}
+    {linking && <LinkLedgersSheet who={linking.who} ledgers={linking.ledgers} busy={busy} onDone={(choices) => { void finishLinking(choices); }} />}
   </View>;
 }
 
@@ -667,7 +676,7 @@ function LockedScreen({ reason, onErase }: { reason: string; onErase: () => Prom
       This can happen after restoring from an unencrypted backup. Data in a synced account is safe on its server.
     </Text>
     <Button variant="destructive" label="Erase on-device ledger" loading={working} onPress={() => Alert.alert(
-      'Erase the on-device ledger?', 'Imports stored only on this iPhone will be permanently deleted.', [
+      'Erase the on-device ledger?', 'Entries stored only on this iPhone will be permanently deleted.', [
         { text: 'Cancel', style: 'cancel' },
         { text: 'Erase', style: 'destructive', onPress: async () => {
           setWorking(true);

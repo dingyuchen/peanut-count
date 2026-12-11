@@ -1,4 +1,8 @@
-use std::{net::SocketAddr, path::PathBuf};
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, LazyLock},
+};
 
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -8,6 +12,7 @@ use axum::{
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
+use peanut_core::ledger::Entry;
 use rmcp::{
     ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -23,7 +28,7 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-use crate::{ledger::Entry, store::Store};
+use crate::store::Store;
 
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_PAGE_SIZE: usize = 500;
@@ -54,13 +59,21 @@ struct PriceArgs {
     limit: Option<usize>,
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EntryArgs {
     /// Caller-generated UUID. Reuse it when retrying the same entry on this server.
     request_id: String,
     entry: Entry,
 }
+
+// The MCP v1 schema is a server API. Keep its advertised shape in sync with Entry.
+static ADD_ENTRY_SCHEMA: LazyLock<Arc<serde_json::Map<String, Value>>> = LazyLock::new(|| {
+    Arc::new(
+        serde_json::from_str(include_str!("mcp_add_entry.schema.json"))
+            .expect("valid add_entry JSON schema"),
+    )
+});
 
 #[tool_router]
 impl LedgerTools {
@@ -129,7 +142,8 @@ impl LedgerTools {
     }
 
     #[tool(
-        description = "Validate and record a ledger entry in local SQLite. The next sync submits it to libSQL.",
+        description = "Validate and record a ledger entry in local SQLite. The next sync submits it to the edge ledger.",
+        input_schema = Arc::clone(&ADD_ENTRY_SCHEMA),
         annotations(
             destructive_hint = false,
             idempotent_hint = true,

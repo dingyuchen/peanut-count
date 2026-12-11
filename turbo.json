@@ -9,6 +9,55 @@
     "test": {},
     "lint": {},
     "check": {},
+    "@peanut/core-wasm#build": {
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/Cargo.toml",
+        "$TURBO_ROOT$/Cargo.lock",
+        "$TURBO_ROOT$/rust-toolchain.toml",
+        "$TURBO_ROOT$/crates/peanut-core/**"
+      ],
+      "outputs": ["dist/peanut_core.wasm"],
+      "env": ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"],
+      "passThroughEnv": ["CARGO_TARGET_DIR"]
+    },
+    "@peanut/core-wasm#test": {
+      "dependsOn": ["build"]
+    },
+    "@peanut/core-wasm#typecheck": {},
+    "peanut-count-edge#build": {
+      "dependsOn": ["^build"]
+    },
+    "peanut-count-edge#test": {
+      "dependsOn": ["^build"],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/Cargo.toml",
+        "$TURBO_ROOT$/Cargo.lock",
+        "$TURBO_ROOT$/rust-toolchain.toml",
+        "$TURBO_ROOT$/services/server/**",
+        "$TURBO_ROOT$/crates/peanut-core/**"
+      ],
+      "env": ["PEANUT_TEST_EDGE_CLI", "LIBSQLITE3_FLAGS", "SQLITE_MAX_*", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"],
+      "passThroughEnv": ["CARGO_TARGET_DIR"]
+    },
+    "peanut-count-edge#lint": {
+      "dependsOn": ["^build"]
+    },
+    "peanut-count-mobile#test": {
+      "dependsOn": ["^build"],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/crates/peanut-core/fixtures/**",
+        "$TURBO_ROOT$/crates/peanut-core/templates/fixtures/**",
+        "$TURBO_ROOT$/services/edge/src/**",
+        "$TURBO_ROOT$/services/edge/migrations/**",
+        "$TURBO_ROOT$/services/edge/test/dkim-signer.ts",
+        "$TURBO_ROOT$/services/edge/wrangler.jsonc",
+        "$TURBO_ROOT$/services/edge/package.json"
+      ],
+      "env": ["PEANUT_EDGE_URL", "PEANUT_EDGE_MAIL"]
+    },
     "peanut-count-mobile#typecheck": {},
     "peanut-count#build": {
       "env": ["LIBSQLITE3_FLAGS", "SQLITE_MAX_*"]
@@ -23,8 +72,7 @@
       "env": ["LIBSQLITE3_FLAGS", "SQLITE_MAX_*"]
     },
     "peanut-count-rust#test": {
-      "env": ["LIBSQLITE3_FLAGS", "SQLITE_MAX_*"],
-      "passThroughEnv": ["PEANUT_TEST_LIBSQL_URL"]
+      "env": ["LIBSQLITE3_FLAGS", "SQLITE_MAX_*"]
     },
     "peanut-count-rust#check": {
       "env": ["LIBSQLITE3_FLAGS", "SQLITE_MAX_*"]

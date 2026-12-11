@@ -1,6 +1,6 @@
-import type { ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import {
-  ActivityIndicator, Pressable, StyleSheet, Text, TextInput, View, useColorScheme,
+  ActivityIndicator, Dimensions, Keyboard, Pressable, StyleSheet, Text, TextInput, View, useColorScheme, type KeyboardEvent,
   type StyleProp, type TextInputProps, type TextStyle, type ViewStyle,
 } from 'react-native';
 
@@ -117,8 +117,10 @@ export function useTheme(): Theme {
 
 type ButtonVariant = 'primary' | 'secondary' | 'plain' | 'destructive';
 
-export function Button({ label, onPress, variant = 'primary', disabled, loading, compact }: {
+export function Button({ label, onPress, variant = 'primary', disabled, loading, compact, accessibilityLabel }: {
   label: string;
+  // What VoiceOver reads, when the visible label alone is not clear enough.
+  accessibilityLabel?: string;
   onPress?: () => void;
   variant?: ButtonVariant;
   disabled?: boolean;
@@ -135,6 +137,7 @@ export function Button({ label, onPress, variant = 'primary', disabled, loading,
   const [background, foreground] = tones[variant];
   return <Pressable
     accessibilityRole="button"
+    accessibilityLabel={accessibilityLabel}
     accessibilityState={{ disabled: !!(disabled || loading), busy: !!loading }}
     disabled={disabled || loading}
     onPress={onPress}
@@ -147,6 +150,27 @@ export function Button({ label, onPress, variant = 'primary', disabled, loading,
     {loading && <ActivityIndicator color={foreground} />}
     <Text style={[s.buttonLabel, { color: foreground }, compact && { fontSize: 17, fontWeight: variant === 'plain' ? '400' : '600' }]}>{label}</Text>
   </Pressable>;
+}
+
+// How much of the screen's bottom edge the keyboard covers, suggestion bar included, from
+// UIKit's keyboard frame. A view that reaches the bottom of the screen (a full screen, or
+// an iPhone page sheet, whose bottom is the screen's) pads itself by this much. Each event
+// sets it at once, so the latest frame always wins. KeyboardAvoidingView measures from the
+// sheet instead, and comes up short inside a page sheet.
+export function useKeyboardInset(): number {
+  const [inset, setInset] = useState(0);
+  useEffect(() => {
+    const update = (event: KeyboardEvent) => setInset(Math.max(0, Math.round(Dimensions.get('screen').height - event.endCoordinates.screenY)));
+    const subscriptions = [
+      Keyboard.addListener('keyboardWillShow', update),
+      Keyboard.addListener('keyboardWillChangeFrame', update),
+      Keyboard.addListener('keyboardDidShow', update),
+      Keyboard.addListener('keyboardDidChangeFrame', update),
+      Keyboard.addListener('keyboardWillHide', () => setInset(0)),
+    ];
+    return () => subscriptions.forEach((subscription) => subscription.remove());
+  }, []);
+  return inset;
 }
 
 export function NavBar({ left, title, right }: { left?: ReactNode; title: string; right?: ReactNode }) {
@@ -282,5 +306,46 @@ export function Money({ cents, size = 17, weight = '700', color, unit }: {
       fontSize: small, lineHeight: small, fontWeight: weight, color: ink, fontVariant: ['tabular-nums'],
       marginTop: Math.round(size * 0.225), marginLeft: Math.max(1, Math.round(size * 0.04)),
     }}>{text.slice(-2)}</Text>
+  </View>;
+}
+
+// The app's sections, along the bottom edge. A badge counts what waits in a section.
+export function TabBar<T extends string>({ tabs, value, onChange, bottomInset }: {
+  tabs: readonly { value: T; label: string; badge?: number }[];
+  value: T;
+  onChange: (value: T) => void;
+  bottomInset: number;
+}) {
+  const { c, s } = useTheme();
+  return <View accessibilityRole="tablist" style={{
+    flexDirection: 'row', backgroundColor: c.surface, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: c.border,
+    paddingBottom: Math.max(bottomInset, 8), paddingTop: 6,
+  }}>
+    {tabs.map((tab) => {
+      const active = tab.value === value;
+      return <Pressable key={tab.value} accessibilityRole="tab" accessibilityState={{ selected: active }}
+        accessibilityLabel={tab.badge ? `${tab.label}, ${tab.badge} waiting` : tab.label}
+        onPress={() => onChange(tab.value)} style={({ pressed }) => [{ flex: 1, alignItems: 'center', gap: 4, paddingVertical: 6 }, pressed && s.pressed]}>
+        <View style={{ width: 28, height: 4, borderRadius: 2, backgroundColor: active ? c.accent : 'transparent' }} />
+        <View style={[s.row, { gap: 4 }]}>
+          <Text style={{ fontSize: 13, fontWeight: active ? '700' : '500', color: active ? c.accent : c.muted }}>{tab.label}</Text>
+          {!!tab.badge && <View style={{ minWidth: 18, borderRadius: 9, paddingHorizontal: 5, backgroundColor: c.danger }}>
+            <Text style={{ fontSize: 11, lineHeight: 18, fontWeight: '700', textAlign: 'center', color: c.surface }}>{tab.badge}</Text>
+          </View>}
+        </View>
+      </Pressable>;
+    })}
+  </View>;
+}
+
+// A bar filled by two shares, as fractions of the whole: confirmed, then pending.
+export function Meter({ first, second, over }: { first: number; second: number; over?: boolean }) {
+  const { c } = useTheme();
+  const clamp = (value: number) => Math.max(0, Math.min(1, value));
+  const a = clamp(first);
+  const b = clamp(Math.min(second, 1 - a));
+  return <View style={{ height: 10, borderRadius: 5, backgroundColor: c.surfaceMuted, flexDirection: 'row', overflow: 'hidden' }}>
+    <View style={{ width: `${a * 100}%`, backgroundColor: over ? c.danger : c.accent }} />
+    <View style={{ width: `${b * 100}%`, backgroundColor: c.chartMuted }} />
   </View>;
 }

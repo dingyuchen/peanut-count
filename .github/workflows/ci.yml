@@ -35,13 +35,32 @@ jobs:
       - run: npm ci
 
       - name: Build release binary
-        run: npx turbo run build -- --release
+        run: npx turbo run build --filter=peanut-count -- --release
+
+      - name: Build and typecheck edge Worker
+        run: npx turbo run build lint --filter=peanut-count-edge
 
       - name: Run Rust workspace tests
         run: cargo test --workspace --locked
 
-      - name: Run other workspace tests
-        run: npx turbo run test --filter='!peanut-count-rust' --filter='!peanut-count'
+      - name: Install Beancount
+        run: |
+          uv tool install --python 3.13 beancount==3.2.3
+          uv tool dir --bin >> "$GITHUB_PATH"
 
-      - name: Typecheck mobile
+      - name: Check Beancount exports with bean-check
+        run: cargo test --locked -p peanut-core beancount_accepts -- --ignored
+
+      - name: Load Beancount export and calculate a budget in Fava
+        run: cargo test --locked -p peanut-core fava_accepts -- --ignored
+
+      - name: Run other workspace tests, including CLI sync against the edge
+        env:
+          PEANUT_TEST_EDGE_CLI: '1'
+        run: npx turbo run test --filter='!peanut-count-rust' --filter='!peanut-count' --filter='!peanut-core' --filter='!peanut-core-wasm'
+
+      - name: Report email-capable WASM size
+        run: wc -c crates/peanut-core-wasm/dist/peanut_core.wasm
+
+      - name: Typecheck TypeScript workspaces
         run: npx turbo run typecheck

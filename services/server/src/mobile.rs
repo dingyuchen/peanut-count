@@ -15,6 +15,7 @@ use axum::{
     routing::{get, post},
 };
 use chrono::NaiveDate;
+use peanut_core::ledger::{Amount, Entry, Posting};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -272,9 +273,7 @@ async fn blocking<T: Send + 'static>(
 }
 
 impl Statement {
-    pub fn entries(&self) -> Result<Vec<crate::ledger::Entry>> {
-        use crate::ledger::{Amount, Entry, Posting};
-
+    pub fn entries(&self) -> Result<Vec<Entry>> {
         ensure!(
             self.id.len() == 64
                 && self
@@ -328,6 +327,10 @@ impl Statement {
                 };
                 Ok(Entry::Transaction {
                     date: row.date,
+                    flag: Default::default(),
+                    tags: Vec::new(),
+                    links: Vec::new(),
+                    meta: Default::default(),
                     payee: None,
                     narration: row.description.clone(),
                     postings: vec![

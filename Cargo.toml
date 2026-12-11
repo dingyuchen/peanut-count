@@ -1,5 +1,5 @@
 [workspace]
-members = ["services/server"]
+members = ["services/server", "crates/*"]
 resolver = "3"
 
 [workspace.metadata]
@@ -8,3 +8,10 @@ name = "peanut-count-rust"
 [profile.release]
 lto = "thin"
 strip = true
+
+[profile.wasm]
+inherits = "release"
+opt-level = "z"
+lto = true
+panic = "abort"
+codegen-units = 1

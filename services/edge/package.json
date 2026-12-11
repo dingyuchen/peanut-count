@@ -1,0 +1,25 @@
+{
+  "name": "peanut-count-edge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "build": "wrangler deploy --dry-run",
+    "test": "vitest run && node --test test/cli/integration.mjs",
+    "lint": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@peanut/core-wasm": "0.1.0",
+    "@simplewebauthn/server": "14.2.0",
+    "postal-mime": "4.2.1",
+    "tldts": "7.6.6"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "1.11.1",
+    "@cloudflare/workers-types": "5.20261208.1",
+    "typescript": "5.9.3",
+    "vitest": "4.1.12",
+    "wrangler": "4.172.1"
+  }
+}

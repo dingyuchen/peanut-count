@@ -1,0 +1,16 @@
+From: Test User <tester@example.test>
+To: synthetic-recipient@example.test
+Message-ID: <forwarded-hold@example.test>
+Date: Thu, 10 Dec 2026 10:30:00 +0800
+Subject: Fwd: Example Bank card alert
+MIME-Version: 1.0
+Content-Type: text/html; charset=UTF-8
+
+<html><body>
+<p>Begin forwarded message:</p><blockquote>
+<div>From: Example Bank &lt;alert@example-bank.test&gt;</div>
+<div>Subject: Example Bank card alert</div>
+<div>Date: December 9, 2026 at 9:32:00 AM SGT</div>
+<br><div>Kind: auth_hold</div><div>Date: 2026-12-09</div>
+<div>Merchant: Fictional Fuel &amp; Goods</div><div>Amount: SGD 150.00</div><div>Card: ****4242</div>
+</blockquote></body></html>

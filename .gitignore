@@ -4,12 +4,16 @@
 .venv/
 *.db
 *.db-*
+*.sync.json
+*.sync.lock
+.peanut-sync-*.tmp
 
 /apps/ios/PeanutCount.xcodeproj/
 /apps/ios/node_modules/
 /apps/ios/.expo/
 /apps/ios/ios/
 /apps/ios/dist/
+/crates/peanut-core-wasm/dist/
 /apps/ios/DerivedData/
 xcuserdata/
 __pycache__/
@@ -17,3 +21,7 @@ __pycache__/
 /training/statement-parser/artifacts/
 /mobile-data/
 /.flows/
+/services/edge/.dev.vars*
+/services/edge/.wrangler/
+/apps/ios/.wrangler/
+/services/edge/node_modules/
