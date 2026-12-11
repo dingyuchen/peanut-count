@@ -1,14 +1,26 @@
-// The app domain is the edge's APP_DOMAIN (services/edge/wrangler.jsonc): the passkey
-// relying party and the host of the magic-link universal links. Both need it in the
-// app's associated domains, and the edge serves the matching apple-app-site-association.
-// Set EXPO_PUBLIC_APP_DOMAIN when building for a real domain; the placeholder matches
-// the edge's.
-const appDomain = process.env.EXPO_PUBLIC_APP_DOMAIN || 'ledger.example.com';
+// The passkey relying party and the magic-link host both use the edge's APP_DOMAIN.
+const { build } = require('./eas.json');
+const variants = {
+  development: { name: 'Peanut Count Dev', suffix: '.dev', profile: 'development' },
+  staging: { name: 'Peanut Count Staging', suffix: '.staging', profile: 'preview' },
+  production: { name: 'Peanut Count', suffix: '', profile: 'production' },
+};
 
-module.exports = ({ config }) => ({
-  ...config,
-  ios: {
-    ...config.ios,
-    associatedDomains: [`webcredentials:${appDomain}`, `applinks:${appDomain}`],
-  },
-});
+module.exports = ({ config }) => {
+  const key = process.env.APP_VARIANT || 'production';
+  if (!Object.hasOwn(variants, key)) throw new Error(`Unknown APP_VARIANT: ${key}`);
+  const variant = variants[key];
+  const appDomain = process.env.EXPO_PUBLIC_APP_DOMAIN ||
+    (process.env.APP_VARIANT ? build[variant.profile].env.EXPO_PUBLIC_APP_DOMAIN : 'ledger.example.com');
+  return {
+    ...config,
+    name: variant.name,
+    // The share extension opens its host by scheme. Keep installed variants distinct.
+    scheme: `peanutcount${variant.suffix}`,
+    ios: {
+      ...config.ios,
+      bundleIdentifier: `org.peanutcount.ios${variant.suffix}`,
+      associatedDomains: [`webcredentials:${appDomain}`, `applinks:${appDomain}`],
+    },
+  };
+};

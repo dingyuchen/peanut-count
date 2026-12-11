@@ -1,0 +1,46 @@
+{
+  "cli": {
+    "appVersionSource": "remote"
+  },
+  "build": {
+    "development": {
+      "distribution": "internal",
+      "ios": { "simulator": true },
+      "env": {
+        "APP_VARIANT": "development",
+        "EXPO_PUBLIC_APP_DOMAIN": "staging.example.com",
+        "EXPO_PUBLIC_SERVER_URL": "https://staging.example.com"
+      }
+    },
+    "preview": {
+      "distribution": "store",
+      "autoIncrement": true,
+      "env": {
+        "APP_VARIANT": "staging",
+        "EXPO_PUBLIC_APP_DOMAIN": "staging.example.com"
+      }
+    },
+    "production": {
+      "distribution": "store",
+      "autoIncrement": true,
+      "env": {
+        "APP_VARIANT": "production",
+        "EXPO_PUBLIC_APP_DOMAIN": "example.com"
+      }
+    }
+  },
+  "submit": {
+    "preview": {
+      "ios": {
+        "ascAppId": "REPLACE_ME_STAGING_ASC_APP_ID",
+        "appleTeamId": "REPLACE_ME_APPLE_TEAM_ID"
+      }
+    },
+    "production": {
+      "ios": {
+        "ascAppId": "REPLACE_ME_PRODUCTION_ASC_APP_ID",
+        "appleTeamId": "REPLACE_ME_APPLE_TEAM_ID"
+      }
+    }
+  }
+}
