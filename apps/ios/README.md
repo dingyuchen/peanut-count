@@ -65,6 +65,64 @@ passkeys with `ASAuthorizationPlatformPublicKeyCredentialProvider`. It takes
 the WebAuthn options JSON from the edge and returns the credential in the
 JSON form the edge verifies.
 
+## Distribution
+
+1. Join the Apple Developer Program. Register each explicit app ID with
+   **Associated Domains** and **App Groups** enabled.
+
+   | EAS profile | App bundle ID | App Group | Distribution |
+   | --- | --- | --- | --- |
+   | `development` | `org.peanutcount.ios.dev` | `group.org.peanutcount.ios.dev` | Simulator |
+   | `preview` | `org.peanutcount.ios.staging` | `group.org.peanutcount.ios.staging` | Internal TestFlight |
+   | `production` | `org.peanutcount.ios` | `group.org.peanutcount.ios` | External TestFlight, then App Store |
+
+   Register each share extension app ID by appending
+   `.expo-sharing-extension` to the host bundle ID. Enable its host app
+   group. The Expo Sharing plugin generates the extension target and
+   provisions the app-group entitlement in both targets. Passkeys and
+   magic-link universal links run in the host app, so enable Associated
+   Domains on the host app ID and use the host app ID in the edge's
+   `APPLE_APP_ID`. In App Store Connect, create one app record each for
+   staging and production.
+
+2. In [eas.json](eas.json), replace the example domains with the matching
+   Worker app hosts. The development profile defaults to staging sync.
+   Set its `EXPO_PUBLIC_SERVER_URL` to your local Worker URL to test on a
+   simulator. A staging AASA file authorizes the staging bundle ID, so use
+   the preview build to test staging passkeys and universal links. Fill in
+   the Apple Developer Team ID and each record's numeric App Store Connect
+   Apple ID under `submit`. Check the resolved config from `apps/ios`.
+
+   ```sh
+   for variant in development staging production; do
+     APP_VARIANT="$variant" npx expo config --type public
+   done
+   ```
+
+3. Install the EAS CLI and sign in. From `apps/ios`, link the app to your
+   Expo project and use EAS to manage signing for the host and extension.
+   The production and staging targets can sit side by side on a device.
+
+   ```sh
+   eas login
+   eas init
+   eas build --platform ios --profile preview
+   eas submit --platform ios --profile preview
+   ```
+
+   Select the completed preview build when prompted. In App Store Connect,
+   add it to an internal TestFlight group. Verify passkey or magic-link
+   sign-in, offline entry and sync against staging.
+   [Expo iOS submission guide](https://docs.expo.dev/submit/ios/)
+
+4. Use a tested `main` commit for the next preview build. For production,
+   release the edge first and build from the tested `ios-v*` tag after
+   the iOS flow recordings pass. Run the build and submit commands with
+   `--profile production` and select that completed build. Complete
+   TestFlight beta review and add external testers in App Store Connect.
+   Bump the user-facing version in `app.json` for the release. EAS increments
+   the store build number independently.
+
 ## Import a statement
 
 1. Open the app. It starts with an encrypted ledger on the device. No account is needed.

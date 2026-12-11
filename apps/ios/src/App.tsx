@@ -9,7 +9,7 @@ import * as Network from 'expo-network';
 import { useIncomingShare } from 'expo-sharing';
 import { Account, SignedOutError, isMagicLink, type Credentials, type Session } from './auth';
 import { periodBounds, type BudgetLine } from './budgets';
-import { DEFAULT_SERVER } from './config';
+import { DEFAULT_SERVER, SHARE_EXTENSION_URL } from './config';
 import { OpLog } from './db/oplog';
 import type { LegacyChoice } from './db/schema';
 import {
@@ -100,7 +100,7 @@ function Ledger() {
   const data = useLedger(engine);
 
   const syncFailed = useCallback((error: unknown) => {
-    if (error instanceof StaleSessionError) return;
+    if (error instanceof StaleSessionError || (error instanceof HttpError && error.status === 426)) return;
     if (error instanceof SignedOutError) setNotice({ tone: 'warning', text: error.message });
     else if (!(error instanceof NetworkError)) setNotice({ tone: 'error', text: `Sync failed. ${message(error)}` });
   }, []);
@@ -293,7 +293,7 @@ function Ledger() {
       Linking.getInitialURL().then(open).catch(() => {});
     }
     const subscription = Linking.addEventListener('url', ({ url }) => {
-      if (url.startsWith('peanutcount://expo-sharing')) share.refreshSharePayloads();
+      if (url === SHARE_EXTENSION_URL) share.refreshSharePayloads();
       else open(url);
     });
     return () => subscription.remove();
@@ -429,7 +429,11 @@ function Ledger() {
     await boot();
   }} />;
 
-  const banner = notice ? <Banner tone={notice.tone} text={notice.text} onDismiss={() => setNotice(null)} /> : null;
+  const updateRequired = data.status.phase === 'update_required';
+  const banner = updateRequired || notice ? <>
+    {updateRequired && <Banner tone="warning" text={`Update required. ${data.status.message ?? ''}`.trim()} />}
+    {notice && <Banner tone={notice.tone} text={notice.text} onDismiss={() => setNotice(null)} />}
+  </> : null;
 
   if (importDraft?.rows) {
     const review: ReviewDraft = { ...importDraft, rows: importDraft.rows };
@@ -455,7 +459,8 @@ function Ledger() {
   const { status } = data;
   const syncing = status.phase === 'syncing';
   const waiting = status.pending ? `${status.pending} waiting to sync` : '';
-  const statusLabel = status.fault ? 'Sync paused · update the app'
+  const statusLabel = updateRequired ? 'Update required'
+    : status.fault ? 'Sync paused · update the app'
     : !session ? 'On this iPhone only'
       : status.phase === 'offline' ? `Offline${waiting ? ` · ${waiting}` : ''}`
         : syncing ? 'Syncing…' : waiting || `Synced${session.email ? ` · ${session.email}` : ''}`;
@@ -474,7 +479,7 @@ function Ledger() {
   switch (tab) {
     case 'ledger':
       screen = <HomeScreen items={data.transactions} statusLabel={statusLabel} synced={!!session} reviewCount={reviewCount}
-        busy={busy} banner={banner} refreshing={syncing} onSync={syncNow} onReview={() => { setNotice(null); setTab('review'); }} onOpen={openItem}
+        busy={busy} banner={banner} refreshing={syncing} onSync={updateRequired ? undefined : syncNow} onReview={() => { setNotice(null); setTab('review'); }} onOpen={openItem}
         onAdd={() => {
           setSheetError(null);
           setSheet({ kind: 'new', initial: blankForm({ ...(defaults.source ? { source: defaults.source } : {}), currency: defaults.currency || lastCurrency || 'SGD' }) });
@@ -596,7 +601,7 @@ function Ledger() {
           setNotice({ tone: 'info', text: `Check ${email.trim()} for a sign-in link. It works for 15 minutes, on this iPhone only.` });
         })}
         onUseLink={(link) => perform(async () => signedIn(await account.completeMagicLink(link)))}
-        onSync={syncNow}
+        onSync={updateRequired ? undefined : syncNow}
         onAddPasskey={() => perform(async () => {
           await account.addPasskey();
           setNotice({ tone: 'success', text: 'Passkey added.' });

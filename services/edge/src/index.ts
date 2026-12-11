@@ -3,9 +3,11 @@ import { activityFeed } from './activity'
 import { downloadBeancount } from './beancount-export'
 import { queueDailyExports } from './export-cron'
 import { ledgerClient } from './ledger-client'
+import { syncVersion } from './client-version'
 import type { Json } from './core'
 import { auth, authenticate } from './auth'
 import { receiveEmail } from './email'
+import { TemporaryFailure } from './email-policy'
 import { emailSettings } from './email-settings'
 import { emailInbox } from './inbox'
 import type { Bindings } from './env'
@@ -44,6 +46,10 @@ document.querySelector('button').onclick = async function () {
 }
 </script>`
 
+function isSync(request: Request) {
+  return (request.method === 'GET' || request.method === 'POST') && new URL(request.url).pathname === '/v1/sync'
+}
+
 async function route(request: Request, env: Bindings) {
   const url = new URL(request.url)
   const path = url.pathname
@@ -55,7 +61,10 @@ async function route(request: Request, env: Bindings) {
   if (method === 'GET' && path === '/v1/auth/magic/verify')
     return new Response(magicLanding, { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
       'Referrer-Policy': 'no-referrer', 'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'" } })
-  if (method === 'POST' && path.startsWith('/v1/auth/')) return auth(request, env, registry, path)
+  if (path.startsWith('/v1/auth/')) {
+    if (method === 'POST') return auth(request, env, registry, path)
+    throw new HttpError(404, 'not_found', 'Unknown auth route')
+  }
   const deleting = method === 'DELETE' && path === '/v1/me'
   const identity = await authenticate(request, env, registry, deleting)
   const user = identity.sub
@@ -73,12 +82,14 @@ async function route(request: Request, env: Bindings) {
   if (path === '/v1/inbox' || path.startsWith('/v1/inbox/')) return emailInbox(request, url, ledger)
   if (path === '/v1/activity') return activityFeed(request, url, ledger)
   if (method === 'GET' && path === '/v1/export.beancount') return downloadBeancount(request, ledger)
-  if (path === '/v1/sync' && method === 'GET') {
-    const limit = cursor(url, 'limit', 500)
-    if (limit < 1 || limit > 1000) invalid('limit must be between 1 and 1000')
-    return json(await ledger.pull(cursor(url, 'since', 0), limit))
-  }
-  if (path === '/v1/sync' && method === 'POST') {
+  if (isSync(request)) {
+    const { min_client_version, tooOld } = syncVersion(request, env)
+    if (tooOld) return json({ code: 'client_too_old', min_client_version }, 426)
+    if (method === 'GET') {
+      const limit = cursor(url, 'limit', 500)
+      if (limit < 1 || limit > 1000) invalid('limit must be between 1 and 1000')
+      return json({ ...await ledger.pull(cursor(url, 'since', 0), limit), min_client_version })
+    }
     const body = await readBody(request, maxPushBytes)
     if (deviceId(body) !== identity.device_id) throw new HttpError(403, 'device_mismatch', 'Session belongs to another device')
     if (typeof body.base_seq !== 'number' || !Number.isSafeInteger(body.base_seq) || body.base_seq < 0) invalid('Invalid base_seq')
@@ -88,17 +99,18 @@ async function route(request: Request, env: Bindings) {
       if (!object(op) || typeof op.op_id !== 'string') invalid('Each op needs an op_id')
       return { op_id: op.op_id, body: (op.body ?? null) as Json }
     })
-    return json(await ledger.push(identity.device_id, body.base_seq, ops))
+    return json({ ...await ledger.push(identity.device_id, body.base_seq, ops), min_client_version })
   }
   throw new HttpError(404, 'not_found', 'Unknown route')
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request: Request, env) {
     try { return await route(request, env) } catch (err) {
-      if (err instanceof HttpError) return json({ error: { code: err.code, message: err.message } }, err.status)
+      const metadata = isSync(request) ? { min_client_version: env.MIN_CLIENT_VERSION } : {}
+      if (err instanceof HttpError) return json({ error: { code: err.code, message: err.message }, ...metadata }, err.status)
       console.error('Edge request failed', err instanceof Error ? err.name : 'Unknown error')
-      return json({ error: { code: 'internal', message: 'Request failed' } }, 500)
+      return json({ error: { code: 'internal', message: 'Request failed' }, ...metadata }, 500)
     }
   },
   async scheduled(_controller, env) {
@@ -111,5 +123,11 @@ export default {
     const failed = results.find(result => result.status === 'rejected')
     if (failed) throw failed.reason
   },
-  email: receiveEmail,
+  async email(message, env) {
+    try { await receiveEmail(message, env) } catch (error) {
+      console.error('Email handler failed', error instanceof TemporaryFailure ? 'retry requested' : 'internal')
+      if (error instanceof TemporaryFailure) throw error
+      throw new Error('Email handler failed')
+    }
+  },
 } satisfies ExportedHandler<Bindings>

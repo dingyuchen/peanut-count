@@ -56,7 +56,7 @@ export function syncConformance<C extends Client>(baseURL: string, fetcher: Fetc
       expect([a.head, b.head]).toEqual([head + 3, head + 3])
       expect([...a.ops, ...b.ops].map(op => op.seq)).toEqual([head + 1, head + 2, head + 3])
       expect([...a.ops, ...b.ops].map(op => op.op_id)).toEqual(ops.map(op => op.op_id))
-      expect(await pull(c, '?since=' + b.head)).toEqual({ ops: [], head: b.head, more: false })
+      expect(await pull(c, '?since=' + b.head)).toEqual({ ops: [], head: b.head, more: false, min_client_version: '0.1.0' })
     })
     it('validates a stale-base push against ops committed after its base_seq', async () => {
       const a = await client()

@@ -1,5 +1,12 @@
-// Build-time settings (Expo inlines EXPO_PUBLIC_ variables). See app.config.js.
-export const APP_DOMAIN = process.env.EXPO_PUBLIC_APP_DOMAIN || 'ledger.example.com';
-// The sync server. Passkeys only work against the app domain; another server (such as
-// `wrangler dev` on this Mac) can still sign in with an emailed link.
+import Constants from 'expo-constants';
+
+const appDomain: unknown = Constants.expoConfig?.extra?.appDomain;
+const scheme = Constants.expoConfig?.scheme;
+if (typeof appDomain !== 'string' || !appDomain || typeof scheme !== 'string' || !scheme) {
+  throw new Error('Missing app domain or scheme in Expo config.');
+}
+
+export const APP_DOMAIN = appDomain;
+export const SHARE_EXTENSION_URL = `${scheme}://expo-sharing`;
+// Passkeys require the configured app domain. A local Worker can still use emailed links.
 export const DEFAULT_SERVER = process.env.EXPO_PUBLIC_SERVER_URL || `https://${APP_DOMAIN}`;

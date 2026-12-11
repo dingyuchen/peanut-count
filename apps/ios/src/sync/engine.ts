@@ -64,7 +64,7 @@ export interface Transport {
   push(request: PushRequest, signal?: AbortSignal): Promise<PushResponse>;
 }
 
-export type SyncPhase = 'idle' | 'syncing' | 'offline' | 'error';
+export type SyncPhase = 'idle' | 'syncing' | 'offline' | 'error' | 'update_required';
 
 export interface SyncStatus {
   phase: SyncPhase;
@@ -194,6 +194,7 @@ export class SyncEngine {
     this.attempt = 0;
     this.held = false;
     if (this.status.retryAt) this.status = { ...this.status, retryAt: undefined };
+    if (this.status.phase === 'update_required') this.setPhase('idle');
   }
 
   // Stops sync and waits until a running round has stopped. Call before signing out,
@@ -392,6 +393,8 @@ export class SyncEngine {
   // during a round share it and run one more round after it, so an edit made mid-round is
   // pushed without waiting for the next trigger.
   sync(): Promise<SyncReport> {
+    if (this.status.phase === 'update_required')
+      return Promise.reject(new HttpError(426, 'client_too_old', this.status.message ?? 'Update required'));
     // The user asked: a hold after a permanent refusal ends here.
     this.held = false;
     return this.start();
@@ -453,6 +456,12 @@ export class SyncEngine {
       }
       if (error instanceof ReplicaFaultError) {
         this.emit();
+        throw error;
+      }
+      if (error instanceof HttpError && error.status === 426) {
+        this.held = true;
+        this.cancelSchedule();
+        this.setPhase('update_required', error.message);
         throw error;
       }
       if (error instanceof NetworkError) this.setPhase('offline', error.message);

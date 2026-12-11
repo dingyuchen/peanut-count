@@ -1,8 +1,9 @@
+import app from '../app.json' with { type: 'json' };
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { transactions } from '../src/db/queries.ts';
-import { HttpError, NetworkError } from '../src/net.ts';
-import { ReplicaFaultError, SyncEngine } from '../src/sync/engine.ts';
+import { HttpError, NetworkError, request } from '../src/net.ts';
+import { ReplicaFaultError, SyncEngine, type PullPage } from '../src/sync/engine.ts';
 import {
   amendOp, createOp, dismissDuplicateOp, posting, transaction, unmergeOp, voidOp, type Op,
 } from '../src/ops.ts';
@@ -696,5 +697,35 @@ test('an activity undo is pushed exactly as served, key order included', async (
     assert.equal((await phone.log.counts()).pending, 0);
   } finally {
     await phone.finish();
+  }
+});
+
+test('HTTP 426 stops sync without blocking local entries', async () => {
+  const phone = await device();
+  let requests = 0;
+  const pull = () => {
+    requests++;
+    return request<PullPage>(async (url, init) => {
+      assert.equal(url, 'https://edge.test/v1/sync');
+      assert.equal(init.headers['X-Peanut-Client'], `ios/${app.expo.version}`);
+      return { status: 426, ok: false, json: async () => ({ code: 'client_too_old', min_client_version: '2.0.0' }) };
+    }, 'https://edge.test', '/v1/sync');
+  };
+  phone.engine.setTransport({ deviceId: 'test-phone', pull, push: async () => assert.fail('unexpected push') });
+  try {
+    await assert.rejects(phone.engine.sync(), { status: 426, message: 'Sync requires app version 2.0.0 or later.' });
+    assert.equal(phone.engine.status.phase, 'update_required');
+    assert.equal(phone.engine.status.retryAt, undefined);
+    const entry = last(await phone.engine.submit(() => [coffee()]));
+    assert.equal((await states(phone))[entry], 'pending');
+    assert.equal((await rows(phone))[0].pending, true);
+
+    phone.engine.nudge();
+    assert.equal(await phone.engine.syncSoon(), null);
+    await assert.rejects(phone.engine.sync(), { status: 426 });
+    assert.equal(requests, 1);
+  } finally {
+    await phone.engine.detach();
+    await phone.close();
   }
 });

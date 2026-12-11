@@ -1,0 +1,151 @@
+name: Deploy edge
+run-name: ${{ github.event_name == 'workflow_run' && format('Staging {0}', github.event.workflow_run.head_sha) || 'Production' }}
+
+on:
+  workflow_run:
+    workflows: [Build and test]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Git ref to deploy (defaults to the latest stable edge-v* tag)'
+        type: string
+        required: false
+  push:
+    tags: ['edge-v*']
+
+permissions:
+  contents: read
+
+jobs:
+  staging:
+    if: >-
+      vars.EDGE_DEPLOY_ENABLED == 'true' &&
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    environment: staging
+    concurrency:
+      group: edge-staging
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build
+      - run: npm ci
+      - run: npx turbo run build --filter=peanut-count-edge
+      - name: Check that staging still targets the main tip
+        id: staging-tip
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TESTED_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          tip="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
+          if [[ "$tip" != "$TESTED_SHA" ]]; then
+            echo "Skipping staging for $TESTED_SHA because main has moved to $tip."
+            exit 0
+          fi
+          echo 'current=true' >> "$GITHUB_OUTPUT"
+      - name: Migrate and deploy staging
+        if: steps.staging-tip.outputs.current == 'true'
+        working-directory: services/edge
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          npx --no-install wrangler d1 migrations apply peanut-registry-staging --remote --env staging
+          npx --no-install wrangler deploy --env staging
+      - name: Smoke test staging
+        if: steps.staging-tip.outputs.current == 'true'
+        working-directory: services/edge
+        env:
+          EDGE_BASE_URL: ${{ vars.EDGE_BASE_URL }}
+          SMOKE_TEST_SECRET: ${{ secrets.SMOKE_TEST_SECRET }}
+        run: node scripts/smoke.ts --env staging --base-url "$EDGE_BASE_URL"
+
+  production:
+    if: >-
+      vars.EDGE_DEPLOY_ENABLED == 'true' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/edge-v')))
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      actions: read
+    concurrency:
+      group: edge-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve default production tag
+        if: github.event_name == 'workflow_dispatch' && inputs.ref == ''
+        shell: bash
+        run: |
+          ref="$(git tag --list 'edge-v*' --sort=-version:refname |
+            awk '/^edge-v[0-9]+\.[0-9]+\.[0-9]+$/ && !found++ { print }')"
+          if [[ -z "$ref" ]]; then
+            echo 'No stable edge-vMAJOR.MINOR.PATCH tag exists. Pass a tested git ref or create a release tag.' >&2
+            exit 1
+          fi
+          git checkout --detach "refs/tags/$ref"
+      - name: Verify the production ref is on main
+        run: git merge-base --is-ancestor HEAD refs/remotes/origin/main
+      - name: Verify successful CI and staging smoke tests for this commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha="$(git rev-parse HEAD)"
+          api="repos/$GITHUB_REPOSITORY/actions"
+          ci="$(gh api --method GET --paginate "$api/workflows/ci.yml/runs" \
+            -f branch=main -f event=push -f status=success -f head_sha="$sha" -F per_page=100 \
+            --jq '.workflow_runs[].created_at' | sort | sed -n '1p')"
+          if [[ -z "$ci" ]]; then
+            echo "No successful Build and test push run on main for $sha." >&2
+            exit 1
+          fi
+
+          # A workflow_run's own head SHA is the default branch SHA, so match the
+          # tested SHA in the run title. A skipped stale run has no successful smoke step.
+          staging_runs="$(gh api --method GET --paginate "$api/workflows/deploy-edge.yml/runs" \
+            -f event=workflow_run -f status=success -f created=">=$ci" -F per_page=100 \
+            --jq ".workflow_runs[] | select(.display_title == \"Staging $sha\") | .id")"
+          for run_id in $staging_runs; do
+            smoke="$(gh api --method GET --paginate "$api/runs/$run_id/jobs" -F per_page=100 \
+              --jq '.jobs[] | select(.name == "staging" and .conclusion == "success")
+                | .steps[] | select(.name == "Smoke test staging" and .conclusion == "success") | .name')"
+            if [[ -n "$smoke" ]]; then
+              echo "Staging smoke tests passed for $sha in run $run_id."
+              exit 0
+            fi
+          done
+          echo "No successful staging smoke test for $sha." >&2
+          exit 1
+      - uses: ./.github/actions/setup-build
+      - run: npm ci
+      - run: npx turbo run build --filter=peanut-count-edge
+      - name: Migrate and deploy production
+        working-directory: services/edge
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          npx --no-install wrangler d1 migrations apply peanut-registry-production --remote --env production
+          npx --no-install wrangler deploy --env production
+      - name: Smoke test production
+        working-directory: services/edge
+        env:
+          EDGE_BASE_URL: ${{ vars.EDGE_BASE_URL }}
+        run: node scripts/smoke.ts --env production --base-url "$EDGE_BASE_URL"

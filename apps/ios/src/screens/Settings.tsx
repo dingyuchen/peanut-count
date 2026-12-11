@@ -99,7 +99,7 @@ export function SettingsScreen(props: {
   onPasskeySignUp: () => void;
   onRequestLink: (email: string) => void;
   onUseLink: (link: string) => void;
-  onSync: () => void;
+  onSync?: () => void;
   onAddPasskey: () => void;
   onSignOut: () => void;
   onCopy: (text: string) => void;
@@ -141,7 +141,7 @@ export function SettingsScreen(props: {
           </View>
           <Text style={s.footnote}>{props.statusLine}</Text>
         </Section>
-        <Button variant="secondary" label="Sync now" loading={props.syncing} disabled={busy || props.syncing} onPress={props.onSync} />
+        <Button variant="secondary" label="Sync now" loading={props.syncing} disabled={busy || props.syncing || !props.onSync} onPress={props.onSync} />
         {props.passkeys && <Button variant="plain" label="Add a passkey" disabled={busy} onPress={props.onAddPasskey} />}
 
         <Section title="Forward bank emails">
