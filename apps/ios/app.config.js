@@ -15,6 +15,7 @@ module.exports = ({ config }) => {
   return {
     ...config,
     name: variant.name,
+    extra: { ...config.extra, appDomain },
     // The share extension opens its host by scheme. Keep installed variants distinct.
     scheme: `peanutcount${variant.suffix}`,
     ios: {

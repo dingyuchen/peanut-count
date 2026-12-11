@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const doubles = {
   'expo-sqlite': 'expo-sqlite.mjs',
   'expo-secure-store': 'expo-secure-store.mjs',
+  'expo-constants': 'expo-constants.mjs',
   'expo-crypto': 'expo-crypto.mjs',
   vitest: 'vitest.mjs',
   '../drizzle/migrations': 'migrations.mjs',

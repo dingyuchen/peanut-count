@@ -9,7 +9,7 @@ import * as Network from 'expo-network';
 import { useIncomingShare } from 'expo-sharing';
 import { Account, SignedOutError, isMagicLink, type Credentials, type Session } from './auth';
 import { periodBounds, type BudgetLine } from './budgets';
-import { DEFAULT_SERVER } from './config';
+import { DEFAULT_SERVER, SHARE_EXTENSION_URL } from './config';
 import { OpLog } from './db/oplog';
 import type { LegacyChoice } from './db/schema';
 import {
@@ -293,7 +293,7 @@ function Ledger() {
       Linking.getInitialURL().then(open).catch(() => {});
     }
     const subscription = Linking.addEventListener('url', ({ url }) => {
-      if (url.startsWith('peanutcount://expo-sharing')) share.refreshSharePayloads();
+      if (url === SHARE_EXTENSION_URL) share.refreshSharePayloads();
       else open(url);
     });
     return () => subscription.remove();

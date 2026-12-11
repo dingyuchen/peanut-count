@@ -104,15 +104,24 @@ The alarm retains daily files from the **last 30 calendar days**, including toda
 
 ### One-time setup
 
-1. Set up a Cloudflare account on Workers Paid. Run `npm ci` and
+1. Set up Cloudflare Workers Paid. Run `npm ci` and
    `npx turbo run build --filter=peanut-count-edge` from the repository root.
    Run the Wrangler commands below from `services/edge` with your Cloudflare
-   credentials. Create separate D1 databases and R2 buckets.
+   credentials. Use a separate shell for each environment. In each shell,
+   set `CLOUDFLARE_ACCOUNT_ID` to that environment's account ID and run its
+   commands there.
+
+   Create the staging resources.
 
    ```sh
    npx wrangler d1 create peanut-registry-staging
-   npx wrangler d1 create peanut-registry-production
    npx wrangler r2 bucket create peanut-backups-staging
+   ```
+
+   Create the production resources.
+
+   ```sh
+   npx wrangler d1 create peanut-registry-production
    npx wrangler r2 bucket create peanut-backups-production
    ```
 
@@ -120,8 +129,8 @@ The alarm retains daily files from the **last 30 calendar days**, including toda
    [wrangler.jsonc](services/edge/wrangler.jsonc). D1 uses the UUID and R2 uses
    the bucket name. Leave the top-level bindings for local development.
 
-2. Register a domain and add it to Cloudflare. In each deployed environment,
-   fill in `APP_DOMAIN` (HTTPS host and passkey relying party),
+2. Put each environment's hostnames in a Cloudflare zone in its account.
+   In each deployed environment, fill in `APP_DOMAIN` (HTTPS host and passkey relying party),
    `INGEST_DOMAIN` (inbound mail host), `MAIL_FROM` (magic-link sender), and
    `APPLE_APP_ID` (Apple Developer Team ID, a dot, and that app's bundle ID).
    `rg -n 'REPLACE_ME|example[.]com|00000000-0000-4000-8000-000000000000' services/edge/wrangler.jsonc apps/ios/{app.config.js,eas.json}`
@@ -130,11 +139,16 @@ The alarm retains daily files from the **last 30 calendar days**, including toda
    before DNS and mail setup.
 
 3. Apply the initial D1 migrations and deploy both Workers from the same
-   tested commit.
+   tested commit. Run these commands in the staging shell.
 
    ```sh
    npx wrangler d1 migrations apply peanut-registry-staging --remote --env staging
    npx wrangler deploy --env staging
+   ```
+
+   Run these commands in the production shell.
+
+   ```sh
    npx wrangler d1 migrations apply peanut-registry-production --remote --env production
    npx wrangler deploy --env production
    ```
@@ -146,12 +160,17 @@ The alarm retains daily files from the **last 30 calendar days**, including toda
    secret once and retain the same value for GitHub. Store secrets in a
    password manager and keep them out of shell history and source control.
 
-   ```sh
-   for environment in staging production; do
-     openssl rand -hex 32 | npx wrangler secret put JWT_SECRET --env "$environment"
-     openssl rand -base64 32 | tr '/+' '_-' | tr -d '=\n' | npx wrangler secret put RAW_EMAIL_KEY --env "$environment"
-   done
+   In each shell, set `environment` to its matching name (`staging` or
+   `production`) before running these two commands.
 
+   ```sh
+   openssl rand -hex 32 | npx wrangler secret put JWT_SECRET --env "$environment"
+   openssl rand -base64 32 | tr '/+' '_-' | tr -d '=\n' | npx wrangler secret put RAW_EMAIL_KEY --env "$environment"
+   ```
+
+   Set these two secrets from the staging shell.
+
+   ```sh
    openssl rand -hex 32
    npx wrangler secret put SMOKE_TEST_SECRET --env staging
    npx wrangler secret put STAGING_MAIL_RECIPIENTS --env staging
@@ -184,14 +203,32 @@ The alarm retains daily files from the **last 30 calendar days**, including toda
    [Email authentication](https://developers.cloudflare.com/email-service/concepts/email-authentication/)
 
 6. In GitHub **Settings › Environments**, create `staging` and `production`.
-   Add `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` as secrets in each.
-   Create separate API tokens scoped to the Cloudflare account with Workers
-   Scripts, D1 and R2 edit permissions. Add `SMOKE_TEST_SECRET` as a secret
-   in staging only, with the same value as on the Worker. Set the environment
-   variable `EDGE_BASE_URL` in each to its deployed HTTPS origin. Add a required
-   reviewer to production. Restrict creation and moves of `edge-v*` tags to
-   release operators. When setup is ready, set the repository Actions
+   Under **Deployment branches and tags**, choose **Selected branches and
+   tags** for both. Add the branch rule `main` to staging. Add the branch
+   rule `main` and the tag rule `edge-v*` to production. Add a required
+   reviewer to production. These GitHub environment rules enforce which
+   workflow refs can use deployment secrets. The production job's ancestry
+   check validates the commit it checks out and can be changed by editing
+   the workflow file. Protect `main` and restrict creation and moves of
+   `edge-v*` tags to release operators.
+
+   Use separate Cloudflare accounts for staging and production. Set
+   `CLOUDFLARE_ACCOUNT_ID` and a separate `CLOUDFLARE_API_TOKEN` in each
+   GitHub environment. Give each token Workers Scripts and D1 edit access
+   in its account. On a shared account, the staging token can modify
+   production Workers and D1, so guard it like the production token.
+   Scope any R2 permissions to the environment's bucket. Use **R2 Buckets**
+   resource scope for bucket item access on Cloudflare API tokens. Scope
+   any R2 object access tokens used for backup and restore to the same
+   environment's bucket.
+
+   Add `SMOKE_TEST_SECRET` as a secret in staging only, with the same value
+   as on the Worker. Set the environment variable `EDGE_BASE_URL` in each to
+   its deployed HTTPS origin. When setup is ready, set the repository Actions
    variable `EDGE_DEPLOY_ENABLED` to `true`.
+   [GitHub environment protection rules](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments) ·
+   [Cloudflare token resource scopes](https://developers.cloudflare.com/fundamentals/api/get-started/account-owned-tokens/) ·
+   [R2 token scopes](https://developers.cloudflare.com/r2/api/tokens/)
 
 7. Open production **Workers & Pages › Metrics** and check script errors,
    HTTP 5xx responses and email invocation failures. In **Observability**,
@@ -206,14 +243,21 @@ The alarm retains daily files from the **last 30 calendar days**, including toda
 
 ### Releases and rollback
 
-A successful **Build and test** run for a push to `main` deploys its tested
-commit to staging. The deploy applies D1 migrations, publishes the Worker and
-runs the smoke test. Staging signs into a dedicated synthetic account, checks
-push, pull, retry and export, then deletes the account. Production runs the
-public checks. Wait for staging to pass on the release commit. Tag that commit
-with an `edge-v*` tag and push it to deploy production, or use **Run workflow**
-on **Deploy edge** with the tested git ref from `main`. An empty ref selects the highest
-version-sorted `edge-v*` tag. The production reviewer approves the deployment.
+A successful **Build and test** run for a push to `main` starts staging.
+Staging checks that the tested commit is still the tip of `main` before
+applying migrations. If `main` has moved on, the run succeeds with a skip
+message and leaves staging untouched. Otherwise it applies D1 migrations,
+publishes the Worker and checks sign-in, push, pull, retry and export with a
+synthetic account that it then deletes.
+
+After the commit passes staging, push an `edge-v*` tag or use **Run workflow**
+on **Deploy edge** from `main` with the tested ref. An empty input selects
+the highest version-sorted stable tag of the form `edge-vMAJOR.MINOR.PATCH`.
+Before production builds or migrates, it checks that the selected commit
+is on `main`, has a successful **Build and test** push run on `main`, and
+has a successful staging smoke step in **Deploy edge** for the same commit.
+A staging run skipped after `main` moves cannot qualify a release.
+Production requires reviewer approval and runs the public smoke checks.
 
 To restore the previous Worker version, run
 `npx wrangler rollback --env production` from `services/edge`, then run the
