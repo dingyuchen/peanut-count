@@ -22,6 +22,13 @@
       "when": 1796921929202,
       "tag": "0002_resolutions_and_earlier_ledgers",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1796947740286,
+      "tag": "0003_earlier_ledger_destination",
+      "breakpoints": true
     }
   ]
 }

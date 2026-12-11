@@ -1,10 +1,11 @@
 // Filled-in emails and the entry sheet: each email resolution is a row written with its
-// entry's op, follows the entry when a rejected op is corrected, goes with it on discard,
-// and is deleted only in the version the server acknowledged. Each sheet saves once.
+// entry's create, follows the entry when a rejected create is corrected, goes with it on
+// discard, and is sent once with the create's fields (a completed C4 resolve never changes).
+// Each sheet saves once.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { blankForm, type EntryForm } from '../src/entryForm.ts';
-import { HttpError, NetworkError } from '../src/net.ts';
+import { HttpError, NetworkError, StaleSessionError } from '../src/net.ts';
 import type { Resolution, UnparsedEmail } from '../src/remote.ts';
 import { Resolutions } from '../src/resolutions.ts';
 import { SheetSaver, type Sheet } from '../src/sheets.ts';
@@ -81,23 +82,43 @@ test('a resolution waits for its synced op, survives 409 and offline, and a perm
   } finally { await finish(); }
 });
 
-test('only the acknowledged version is deleted: an edit made while it was being sent is sent next', async () => {
-  const { phone, fill, answers, sent, resolutions, rows, saver, finish } = await setup();
+test('only 409 stale_target waits; another 409 or 4xx stops and shows, and a replaced sign-in ends the flush', async () => {
+  const { phone, fill, answers, sent, resolutions, rows, finish } = await setup();
+  try {
+    for (const fingerprint of ['stale', 'conflict', 'invalid', 'slow', 'next']) await fill(fingerprint, '4.50');
+    await phone.engine.sync();
+    answers.set('stale', () => { throw new HttpError(409, 'stale_target', 'The resolving op has not been committed'); });
+    answers.set('conflict', () => { throw new HttpError(409, 'conflict', 'Something else changed'); });
+    answers.set('invalid', () => { throw new HttpError(400, 'invalid_request', 'Invalid amount'); });
+    answers.set('slow', () => { throw new HttpError(429, 'rate_limited', 'Slow down'); });
+    answers.set('next', () => { throw new StaleSessionError(); });
+    await resolutions.flush();
+    const after = await rows();
+    assert.deepEqual(Object.fromEntries(Object.entries(after).map(([key, row]) => [key, row.state])),
+      { stale: 'waiting', conflict: 'failed', invalid: 'failed', slow: 'waiting', next: 'waiting' });
+    assert.equal(after.conflict.reason, 'Something else changed');
+
+    // After a sign-in was replaced nothing more goes out in that flush.
+    answers.clear();
+    answers.set('stale', () => { throw new StaleSessionError(); });
+    const before = sent.length;
+    await resolutions.flush();
+    assert.deepEqual(sent.slice(before).map((item) => item.fingerprint), ['stale']);
+  } finally { await finish(); }
+});
+
+test('an edit of an entry made from an email changes nothing queued: the resolve carries the create’s fields', async () => {
+  const { phone, saver, sent, resolutions, rows, finish } = await setup();
   try {
     await saver.save(phone.engine, { kind: 'email', email: email('a'), initial: blankForm() }, form('4.50'), '!');
-    await phone.engine.sync();
     const [draft] = (await phone.engine.state()).directives().filter((directive) => directive.entry.type === 'transaction');
-    // The user corrects the draft while the first resolve is on its way.
-    answers.set('a', () => {
-      answers.delete('a');
-      return saver.save(phone.engine, { kind: 'edit', draft: { id: draft.id, entry: draft.entry as never, pending: false, duplicates: [] }, initial: blankForm() },
-        form('4.80'), '!');
-    });
+    await saver.save(phone.engine, { kind: 'edit', draft: { id: draft.id, entry: draft.entry as never, pending: false, duplicates: [] }, initial: blankForm() },
+      form('4.80'), '!');
+    assert.equal((await rows()).a.fields.amount, '4.50');
+    await phone.engine.sync();
     await resolutions.flush();
-    await phone.engine.state();
-    assert.equal((await rows()).a?.fields.amount, '4.80', 'the newer version is still queued');
     await resolutions.flush();
-    assert.deepEqual(sent.map((item) => item.resolution.amount), ['4.50', '4.80']);
+    assert.deepEqual(sent.map((item) => [item.resolution.op_id, item.resolution.amount]), [[draft.id, '4.50']]);
     assert.deepEqual(await rows(), {});
   } finally { await finish(); }
 });

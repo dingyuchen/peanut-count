@@ -154,6 +154,11 @@ export class LedgerState {
     return !record.undone && this.unmergeConflict(record) === null;
   }
 
+  // Whether a transaction has a reversal (a reversal cannot be undone, so this stays true).
+  isReversed(id: string): boolean {
+    return this.reversed.has(id);
+  }
+
   isOpen(account: string): boolean {
     return this.accounts.has(account);
   }

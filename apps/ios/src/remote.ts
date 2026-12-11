@@ -106,6 +106,13 @@ export class RepeatedCursorError extends Error {
 }
 
 // What Remote needs from the signed-in account (Account.call).
+// API calls for one credential generation, as HttpTransport makes them: once that account
+// signs out or another signs in, a call fails with StaleSessionError before it is sent, and
+// a late answer is dropped.
+export function callerFor(account: Pick<Account, 'callAs'>, credentials: Credentials): Caller {
+  return { call: (path, options) => account.callAs(credentials.generation, path, options) };
+}
+
 export interface Caller {
   call<T>(path: string, options?: { method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; body?: unknown; signal?: AbortSignal }): Promise<T>;
 }

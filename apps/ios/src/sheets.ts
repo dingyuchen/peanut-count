@@ -7,7 +7,7 @@ import type { ResolutionFields } from './db/schema';
 import { entryOf, type EntryForm } from './entryForm';
 import { amendOp, createOp, readOp, transaction } from './ops';
 import type { UnparsedEmail } from './remote';
-import { updateResolution, writeResolution } from './resolutions';
+import { correctResolution, writeResolution } from './resolutions';
 import type { SyncEngine } from './sync/engine';
 import type { Draft } from './useLedger';
 
@@ -54,10 +54,9 @@ async function write(engine: SyncEngine, sheet: Sheet, form: EntryForm, flag: '*
       await engine.submit(() => [createOp(entryOf(form, flag))]);
       return;
     case 'edit':
-      // A draft made from an email still waiting to be resolved: send the corrected fields.
-      await engine.submit(() => [amendOp(sheet.draft.id, entryOf(form, flag, sheet.draft.entry))], {
-        within: (tx) => updateResolution(tx, sheet.draft.id, fields),
-      });
+      // An ordinary amend, also for an entry made from an email: the email is resolved by
+      // its create, with the create's fields, and a completed resolve never changes.
+      await engine.submit(() => [amendOp(sheet.draft.id, entryOf(form, flag, sheet.draft.entry))]);
       return;
     case 'rejected': {
       // The corrected entry replaces the rejected op in one transaction; an email
@@ -65,7 +64,7 @@ async function write(engine: SyncEngine, sheet: Sheet, form: EntryForm, flag: '*
       const old = readOp(sheet.op.body);
       await engine.submit(() => [createOp(entryOf(form, flag, old.op === 'create' && old.entry.type === 'transaction' ? old.entry : undefined))], {
         replaces: [sheet.op.opId],
-        within: async (tx, opIds) => updateResolution(tx, opIds.at(-1)!, fields),
+        within: async (tx, opIds) => correctResolution(tx, opIds.at(-1)!, fields),
       });
       return;
     }

@@ -12,16 +12,15 @@ import { periodBounds, type BudgetLine } from './budgets';
 import { DEFAULT_SERVER } from './config';
 import { OpLog } from './db/oplog';
 import type { LegacyChoice } from './db/schema';
-import type { MergeRecord } from './ledger/state';
 import {
   amendOp, budgetEntry, createOp, dismissDuplicateOp, mergeOp, readOp, unmergeOp, voidOp, type Op,
 } from './ops';
 import { detectDateOrder, parseStatement, validAccount, type DateOrder } from './parser';
 import { passkeys } from './passkey';
-import { today } from './present';
+import { activityCards, today } from './present';
 import { HttpError, NetworkError, StaleSessionError, type Fetch } from './net';
-import { HttpTransport, Remote, unavailable, type ActivityItem, type Settings, type UnparsedEmail } from './remote';
-import { Resolutions, type StoredResolution } from './resolutions';
+import { AccountData, EMPTY_VIEW, type AccountView } from './accountData';
+import { HttpTransport } from './remote';
 import { SheetSaver, type Sheet } from './sheets';
 import { BudgetsScreen, type BudgetForm } from './screens/Budgets';
 import { ActivityScreen } from './screens/Activity';
@@ -31,10 +30,10 @@ import { HomeScreen, type HomeItem } from './screens/Home';
 import { ImportReviewScreen, SetupScreen, plural, type Draft as ImportDraft, type ReviewDraft } from './screens/Import';
 import { DivergentCopies, EarlierLedgersSection, LinkLedgersSheet } from './screens/Earlier';
 import { ReviewScreen } from './screens/Review';
-import { SettingsScreen, type RemoteSection } from './screens/Settings';
+import { SettingsScreen } from './screens/Settings';
 import {
-  IMPORT_SCOPE, LockedLedgerError, chooseEarlierLedgers, divergentCopies, earlierLedgers, eraseLocalLedger, importStatement, keepCopy,
-  linkEarlier, retryEarlier, statements, withLedger, type CopyChoice, type EarlierLedger, type LinkReport,
+  BOUND_USER, IMPORT_SCOPE, LockedLedgerError, chooseEarlierLedgers, divergentCopies, earlierLedgers, eraseLocalLedger, importStatement, keepCopy,
+  ledgerRunner, linkEarlier, retryEarlier, statements, withLedger, type CopyChoice, type EarlierLedger, type LinkReport,
 } from './storage';
 import type { SyncEngine } from './sync/engine';
 import { Banner, Button, TabBar, useTheme, type BannerTone } from './ui';
@@ -43,15 +42,9 @@ import { createEngine, useLedger, type Draft } from './useLedger';
 const pdf = requireNativeModule<{ read(uri: string): Promise<{ id: string; text: string }> }>('StatementPdf');
 
 const account = new Account(expoFetch as unknown as Fetch, passkeys);
-const remote = new Remote(account);
 const preferences = new OpLog(withLedger);
-// Filled-in emails, resolved on the server once their entries have synced (C4).
-const resolutions = new Resolutions(withLedger, remote);
 // Saves each entry sheet at most once.
 const sheets = new SheetSaver();
-// The account this device's ledger syncs with. Its ops never go to another account.
-const BOUND_USER = 'sync.user';
-const NOT_AVAILABLE = 'Email ingestion isn’t available on this server yet.';
 
 type Tab = 'ledger' | 'review' | 'budgets' | 'activity' | 'settings';
 type Phase = 'loading' | 'locked' | 'ready';
@@ -93,14 +86,10 @@ function Ledger() {
   const [importDraft, setImportDraft] = useState<ImportDraft | null>(null);
   const [server, setServer] = useState(DEFAULT_SERVER);
   const [pendingEmail, setPendingEmail] = useState<string | null>(null);
-  const [remoteState, setRemoteState] = useState<RemoteSection>({ inboundAddress: null, settings: null, confirmations: [], note: null });
-  const [emails, setEmails] = useState<UnparsedEmail[]>([]);
-  const [emailsNote, setEmailsNote] = useState<string | null>(null);
-  const [emailsMore, setEmailsMore] = useState<string | null>(null);
-  const [activity, setActivity] = useState<ActivityItem[]>([]);
-  const [activityNote, setActivityNote] = useState<string | null>(null);
-  const [activityMore, setActivityMore] = useState<string | null>(null);
-  const [failedResolutions, setFailedResolutions] = useState<StoredResolution[]>([]);
+  // The signed-in account's server data (inbox, activity, settings, resolutions), for one
+  // credential generation and one ledger. Replaced, and so emptied, at every switch.
+  const accountData = useRef<AccountData | null>(null);
+  const [view, setView] = useState<AccountView>(EMPTY_VIEW);
   const [earlier, setEarlier] = useState<EarlierLedger[]>([]);
   const [copies, setCopies] = useState<{ id: string; copies: CopyChoice[] }[]>([]);
   // The first sign-in on a device with earlier ledgers: which to link, before sync starts.
@@ -122,12 +111,30 @@ function Ledger() {
     setCopies(groups);
   }, []);
 
+  // Opens the account data for the current credentials and ledger, closing the previous
+  // one: its work still running stops, and the screens start empty. `fresh` after the
+  // ledger was replaced, for the same account.
+  const openAccountData = useCallback((fresh = false): AccountData | null => {
+    const credentials = account.credentials();
+    const current = accountData.current;
+    if (!fresh && current && !current.isClosed && current.credentials.generation === credentials?.generation) return current;
+    current?.close();
+    const next = credentials ? new AccountData(account, credentials, ledgerRunner()) : null;
+    accountData.current = next;
+    setView(next?.view ?? EMPTY_VIEW);
+    next?.subscribe(setView);
+    return next;
+  }, []);
+
   // Sync for one credential generation: its transport refuses to work for any other.
   const start = useCallback((target: SyncEngine, credentials: Credentials) => {
     if (account.credentials()?.generation !== credentials.generation) return;
     target.setTransport(new HttpTransport(account, credentials));
-    target.sync().catch(syncFailed);
-  }, [syncFailed]);
+    // This ledger now belongs to the account: its email resolutions may be sent.
+    const data = openAccountData();
+    if (data?.credentials.generation === credentials.generation) data.bind();
+    target.syncSoon().catch(syncFailed);
+  }, [syncFailed, openAccountData]);
 
   // Starts syncing for the signed-in account. A round of the previous account is stopped
   // first. Sync waits while this ledger belongs to another account, and at the first
@@ -163,14 +170,17 @@ function Ledger() {
     if (!engine || !linking) return;
     const { credentials } = linking;
     await perform(async () => {
-      await chooseEarlierLedgers(choices);
+      // The user may have signed out while choosing: then nothing was decided.
+      if (account.credentials()?.generation !== credentials.generation) {
+        setLinking(null);
+        return;
+      }
+      // The choices are recorded for this account, binding the ledger to it, before any
+      // conversion: if it is interrupted, it resumes for this account only.
+      await chooseEarlierLedgers(choices, credentials.userId);
       const text = linkedText(await linkEarlier(engine));
       if (text) setNotice({ tone: 'info', text });
-      // The user may have signed out while choosing.
-      if (account.credentials()?.generation === credentials.generation) {
-        await preferences.setPreference(BOUND_USER, credentials.userId);
-        start(engine, credentials);
-      }
+      start(engine, credentials);
       setLinking(null);
       await loadEarlier();
     });
@@ -194,6 +204,7 @@ function Ledger() {
         setNotice({ tone: 'info', text: 'Ledgers from an earlier version of the app are in Settings, under Earlier ledgers. Add them there, or when you sign in.' });
       }
       setSession(current);
+      openAccountData(true);
       if (current) setServer(current.server);
       setPendingEmail((await account.pendingLink().catch(() => null))?.email ?? null);
       setEngine(next);
@@ -215,15 +226,12 @@ function Ledger() {
   // A revoked session stops sync, and drops a retry that was waiting; the ledger stays.
   useEffect(() => account.subscribe((next) => {
     setSession(next);
+    openAccountData();
     if (!next) {
       engine?.detach().catch(() => {});
       setLinking(null);
     }
-  }), [engine]);
-
-  const loadResolutions = useCallback(async () => {
-    setFailedResolutions((await resolutions.all()).filter((resolution) => resolution.state === 'failed'));
-  }, []);
+  }), [engine, openAccountData]);
 
   // After each sync that completes, resolve the emails whose entries are now on the server.
   useEffect(() => {
@@ -233,15 +241,15 @@ function Ledger() {
       const { phase, lastSyncedAt } = engine.status;
       if (phase === 'idle' && lastSyncedAt !== last) {
         last = lastSyncedAt;
-        resolutions.flush().then(loadResolutions).catch(() => {});
+        accountData.current?.flushResolutions().catch(() => {});
       }
     });
-  }, [engine, loadResolutions]);
+  }, [engine]);
 
   // Sync when the app comes to the foreground, and retry at once when the network comes back.
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (state) => {
-      if (state === 'active' && engine?.online) engine.sync().catch(syncFailed);
+      if (state === 'active' && engine?.online) engine.syncSoon().catch(syncFailed);
     });
     const network = Network.addNetworkStateListener(({ isConnected, isInternetReachable }) => {
       if (isConnected && isInternetReachable !== false) engine?.nudge();
@@ -293,54 +301,10 @@ function Ledger() {
 
   // The server-side email features, loaded when a screen that shows them opens.
   const loadRemote = useCallback(async () => {
-    if (!account.session) return;
-    const [address, settings, inbox, items] = await Promise.allSettled([
-      remote.inboundAddress(), remote.settings(), remote.inbox(), remote.activity(),
-    ]);
-    const note = (result: PromiseSettledResult<unknown>) => (result.status === 'rejected'
-      ? unavailable(result.reason) ? NOT_AVAILABLE : message(result.reason) : null);
-    setRemoteState({
-      inboundAddress: address.status === 'fulfilled' ? address.value : null,
-      settings: settings.status === 'fulfilled' ? settings.value : null,
-      confirmations: inbox.status === 'fulfilled' ? inbox.value.gmail_confirmations : [],
-      note: note(settings),
-    });
-    // Emails filled in here are hidden until the server has them as done.
-    const resolving = new Set((await resolutions.all().catch(() => [])).map(({ fingerprint }) => fingerprint));
-    setEmails(inbox.status === 'fulfilled' ? inbox.value.emails.filter((email) => !resolving.has(email.fingerprint)) : []);
-    setEmailsMore(inbox.status === 'fulfilled' ? inbox.value.next_cursor : null);
-    setEmailsNote(inbox.status === 'rejected' && !unavailable(inbox.reason) ? note(inbox) : null);
-    setActivity(items.status === 'fulfilled' ? items.value.items : []);
-    setActivityMore(items.status === 'fulfilled' ? items.value.next_cursor : null);
-    setActivityNote(items.status === 'rejected' && !unavailable(items.reason) ? note(items) : null);
-    await loadResolutions();
-  }, [loadResolutions]);
-
-  // The next pages of the inbox or of the activity feed.
-  const moreEmails = () => perform(async () => {
-    if (!emailsMore) return;
-    const page = await remote.inbox(emailsMore);
-    const resolving = new Set((await resolutions.all()).map(({ fingerprint }) => fingerprint));
-    setEmails((list) => {
-      const seen = new Set(list.map(({ fingerprint }) => fingerprint));
-      return [...list, ...page.emails.filter(({ fingerprint }) => !seen.has(fingerprint) && !resolving.has(fingerprint))];
-    });
-    setEmailsMore(page.next_cursor);
-  });
-  const moreActivity = () => perform(async () => {
-    if (!activityMore) return;
-    const page = await remote.activity(activityMore);
-    setActivity((list) => {
-      const seen = new Set(list.map(({ id }) => id));
-      return [...list, ...page.items.filter(({ id }) => !seen.has(id))];
-    });
-    setActivityMore(page.next_cursor);
-  });
-
-  // The server returns each list it stored; show that.
-  const updateSettings = (patch: Partial<Settings>) => setRemoteState((previous) => ({
-    ...previous, settings: previous.settings ? { ...previous.settings, ...patch } : previous.settings,
-  }));
+    await accountData.current?.load();
+  }, []);
+  const moreEmails = () => perform(async () => { await accountData.current?.moreInbox(); });
+  const moreActivity = () => perform(async () => { await accountData.current?.moreActivity(); });
 
   useEffect(() => {
     if (session && (tab === 'settings' || tab === 'review' || tab === 'activity')) loadRemote().catch(() => {});
@@ -361,10 +325,9 @@ function Ledger() {
       if (!(await sheets.save(engine, sheet, form, flag))) return;
       if (sheet.kind === 'new') setDefaults((previous) => ({ ...previous, source: form.source, currency: form.currency }));
       if (sheet.kind === 'email') {
-        const { email } = sheet;
-        setEmails((list) => list.filter((item) => item.fingerprint !== email.fingerprint));
+        accountData.current?.forgetEmail(sheet.email.fingerprint);
         // The server resolves the email only once the entry is there: push now if online.
-        if (engine.online) engine.sync().catch(syncFailed);
+        if (engine.online) engine.syncSoon().catch(syncFailed);
       }
       setSheet(null);
       setNotice(null);
@@ -503,7 +466,7 @@ function Ledger() {
     status.phase === 'error' && status.message ? status.message : '',
     status.retryAt && !syncing ? `Trying again at ${new Date(status.retryAt).toLocaleTimeString()}.` : '',
   ].filter(Boolean).join(' ');
-  const reviewCount = data.drafts.length + data.conflicts.length + emails.length;
+  const reviewCount = data.drafts.length + data.conflicts.length + view.emails.length;
   const syncNow = () => engine?.sync().then(() => setNotice({ tone: 'success', text: 'Up to date.' })).catch(syncFailed);
   const lastCurrency = data.transactions.find((item) => item.lines.length)?.lines[0].currency;
 
@@ -522,8 +485,8 @@ function Ledger() {
         })} />;
       break;
     case 'review':
-      screen = <ReviewScreen synced={!!session} state={data.state} drafts={data.drafts} conflicts={data.conflicts} emails={emails} emailsNote={emailsNote}
-        moreEmails={!!emailsMore} failedResolutions={failedResolutions} banner={banner} busy={busy}
+      screen = <ReviewScreen synced={!!session} state={data.state} drafts={data.drafts} conflicts={data.conflicts} emails={view.emails} emailsNote={view.emailsNote}
+        moreEmails={!!view.inboxMore} failedResolutions={view.failedResolutions} banner={banner} busy={busy}
         copies={<DivergentCopies groups={copies} labels={new Map(earlier.map(({ scope, label }) => [scope, label]))} busy={busy}
           onKeep={(id, scope) => perform(async () => {
             if (!engine) return;
@@ -532,12 +495,13 @@ function Ledger() {
           })} />}
         onMoreEmails={moreEmails}
         onRetryResolution={(resolution) => perform(async () => {
-          await resolutions.retry(resolution.fingerprint);
-          await resolutions.flush();
-          await loadResolutions();
+          const current = accountData.current;
+          if (!current) return;
+          await current.resolutions.retry(resolution.fingerprint);
+          await current.flushResolutions();
         })}
         onDismissResolution={(resolution) => perform(async () => {
-          await resolutions.dismiss(resolution.fingerprint);
+          await accountData.current?.resolutions.dismiss(resolution.fingerprint);
           await loadRemote();
         })}
         onConfirm={(draft) => submit(() => [amendOp(draft.id, { ...draft.entry, flag: undefined })], 'Confirmed.')}
@@ -570,12 +534,16 @@ function Ledger() {
           setSheet({ kind: 'email', email, initial: blankForm({ date: email.received_at.slice(0, 10), currency: lastCurrency || 'SGD' }) });
         }}
         onIgnoreEmail={(email) => perform(async () => {
-          await remote.dismissEmail(email.fingerprint);
-          setEmails((list) => list.filter((item) => item.fingerprint !== email.fingerprint));
+          const current = accountData.current;
+          if ((await current?.call((remote) => remote.dismissEmail(email.fingerprint).then(() => true))) === true) {
+            current!.forgetEmail(email.fingerprint);
+          }
         })}
         onReparseEmail={(email) => perform(async () => {
           try {
-            const { status } = await remote.reparseEmail(email.fingerprint);
+            const result = await accountData.current?.call((remote) => remote.reparseEmail(email.fingerprint));
+            if (!result) return;
+            const { status } = result;
             setNotice(status === 'needs_review'
               ? { tone: 'info', text: 'Read again, but it still needs you to fill it in.' }
               : { tone: 'success', text: 'Read again with your current settings.' });
@@ -601,14 +569,15 @@ function Ledger() {
         ])} />;
       break;
     case 'activity':
-      screen = <ActivityScreen synced={!!session} state={data.state} merges={data.merges} remote={activity} remoteNote={activityNote}
-        more={!!activityMore} onMore={moreActivity} banner={banner} busy={busy}
-        onUndoMerge={(record: MergeRecord) => submit(() => [unmergeOp(record.opId)], 'Merge undone. Both entries are back.')}
-        onUndoRemote={(item) => { if (item.undo) submit(() => [item.undo!], 'Undone.'); }} />;
+      screen = <ActivityScreen synced={!!session} state={data.state} cards={activityCards(data.merges, view.activity)} remoteNote={view.activityNote}
+        more={!!view.activityMore} onMore={moreActivity} banner={banner} busy={busy}
+        onUndo={(undo) => submit(() => [undo], undo.op === 'unmerge' ? 'Merge undone. Both entries are back.' : 'Undone.')} />;
       break;
     case 'settings':
       screen = <SettingsScreen session={session} statusLine={statusLine} server={server} setServer={setServer}
-        pendingEmail={pendingEmail} passkeys={!!passkeys} remote={remoteState} banner={banner} busy={busy} syncing={syncing}
+        pendingEmail={pendingEmail} passkeys={!!passkeys} banner={banner}
+        remote={{ inboundAddress: view.inboundAddress, settings: view.settings, confirmations: view.confirmations, note: view.settingsNote, more: !!view.inboxMore }}
+        onMoreConfirmations={moreEmails} busy={busy} syncing={syncing}
         earlier={<EarlierLedgersSection ledgers={earlier} busy={busy}
           onLink={(ledger) => Alert.alert(`Add ${ledger.label} to this ledger?`, session
             ? `Its statements are added to your ledger and synced to ${session.email ?? 'your account'}.`
@@ -616,7 +585,8 @@ function Ledger() {
             { text: 'Cancel', style: 'cancel' },
             { text: 'Add', onPress: () => perform(async () => {
               if (!engine) return;
-              await chooseEarlierLedgers(new Map([[ledger.scope, 'linked']]));
+              // Signed in, for this account's ledger; signed out, on this iPhone until the first sign-in.
+              await chooseEarlierLedgers(new Map([[ledger.scope, 'linked']]), account.credentials()?.userId ?? null);
               setNotice({ tone: 'info', text: linkedText(await linkEarlier(engine)) ?? 'Nothing new to add.' });
               await loadEarlier();
             }) },
@@ -651,23 +621,36 @@ function Ledger() {
         onRotate={() => Alert.alert('Use a new address?', 'Mail sent to the old address will no longer reach your ledger. Update your forwarding rules afterwards.', [
           { text: 'Cancel', style: 'cancel' },
           { text: 'New address', style: 'destructive', onPress: () => perform(async () => {
-            const address = await remote.rotateInboundAddress();
-            setRemoteState((previous) => ({ ...previous, inboundAddress: address }));
+            const current = accountData.current;
+            const address = await current?.call((remote) => remote.rotateInboundAddress());
+            if (address) current!.showAddress(address);
           }) },
         ])}
         onOpenLink={(url) => { Linking.openURL(url).catch(() => {}); }}
         onAutoMerge={(enabled) => perform(async () => {
-          await remote.setAutoMerge(enabled);
-          updateSettings({ auto_merge: enabled });
+          const current = accountData.current;
+          if ((await current?.call((remote) => remote.setAutoMerge(enabled).then(() => true))) === true) current!.showSettings({ auto_merge: enabled });
         })}
-        onSenders={(senders) => perform(async () => updateSettings({ allowed_senders: await remote.setAllowedSenders(senders) }))}
-        onHints={(hints) => perform(async () => updateSettings({ account_hints: await remote.setAccountHints(hints) }))}
-        onRules={(rules) => perform(async () => updateSettings({ category_rules: await remote.setCategoryRules(rules) }))}
+        onSenders={(senders) => perform(async () => {
+          const current = accountData.current;
+          const stored = await current?.call((remote) => remote.setAllowedSenders(senders));
+          if (stored) current!.showSettings({ allowed_senders: stored });
+        })}
+        onHints={(hints) => perform(async () => {
+          const current = accountData.current;
+          const stored = await current?.call((remote) => remote.setAccountHints(hints));
+          if (stored) current!.showSettings({ account_hints: stored });
+        })}
+        onRules={(rules) => perform(async () => {
+          const current = accountData.current;
+          const stored = await current?.call((remote) => remote.setCategoryRules(rules));
+          if (stored) current!.showSettings({ category_rules: stored });
+        })}
         onConfirmationDone={(confirmation) => perform(async () => {
-          await remote.dismissEmail(confirmation.fingerprint);
-          setRemoteState((previous) => ({
-            ...previous, confirmations: previous.confirmations.filter((item) => item.fingerprint !== confirmation.fingerprint),
-          }));
+          const current = accountData.current;
+          if ((await current?.call((remote) => remote.dismissEmail(confirmation.fingerprint).then(() => true))) === true) {
+            current!.forgetConfirmation(confirmation.fingerprint);
+          }
         })} />;
       break;
   }

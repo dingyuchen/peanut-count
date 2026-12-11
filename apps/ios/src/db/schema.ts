@@ -116,11 +116,14 @@ export const emailResolutions = sqliteTable('email_resolutions', {
 
 // Statement scopes from before the op log (the device ledger and each account of the old
 // sync server) and what the user chose: `linked` scopes are added to this ledger, `kept`
-// ones stay as they are. A scope without a row has not been decided yet.
+// ones stay as they are. A scope without a row has not been decided yet. `destination`:
+// the user id of the account the choice was made for, written in the same transaction
+// that binds the ledger to that account; null when it was made signed out.
 export type LegacyChoice = 'linked' | 'kept';
 export const legacyScopes = sqliteTable('legacy_scopes', {
   scope: text().primaryKey(),
   choice: text().$type<LegacyChoice>().notNull(),
+  destination: text(),
 });
 
 // What happened to each statement of a linked scope. `imported`: its ops were queued in

@@ -179,6 +179,9 @@ export class Account {
     return this.keychainQueue.run(async () => {
       if (generation !== this.generation) throw new StaleSessionError();
       await SecureStore.setItemAsync(SESSION_ITEM, JSON.stringify(session), keychain);
+      // A sign-out or sign-in during the write wins. Its own write is queued behind this
+      // one and puts the Keychain right; the old session must not come back in memory.
+      if (generation !== this.generation) throw new StaleSessionError();
       this.current = session;
       this.publish();
       return session;

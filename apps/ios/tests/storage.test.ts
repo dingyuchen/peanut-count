@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { beforeEach, test } from 'node:test';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import * as SecureStore from 'expo-secure-store';
 import * as SQLite from 'expo-sqlite';
 import { defaultDatabaseDirectory, openDatabaseAsync } from 'expo-sqlite';
@@ -97,6 +97,42 @@ test('earlier ledgers stay as they were until the user links them, and unselecte
   await assert.rejects(storage.importStatement(engine, statement('a')), /already in this ledger/);
 });
 
+test('first-sign-in choices belong to their account: an interrupted conversion resumes for it alone, and another account finds the ledger bound', async () => {
+  await storage.addStatement('device', statement('a'));
+  await storage.addStatement('old', twoRows('b'));
+  await storage.addStatement('other', statement('c'));
+  const bound = () => preferenceProbe.preference(storage.BOUND_USER);
+
+  // Alice links both at her first sign-in; the app is killed before the first conversion finishes.
+  await storage.chooseEarlierLedgers(new Map([['device', 'linked'], ['old', 'linked']]), 'alice');
+  crash.resetFaults();
+  crash.faults.after = 0;
+  await storage.linkEarlier(new SyncEngine(new OpLog(storage.withLedger))).catch(() => {});
+  crash.resetFaults();
+  await storage.closeLedger();
+  assert.deepEqual(await moves(), [], 'nothing was converted');
+
+  // Her session is revoked and Bob signs in. The ledger is Alice's (the app asks Bob to
+  // sign out or erase it); his choices cannot be recorded against it either.
+  assert.equal(await bound(), 'alice');
+  await assert.rejects(storage.chooseEarlierLedgers(new Map([['other', 'linked']]), 'bob'), storage.BoundElsewhereError);
+  assert.equal((await storage.earlierLedgers()).find(({ scope }) => scope === 'other')!.choice, null);
+
+  // A choice recorded for another account (from before this ledger was bound) is not converted.
+  await storage.withLedger(({ db }) => db.run(sql`INSERT INTO legacy_scopes (scope, choice, destination) VALUES ('other', 'linked', 'bob')`));
+  // Relaunched: the conversion resumes, for Alice.
+  assert.deepEqual(await storage.linkEarlier(new SyncEngine(new OpLog(storage.withLedger))), { imported: 2, failed: 0, divergent: 0 });
+  assert.deepEqual(await moves(), ['a Lunch -12.00', 'b Market -30.10', 'b Refund 5.00']);
+  assert.equal(await storage.isImported('c'), false);
+});
+
+test('linking signed out stays on this iPhone, and binds no account', async () => {
+  await storage.addStatement('device', statement('a'));
+  await storage.chooseEarlierLedgers(new Map([['device', 'linked']]));
+  assert.deepEqual(await storage.linkEarlier(new SyncEngine(new OpLog(storage.withLedger))), { imported: 1, failed: 0, divergent: 0 });
+  assert.equal(await preferenceProbe.preference(storage.BOUND_USER), undefined);
+});
+
 test('copies of one PDF with different rows wait in review, and the copy picked is imported once', async () => {
   await storage.addStatement('device', twoRows('a'));
   await storage.addStatement('old-1', twoRows('a', '-31.00'));
@@ -131,6 +167,32 @@ test('copies of one PDF with different rows wait in review, and the copy picked 
     .map((directive) => directive.entry.type === 'transaction' && `${directive.entry.meta?.statement} ${directive.entry.postings[0].units.number}`);
   assert.deepEqual(active.sort(), ['a -29.00', 'a 5.00', 'same -12.00']);
   assert.deepEqual((await storage.statements('ledger')).find(({ id }) => id === 'a'), twoRows('a', '-29.00'));
+});
+
+test('replacing an imported PDF twice reverses only the entries in effect, never one already reversed', async () => {
+  await storage.addStatement('device', twoRows('a'));
+  const engine = new SyncEngine(new OpLog(storage.withLedger));
+  await storage.chooseEarlierLedgers(new Map([['device', 'linked']]));
+  await storage.linkEarlier(engine);
+  // The user had already reversed one of the imported entries by hand.
+  const refund = (await engine.state()).directives().find((directive) => directive.entry.type === 'transaction' && directive.entry.narration === 'Refund')!;
+  await engine.submit(() => [createOp({ type: 'reverse', date: '2026-11-05', target: refund.id })]);
+
+  const effect = async () => {
+    const state = await engine.state();
+    const reversals = state.directives().flatMap((directive) => (directive.entry.type === 'reverse' ? [directive.entry.target] : []));
+    const live = state.directives().filter((directive) => directive.status === 'active' && directive.entry.type === 'transaction' && !state.isReversed(directive.id))
+      .map((directive) => directive.entry.type === 'transaction' && `${directive.entry.narration} ${directive.entry.postings[0].units.number}`);
+    return { live: live.sort(), reversedTwice: reversals.length - new Set(reversals).size };
+  };
+  for (const [scope, amount] of [['old-1', '-29.00'], ['old-2', '-28.00']] as const) {
+    await storage.addStatement(scope, twoRows('a', amount));
+    await storage.chooseEarlierLedgers(new Map([[scope, 'linked']]));
+    assert.deepEqual(await storage.linkEarlier(engine), { imported: 0, failed: 0, divergent: 1 });
+    await storage.keepCopy(engine, 'a', scope);
+    assert.deepEqual(await effect(), { live: [`Market ${amount}`, 'Refund 5.00'], reversedTwice: 0 }, `after keeping ${scope}`);
+  }
+  assert.deepEqual(await storage.divergentCopies(), []);
 });
 
 test('a statement that fails the checks is recorded with the reason and can be tried again', async () => {
@@ -216,7 +278,7 @@ test('adopts a ledger created before Drizzle', async () => {
   assert.equal(await new OpLog(storage.withLedger).preference('mode'), 'synced');
   await storage.addStatement('device', statement('new'));
   assert.deepEqual((await storage.statements('device')).map(({ id }) => id), ['new', 'old']);
-  assert.equal(inspect<{ n: number }>('SELECT count(*) AS n FROM __drizzle_migrations').n, 3);
+  assert.equal(inspect<{ n: number }>('SELECT count(*) AS n FROM __drizzle_migrations').n, migrations.journal.entries.length);
 });
 
 test('an erase waits for queued work and delays new opens until it finishes', async () => {

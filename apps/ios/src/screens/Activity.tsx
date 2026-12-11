@@ -1,24 +1,23 @@
 import type { ReactElement } from 'react';
 import { ScrollView, Text, View } from 'react-native';
-import type { LedgerState, MergeRecord } from '../ledger/state';
-import { summarizeEntry } from '../present';
-import type { ActivityItem } from '../remote';
+import type { LedgerState } from '../ledger/state';
+import type { Op } from '../ops';
+import { summarizeEntry, type ActivityCard } from '../present';
 import { Banner, Button, Pill, shortDate, useTheme } from '../ui';
 
 // Merges (automatic ones first of all) and the server's automatic categorizations, each
 // with Undo. Undoing a merge queues an `unmerge`, which restores both entries.
-export function ActivityScreen({ synced, state, merges, remote, remoteNote, more, banner, busy, onUndoMerge, onUndoRemote, onMore }: {
+export function ActivityScreen({ synced, state, cards, remoteNote, more, banner, busy, onUndo, onMore }: {
   synced: boolean;
   state: LedgerState | null;
-  merges: { record: MergeRecord; undoable: boolean }[];
-  remote: ActivityItem[];
+  // The replica's merges joined with the server's activity (see activityCards).
+  cards: ActivityCard[];
   remoteNote: string | null;
   // More activity than one load fetched.
   more: boolean;
   banner: ReactElement | null;
   busy: boolean;
-  onUndoMerge: (record: MergeRecord) => void;
-  onUndoRemote: (item: ActivityItem) => void;
+  onUndo: (undo: Op) => void;
   onMore: () => void;
 }) {
   const { s } = useTheme();
@@ -29,13 +28,23 @@ export function ActivityScreen({ synced, state, merges, remote, remoteNote, more
       <Text style={s.secondary}>When a bank email matches an entry you made, they are merged. Undo any merge that is wrong.</Text>
     </View>
     {banner}
-    {merges.length === 0 && remote.length === 0 && <View style={s.card}><Text style={s.secondary}>No merges yet.</Text></View>}
-    {merges.map(({ record, undoable }) => {
+    {cards.length === 0 && <View style={s.card}><Text style={s.secondary}>No merges yet.</Text></View>}
+    {cards.map((card) => {
+      if (card.kind === 'remote') {
+        const { item, undo } = card;
+        return <View key={card.key} style={s.card}>
+          <Text style={s.headline}>{item.kind === 'auto_categorize' ? 'Categorized automatically' : 'Merged automatically'}</Text>
+          <Text style={s.secondary}>{item.summary}</Text>
+          <Text style={s.footnote}>{shortDate(item.created_at.slice(0, 10))}</Text>
+          {undo && <Button compact variant="secondary" label="Undo" disabled={busy} onPress={() => onUndo(undo)} />}
+        </View>;
+      }
+      const { record, undo } = card;
       const kept = entryOf(record.keep);
       const absorbed = entryOf(record.absorb);
       const title = kept ? summarizeEntry(kept).title : 'An entry';
       const merchant = absorbed?.type === 'transaction' ? absorbed.meta?.bank_merchant ?? absorbed.payee ?? 'an email' : 'an email';
-      return <View key={record.opId} style={s.card}>
+      return <View key={card.key} style={s.card}>
         <View style={{ gap: 2 }}>
           <Text style={s.headline}>{record.ended === 'voided' ? 'Merge ended' : record.undone ? 'Merge undone' : record.auto ? 'Merged automatically' : 'Merged'}</Text>
           <Text style={s.secondary}>{`${merchant} → ${title}`}{kept ? ` · ${shortDate(kept.date)}` : ''}</Text>
@@ -45,18 +54,11 @@ export function ActivityScreen({ synced, state, merges, remote, remoteNote, more
           {synced && record.pending && <Pill tone="muted" label="Not synced" />}
         </View>
         {record.ended === 'voided' && <Text style={s.footnote}>The entry was deleted, so the email is back in Review.</Text>}
-        {!record.undone && (undoable
-          ? <Button compact variant="secondary" label="Undo" disabled={busy}
-            onPress={() => onUndoMerge(record)} />
+        {!record.undone && (undo
+          ? <Button compact variant="secondary" label="Undo" disabled={busy} onPress={() => onUndo(undo)} />
           : <Text style={s.footnote}>This entry changed after the merge, so it can’t be undone here.</Text>)}
       </View>;
     })}
-    {remote.map((item) => <View key={item.id} style={s.card}>
-      <Text style={s.headline}>{item.kind === 'auto_categorize' ? 'Categorized automatically' : 'Merged automatically'}</Text>
-      <Text style={s.secondary}>{item.summary}</Text>
-      <Text style={s.footnote}>{shortDate(item.created_at.slice(0, 10))}</Text>
-      {item.undo && <Button compact variant="secondary" label="Undo" disabled={busy} onPress={() => onUndoRemote(item)} />}
-    </View>)}
     {more && <Button variant="secondary" label="Load more" disabled={busy} onPress={onMore} />}
     {remoteNote && <Banner text={remoteNote} />}
   </ScrollView>;

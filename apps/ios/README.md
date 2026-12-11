@@ -195,9 +195,14 @@ with the same op ids. Offline, changes wait in the outbox.
   be read (a newer op format), the ledger keeps its last good state, and sync
   and edits pause with a message naming the op.
 - A failed round is retried after 2 s, doubling up to 5 minutes, with jitter,
-  or after the server's `Retry-After`. That covers offline, 408, 409, 429 and
-  5xx. A refused change, or any other 4xx, waits for the user. When the
-  network comes back (`expo-network`), the app retries at once.
+  or after the server's `Retry-After`. That covers offline, 408, 429 and 5xx.
+  A refused change, a 409, or any other 4xx stops sync and is shown until the
+  user syncs again. When the network comes back (`expo-network`), the app
+  retries at once.
+- When the server asks clients to wait (a 429, or any `Retry-After`), that
+  time is kept apart from the backoff. No automatic trigger goes before it:
+  not an edit, the network coming back, or the app coming to the foreground.
+  Only **Sync now** does.
 
 The on-device ledger belongs to the first account it syncs with. Signing in
 to another account offers to erase it first.
@@ -232,11 +237,23 @@ It reads the links from `services/edge/.wrangler/tmp/email/` (override with
 The inbox, settings and activity screens use the edge's C4 API. A server
 without it answers 404, and the screens say email ingestion isn't available.
 A filled-in email is resolved on the server only after its entry has synced
-(the edge answers 409 until then). The resolution is stored with the entry, in
-the same transaction, and sent after the sync that pushes the entry. If the
-entry is rejected and corrected, the resolution follows it. If the change is
-discarded, the email is back in the inbox. If the server refuses the
-resolution for good, **Review** shows it with **Try again**. A Save tapped
+(the edge answers 409 `stale_target` until then). The resolution is stored
+with the entry's create, in the same transaction, with the fields that create
+records. It is sent once, after the sync that pushes the entry. The edge
+keeps the first resolve of an email, so a later edit of the entry is an
+ordinary amend and is never sent as a second resolve. If the create is
+rejected and corrected, the resolution follows the corrected create. If the
+change is discarded, the email is back in the inbox. Any other refusal (a
+different 409, or a 4xx other than 408 and 429) is shown in **Review** with
+**Try again**.
+
+The inbox, activity, settings and resolutions belong to one sign-in. Their
+calls use the same credential generation as sync. Once the account signs
+out or another signs in, nothing more is sent in its name, late answers are
+dropped, and the screens start empty for the next account. At the first
+sign-in, choosing which earlier ledgers to link records the choices with the
+account and binds the ledger to it in one write, before anything is
+converted. An interrupted conversion resumes for that account only. A Save tapped
 twice records one entry. Inbox and activity lists longer than 20 pages show
 **Load more**. To try email matching: forward a card alert for an amount you
 also entered on the iPhone to the inbound address and sync. The alert appears
@@ -253,5 +270,10 @@ against a fake edge server (`tests/support/fake-server.ts`), including an
 offline-then-online scenario. The fake server runs the real matcher from the
 core's WASM build (`@peanut/core-wasm`, built by `npm run build` there or by
 turbo), and `tests/edge-bodies.test.ts` checks that the client reads every
-body the edge emits and agrees with the core on the resulting rows. The tests run the real queries against
-`node:sqlite` through test doubles in `tests/support/`.
+body the edge emits and agrees with the core on the resulting rows.
+`tests/account-edge.test.ts` runs the real edge Worker in Miniflare
+(`tests/support/edge-worker.ts` bundles `services/edge` with its wrangler and
+delivers DKIM-signed mail through its email handler). It covers the C4
+resolve and account switches against the real endpoints. It needs
+`services/edge`'s dependencies installed. The tests run the real queries
+against `node:sqlite` through test doubles in `tests/support/`.

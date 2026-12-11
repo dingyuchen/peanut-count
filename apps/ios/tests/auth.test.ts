@@ -117,6 +117,39 @@ const storedSession = async () => {
   return stored ? (JSON.parse(stored) as { userId: string }).userId : null;
 };
 
+for (const next of ['sign-out', 'another sign-in'] as const) {
+  test(`a refresh whose Keychain write is still running at ${next} does not bring the old session back`, async () => {
+    const server = new FakeServer();
+    const account = new Account(server.fetch, null, () => server.now);
+    await signIn(server, account);
+    const ana = account.session!;
+    const seen: (string | null)[] = [];
+    account.subscribe((session) => seen.push(session?.userId ?? null));
+    server.now += 14.5 * 60 * 1000;
+    const write = (SecureStore as unknown as { holdNextWrite(key: string): { arrived: Promise<void>; release(): void } })
+      .holdNextWrite('peanut.session');
+    const call = account.call('/v1/me');
+    await write.arrived;
+    let switched: Promise<unknown>;
+    if (next === 'sign-out') {
+      switched = account.signOut();
+    } else {
+      await account.requestMagicLink(SERVER, 'bob@example.com');
+      switched = account.completeMagicLink(server.sent.at(-1)!.link);
+      // The new session is in place at once; its Keychain write waits behind Ana's.
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    write.release();
+    await switched;
+    await assert.rejects(call, StaleSessionError);
+    const expected = next === 'sign-out' ? null : 'user-bob@example.com';
+    assert.equal(account.session?.userId ?? null, expected);
+    assert.notEqual(account.session?.refreshToken, ana.refreshToken);
+    assert.equal(await storedSession(), expected);
+    assert.deepEqual(seen, [expected]);
+  });
+}
+
 for (const outcome of ['succeeds', 'is refused'] as const) {
   test(`a refresh that ${outcome} after sign-out does not bring the session back`, async () => {
     const server = new FakeServer();

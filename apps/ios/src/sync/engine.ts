@@ -13,8 +13,13 @@
 //   the committed ops this device folds are always a prefix of the server's log.
 // - If a committed op cannot be folded, the ledger keeps its last good state, and sync
 //   and local edits stop until an update of the app can read that op.
-// - Transient failures (offline, 408, 409, 429, 5xx) are retried with capped, jittered
-//   backoff, honoring Retry-After; `nudge` retries at once when the network comes back.
+// - Transient failures (offline, 408, 429, 5xx) are retried with capped, jittered backoff;
+//   `nudge` retries at once when the network comes back. Any other refusal (a 409 too)
+//   stops sync and is shown, until the user syncs again.
+// - When the server asks clients to wait (429, or a Retry-After), the earliest time it named
+//   is kept apart from the backoff and the edit debounce: no automatic trigger (an edit, the
+//   network coming back, the app returning to the foreground) sends anything before it. Only
+//   the user's own Sync now does.
 
 import { SerialQueue } from '../db/client';
 import { OpLog, rowKey, type Accepted, type OpRecord, type Rejected, type RowChanges, type Within } from '../db/oplog';
@@ -94,6 +99,8 @@ export interface EngineOptions {
   retryMaxMs?: number;
   random?: () => number;
   timers?: Timers;
+  // The clock, for the server's earliest retry time.
+  now?: () => number;
   newId?: () => string;
   log?: (message: string) => void;
 }
@@ -129,7 +136,7 @@ const MAX_RETRY_AFTER_MS = 60 * 60 * 1000;
 // A failure that may pass if the same request is sent again later.
 export function isTransient(error: unknown): boolean {
   if (error instanceof NetworkError) return true;
-  return error instanceof HttpError && (error.status === 408 || error.status === 409 || error.status === 429 || error.status >= 500);
+  return error instanceof HttpError && (error.status === 408 || error.status === 429 || error.status >= 500);
 }
 
 const defaultTimers: Timers = { set: (work, delay) => setTimeout(work, delay), clear: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>) };
@@ -148,13 +155,15 @@ export class SyncEngine {
   private again = false;
   private timer: unknown = null;
   private attempt = 0;
+  // The earliest time the server allows the next automatic request (429 or Retry-After).
+  private notBefore = 0;
   status: SyncStatus = { phase: 'idle', pending: 0, conflicts: 0 };
 
   constructor(log: OpLog, options: EngineOptions = {}) {
     this.log = log;
     this.options = {
       pullLimit: 500, maxPushOps: 500, maxPushBytes: 2 * 1024 * 1024, debounceMs: 2000,
-      retryBaseMs: 2000, retryMaxMs: 5 * 60 * 1000, random: Math.random, timers: defaultTimers,
+      retryBaseMs: 2000, retryMaxMs: 5 * 60 * 1000, random: Math.random, timers: defaultTimers, now: Date.now,
       newId: () => uuidv7(), ...options,
     };
   }
@@ -327,9 +336,15 @@ export class SyncEngine {
     return this.log.all().then((all) => all.filter((op) => op.state === 'conflict'));
   }
 
-  // Debounced sync after local edits.
+  // How long the server still asks this device to wait, in milliseconds.
+  private serverWait(): number {
+    return Math.max(0, this.notBefore - this.options.now());
+  }
+
+  // Debounced sync after local edits; never before the server's earliest retry time.
   schedule(delay = this.options.debounceMs): void {
     if (!this.transport) return;
+    delay = Math.max(delay, this.serverWait());
     this.cancelSchedule();
     this.timer = this.options.timers.set(() => {
       this.timer = null;
@@ -342,18 +357,33 @@ export class SyncEngine {
     this.timer = null;
   }
 
-  // The network came back (or the app returned to the foreground): retry now instead of
-  // waiting out the backoff.
+  // The network came back: retry now instead of waiting out the backoff, unless the server
+  // asked to wait: then at the time it named.
   nudge(): void {
     if (!this.transport || this.status.fault) return;
     if (this.status.phase !== 'offline' && this.status.phase !== 'error' && !this.status.pending && this.timer === null) return;
+    if (this.serverWait() > 0) {
+      if (this.timer === null) this.schedule(0);
+      return;
+    }
     this.attempt = 0;
     this.cancelSchedule();
     this.sync().catch(() => {});
   }
 
-  // One sync round. Calls during a round share it and run one more round after it, so
-  // an edit made mid-round is pushed without waiting for the next trigger.
+  // A sync the app starts by itself (sign-in, foreground, an email filled in): at once,
+  // or at the server's earliest retry time if it asked to wait.
+  syncSoon(): Promise<SyncReport | null> {
+    if (this.serverWait() > 0) {
+      if (this.timer === null) this.schedule(0);
+      return Promise.resolve(null);
+    }
+    return this.sync();
+  }
+
+  // One sync round, now: the user's Sync now. (The app's own triggers use syncSoon.) Calls
+  // during a round share it and run one more round after it, so an edit made mid-round is
+  // pushed without waiting for the next trigger.
   sync(): Promise<SyncReport> {
     if (this.running) {
       this.again = true;
@@ -398,6 +428,7 @@ export class SyncEngine {
       }
       report.conflicts = this.status.conflicts;
       this.attempt = 0;
+      this.notBefore = 0;
       this.status = { ...this.status, phase: 'idle', message: undefined, lastSyncedAt: Date.now() };
       this.emit();
       return report;
@@ -438,8 +469,12 @@ export class SyncEngine {
     const asked = error instanceof HttpError && error.retryAfterMs !== undefined ? Math.min(error.retryAfterMs, MAX_RETRY_AFTER_MS) : undefined;
     const delay = asked ?? jittered;
     this.attempt += 1;
+    // Asked by the server to wait: no automatic trigger may come sooner.
+    if (asked !== undefined || (error instanceof HttpError && error.status === 429)) {
+      this.notBefore = Math.max(this.notBefore, this.options.now() + delay);
+    }
     this.schedule(delay);
-    this.status = { ...this.status, retryAt: Date.now() + delay };
+    this.status = { ...this.status, retryAt: this.options.now() + Math.max(delay, this.serverWait()) };
     this.emit();
   }
 

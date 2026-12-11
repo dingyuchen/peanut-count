@@ -1,22 +1,26 @@
-// Filled-in emails waiting to be resolved on the server (C4). C4's resolve answers 409
-// stale_target until the entry's op is on the server, so each resolution is kept as a row
-// keyed by the email's fingerprint and sent after the sync that commits its op.
+// Filled-in emails waiting to be resolved on the server (C4). The edge marks an email
+// resolved once, by the op that recorded it, and keeps the fields of that first resolve:
+// a completed resolve cannot be changed. So the client resolves each email exactly once.
 //
-// - The row is written in the same transaction as the entry's op (see `write`), so there
-//   is never an entry without its resolution or the other way round, and an email can be
-//   filled in once.
-// - When a rejected op is replaced, the row follows the new op (OpLog.append); when it is
-//   discarded, the row goes too and the email is back in the inbox (OpLog.discard).
-// - A send deletes only the version it sent: if the user changed the entry meanwhile, the
-//   newer version stays to be sent next time.
-// - A permanent refusal (a 4xx other than 409) is kept as `failed`, with the reason, for
-//   the user to try again or dismiss.
+// - The row is written in the same transaction as the entry's create (see `writeResolution`),
+//   with the fields that create records. There is never an entry without its resolution or
+//   the other way round, and an email can be filled in once.
+// - It is sent only after the server acknowledged the create, since C4 answers 409
+//   stale_target until then. Editing the entry later is an ordinary amend: the resolution
+//   does not change and is never sent again.
+// - Before the create is acknowledged, a rejected create replaced by a corrected one moves the
+//   row to the new create with its fields (OpLog.append); a discarded one deletes the row, and
+//   the email is back in the inbox (OpLog.discard).
+// - The send belongs to one account and one ledger: once either is replaced the flush stops
+//   (StaleSessionError) before anything else is sent or written.
+// - A refusal other than 409 stale_target, 408, 429 or 5xx is kept as `failed`, with the
+//   reason, for the user to try again or dismiss.
 
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import type { LedgerDb } from './db/client';
 import type { Runner } from './db/oplog';
 import { emailResolutions, ops, type ResolutionFields } from './db/schema';
-import { HttpError, NetworkError } from './net';
+import { HttpError, NetworkError, StaleSessionError } from './net';
 import type { Resolution } from './remote';
 
 export interface StoredResolution {
@@ -40,10 +44,17 @@ export async function writeResolution(tx: LedgerDb, fingerprint: string, opId: s
   if (!inserted.length) throw new AlreadyFilledError();
 }
 
-// In the transaction that changes an entry: the resolution waiting for it, if any, now
-// carries the corrected fields.
-export async function updateResolution(tx: LedgerDb, opId: string, fields: ResolutionFields): Promise<void> {
+// In the transaction that replaces a rejected create (never acknowledged) with a corrected
+// one: the resolution, already moved to the new create, takes the fields it records.
+export async function correctResolution(tx: LedgerDb, opId: string, fields: ResolutionFields): Promise<void> {
   await tx.update(emailResolutions).set({ fields, state: 'waiting', reason: null }).where(eq(emailResolutions.opId, opId)).run();
+}
+
+// Whether a failed resolve may succeed later without the user doing anything.
+function retryable(error: unknown): boolean {
+  if (error instanceof NetworkError) return true;
+  if (!(error instanceof HttpError)) return false;
+  return (error.status === 409 && error.code === 'stale_target') || error.status === 408 || error.status === 429 || error.status >= 500;
 }
 
 export class Resolutions {
@@ -72,18 +83,19 @@ export class Resolutions {
     }).from(emailResolutions).innerJoin(ops, eq(ops.opId, emailResolutions.opId))
       .where(and(eq(emailResolutions.state, 'waiting'), eq(ops.state, 'synced'))).all());
     for (const { fingerprint, opId, fields } of ready) {
-      // Only the version that was sent: an edit made while the request ran stays queued.
-      const sent = and(eq(emailResolutions.fingerprint, fingerprint), eq(emailResolutions.opId, opId),
-        sql`${emailResolutions.fields} = ${JSON.stringify(fields)}`);
+      const row = and(eq(emailResolutions.fingerprint, fingerprint), eq(emailResolutions.opId, opId));
       try {
         await this.remote.resolveEmail(fingerprint, { op_id: opId, ...fields });
-        await this.run(({ db }) => db.delete(emailResolutions).where(sent).run());
       } catch (error) {
-        // Not there yet (409), offline or a server failure: the next sync tries again.
-        if (error instanceof NetworkError || (error instanceof HttpError && (error.status === 409 || error.status === 429 || error.status >= 500))) continue;
+        // Signed out, another account, or an erased ledger: nothing more for this flush.
+        if (error instanceof StaleSessionError) return;
+        if (retryable(error)) continue;
         if (!(error instanceof HttpError)) throw error;
-        await this.run(({ db }) => db.update(emailResolutions).set({ state: 'failed', reason: error.message }).where(sent).run());
+        await this.run(({ db }) => db.update(emailResolutions).set({ state: 'failed', reason: error.message }).where(row).run());
+        continue;
       }
+      // Resolved for good: the server keeps these fields whatever happens to the entry.
+      await this.run(({ db }) => db.delete(emailResolutions).where(row).run());
     }
   }
 

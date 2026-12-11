@@ -80,6 +80,8 @@ export interface RemoteSection {
   confirmations: GmailConfirmation[];
   // Shown instead of the email settings when the server does not have them (yet).
   note: string | null;
+  // The inbox has more pages, which may hold more confirmations.
+  more: boolean;
 }
 
 export function SettingsScreen(props: {
@@ -108,6 +110,7 @@ export function SettingsScreen(props: {
   onHints: (hints: AccountHint[]) => void;
   onRules: (rules: CategoryRule[]) => void;
   onConfirmationDone: (confirmation: GmailConfirmation) => void;
+  onMoreConfirmations: () => void;
   // Ledgers from before the op log.
   earlier: ReactElement | null;
 }) {
@@ -161,6 +164,7 @@ export function SettingsScreen(props: {
             <Text style={s.footnote}>Enter the code in Gmail’s forwarding settings, or open the link to allow forwarding.</Text>
             <Button compact variant="plain" label="Done" disabled={busy} onPress={() => props.onConfirmationDone(confirmation)} />
           </View>)}
+          {remote.more && <Button compact variant="plain" label="Check for more forwarding confirmations" disabled={busy} onPress={props.onMoreConfirmations} />}
         </Section>
 
         {remote.note && <Banner text={remote.note} />}

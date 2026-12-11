@@ -15,6 +15,7 @@ import { Account } from '../src/auth.ts';
 import { transactions } from '../src/db/queries.ts';
 import { NetworkError, type Fetch } from '../src/net.ts';
 import { createOp, mergeOp, posting, transaction } from '../src/ops.ts';
+import { activityCards } from '../src/present.ts';
 import type { Transport } from '../src/sync/engine.ts';
 import { HttpTransport, Remote } from '../src/remote.ts';
 import { device } from './support/ledger.ts';
@@ -121,9 +122,20 @@ test('two devices sync one account through the edge Worker, offline stretch incl
   const seen = await transactions((work) => work(tablet.ledger.client));
   assert.deepEqual(seen.map((item) => item.payee).sort(), ['Blue Bottle', 'Hawker Centre', 'Tiong Bahru']);
   assert.equal(await tablet.ledger.log.cursor(), await phone.ledger.log.cursor());
+  // Activity joins the server's item with the replica's merge (the item's id is the merge
+  // op id): one card, whose Undo is the served body itself.
+  const cards = async () => {
+    const replica = await tablet.ledger.engine.state();
+    const merges = replica.merges().map((record) => ({ record, undoable: replica.undoable(record) }));
+    return activityCards(merges, (await new Remote(tablet.account).activity()).items).filter((card) => card.key === auto.opId);
+  };
   const item = (await new Remote(tablet.account).activity()).items.find((entry) => entry.kind === 'auto_merge');
+  assert.equal(item?.id, auto.opId);
   assert.deepEqual(item?.undo, { op: 'unmerge', merge_op: auto.opId });
-  const [undoId] = await tablet.ledger.engine.submit(() => [item!.undo!]);
+  const [card] = await cards();
+  assert.equal((await cards()).length, 1, 'one card for the merge');
+  assert.deepEqual(card.undo, item!.undo);
+  const [undoId] = await tablet.ledger.engine.submit(() => [card.undo!]);
   await tablet.ledger.engine.sync();
   assert.deepEqual(await tablet.ledger.engine.conflicts(), []);
   const pushed = sent.map((text) => JSON.parse(text) as { ops: { op_id: string; body: unknown }[] })
@@ -134,6 +146,7 @@ test('two devices sync one account through the edge Worker, offline stretch incl
   assert.deepEqual([tx(lunchId)?.flag, tx(lunchId)?.meta], ['!', undefined], 'the undo restored the lunch draft');
   assert.equal((await new Remote(tablet.account).activity()).items.find((entry) => entry.id === item!.id)?.undo, undefined,
     'an undone merge offers no Undo');
+  assert.deepEqual((await cards()).map((entry) => entry.undo), [null], 'still one card, and no second Undo');
 
   // The user merges the pair: a user's merge confirms the lunch. The phone agrees.
   await tablet.ledger.engine.submit(() => [mergeOp(lunchId, alertId)]);

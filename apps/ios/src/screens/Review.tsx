@@ -4,7 +4,7 @@ import type { OpRecord } from '../db/oplog';
 import { twoDecimals } from '../decimal';
 import type { LedgerState } from '../ledger/state';
 import { readOp, type Entry } from '../ops';
-import { describeOp, mergePair, sourceLabel, summarizeEntry } from '../present';
+import { describeOp, draftReview, mergePair, sourceLabel, summarizeEntry } from '../present';
 import type { UnparsedEmail } from '../remote';
 import type { StoredResolution } from '../resolutions';
 import type { Draft } from '../useLedger';
@@ -120,24 +120,19 @@ export function ReviewScreen({ synced, state, drafts, conflicts, emails, emailsN
     {plain.length > 0 && <>
       <Text style={s.sectionLabel}>To review</Text>
       {plain.map((draft) => {
-        // A draft that absorbed a card hold: it can't be voided while merged, and an edit
-        // makes the merge permanent, so Undo comes first (OPS.md, unmerge).
-        const merge = state?.mergeKeeping(draft.id) ?? null;
-        const undoable = merge !== null && state !== null && state.merges().some((record) => record.opId === merge && state.undoable(record));
+        const review = draftReview(state, draft);
         return <View key={draft.id} style={s.card}>
           <EntryLine entry={draft.entry} />
           <View style={[s.row, { gap: 8 }]}>
-            <Pill tone="muted" label={merge ? 'Card hold' : sourceLabel(draft.entry)} />
+            <Pill tone="muted" label={review.label} />
             {synced && draft.pending && <Pill tone="muted" label="Not synced" />}
           </View>
-          {merge && <Text style={s.footnote}>
-            {undoable ? 'A card hold was matched to this entry. If that’s wrong, undo the merge before you edit it.' : 'A card hold was matched to this entry.'}
-          </Text>}
+          {review.note && <Text style={s.footnote}>{review.note}</Text>}
           <View style={[s.row, { gap: 8, flexWrap: 'wrap' }]}>
             <Button compact label="Confirm" disabled={busy} onPress={() => onConfirm(draft)} />
             <Button compact variant="secondary" label="Edit" disabled={busy} onPress={() => onEdit(draft)} />
-            {merge
-              ? undoable && <Button compact variant="secondary" label="Undo merge" disabled={busy} onPress={() => onUndoMerge(merge)} />
+            {review.action === 'undo'
+              ? <Button compact variant="secondary" label="Undo merge" disabled={busy} onPress={() => onUndoMerge(review.merge!)} />
               : <Button compact variant="destructive" label="Void" disabled={busy} onPress={() => onVoid(draft)} />}
           </View>
         </View>;

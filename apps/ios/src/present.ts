@@ -2,8 +2,9 @@
 
 import type { LedgerLine } from './db/queries';
 import { formatDecimal, negate, parseDecimal } from './decimal';
-import type { LedgerState } from './ledger/state';
-import { entryMeta, isEmailSourced, readOp, type Entry, type Posting, type TransactionEntry } from './ops';
+import type { LedgerState, MergeRecord } from './ledger/state';
+import { KIND_AUTH_HOLD, META, entryMeta, isEmailSourced, readOp, unmergeOp, type Entry, type Op, type Posting, type TransactionEntry } from './ops';
+import type { ActivityItem } from './remote';
 
 export const isSourceAccount = (account: string): boolean => /^(Assets|Liabilities):/.test(account);
 
@@ -69,6 +70,30 @@ export const today = (): string => {
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 };
 
+// What Review shows for a draft. A draft that keeps a merge in effect offers Undo while the
+// merge can be undone exactly, and Void once it cannot (an edit made it permanent; the void
+// then ends the merge and returns the absorbed entry to review). Only a merge that absorbed
+// a card hold (`kind: auth_hold`) is labelled as one.
+export interface DraftReview {
+  label: string;
+  note: string | null;
+  // The merge to undo, when `action` is 'undo'.
+  merge: string | null;
+  action: 'undo' | 'void';
+}
+
+export function draftReview(state: LedgerState | null, draft: { id: string; entry: Entry }): DraftReview {
+  const id = state?.mergeKeeping(draft.id) ?? null;
+  const record = id === null ? undefined : state!.merges().find((merge) => merge.opId === id);
+  if (!state || !record) return { label: sourceLabel(draft.entry), note: null, merge: null, action: 'void' };
+  const absorbed = state.get(record.absorb)?.entry;
+  const hold = absorbed !== undefined && entryMeta(absorbed)[META.kind] === KIND_AUTH_HOLD;
+  const matched = hold ? 'A card hold was matched to this entry.' : 'An email was matched to this entry.';
+  return state.undoable(record)
+    ? { label: hold ? 'Card hold' : 'Matched email', note: `${matched} If that’s wrong, undo the merge before you edit it.`, merge: id, action: 'undo' }
+    : { label: hold ? 'Card hold' : 'Matched email', note: matched, merge: null, action: 'void' };
+}
+
 // Which side of a duplicate pair a merge absorbs: the email-sourced draft. The other
 // entry is kept. Null when neither side can be absorbed.
 export function mergePair(state: LedgerState, draft: { id: string; entry: TransactionEntry }, other: string): { keep: string; absorb: string } | null {
@@ -77,4 +102,31 @@ export function mergePair(state: LedgerState, draft: { id: string; entry: Transa
   if (isEmailSourced(draft.entry)) return { keep: other, absorb: draft.id };
   if (isEmailSourced(candidate.entry) && candidate.entry.flag === '!') return { keep: draft.id, absorb: other };
   return null;
+}
+
+// One Activity card per change. The server's item for an automatic merge has the merge's op
+// id as its id, so it joins the replica's record of that merge: one card, whose Undo the
+// replica decides (offered only while the merge can be undone exactly), sending the
+// server's own undo body when it has one for this merge. A server item for a merge this
+// iPhone has not pulled yet has no Undo until it has. Other items (automatic
+// categorizations) keep the server's undo.
+export type ActivityCard =
+  | { kind: 'merge'; key: string; record: MergeRecord; undoable: boolean; undo: Op | null }
+  | { kind: 'remote'; key: string; item: ActivityItem; undo: Op | null };
+
+export function activityCards(merges: { record: MergeRecord; undoable: boolean }[], remote: ActivityItem[]): ActivityCard[] {
+  const served = new Map(remote.map((item) => [item.id, item]));
+  const known = new Set(merges.map(({ record }) => record.opId));
+  const cards: ActivityCard[] = merges.map(({ record, undoable }) => {
+    const body = served.get(record.opId)?.undo;
+    const exact = body?.op === 'unmerge' && body.merge_op === record.opId ? body : null;
+    const live = undoable && !record.undone;
+    return { kind: 'merge', key: record.opId, record, undoable: live, undo: live ? exact ?? unmergeOp(record.opId) : null };
+  });
+  for (const item of remote) {
+    if (known.has(item.id)) continue;
+    const undo = item.undo && item.undo.op !== 'unmerge' ? item.undo : null;
+    cards.push({ kind: 'remote', key: item.id, item, undo });
+  }
+  return cards;
 }

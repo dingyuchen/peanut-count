@@ -45,7 +45,18 @@
       "dependsOn": ["^build"]
     },
     "peanut-count-mobile#test": {
-      "dependsOn": ["^build"]
+      "dependsOn": ["^build"],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/crates/peanut-core/fixtures/**",
+        "$TURBO_ROOT$/crates/peanut-core/templates/fixtures/**",
+        "$TURBO_ROOT$/services/edge/src/**",
+        "$TURBO_ROOT$/services/edge/migrations/**",
+        "$TURBO_ROOT$/services/edge/test/dkim-signer.ts",
+        "$TURBO_ROOT$/services/edge/wrangler.jsonc",
+        "$TURBO_ROOT$/services/edge/package.json"
+      ],
+      "env": ["PEANUT_EDGE_URL", "PEANUT_EDGE_MAIL"]
     },
     "peanut-count-mobile#typecheck": {},
     "peanut-count#build": {

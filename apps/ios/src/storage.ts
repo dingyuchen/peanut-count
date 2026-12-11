@@ -7,7 +7,7 @@ import { LedgerClient, type LedgerDb } from './db/client';
 import type { Runner } from './db/oplog';
 import { StaleSessionError } from './net';
 import {
-  CONFLICT, PENDING, SENT, legacyImports, legacyScopes, statements as statementTable, type LegacyChoice, type LegacyOutcome, type Statement,
+  CONFLICT, PENDING, SENT, legacyImports, legacyScopes, preferences, statements as statementTable, type LegacyChoice, type LegacyOutcome, type Statement,
 } from './db/schema';
 import { formatDecimal, negate, parseDecimal } from './decimal';
 import { createOp, posting, transaction, voidOp, type Op } from './ops';
@@ -377,11 +377,36 @@ export async function undecidedLedgers(): Promise<EarlierLedger[]> {
   return (await earlierLedgers()).filter((ledger) => ledger.choice === null);
 }
 
+// The account this device's ledger syncs with (an app setting holding its user id). Its
+// ops never go to another account.
+export const BOUND_USER = 'sync.user';
+
+export class BoundElsewhereError extends Error {
+  constructor() {
+    super('This iPhone’s ledger belongs to another account.');
+    this.name = 'BoundElsewhereError';
+  }
+}
+
+const boundUser = (db: LedgerDb) => db.select({ value: preferences.value }).from(preferences).where(eq(preferences.key, BOUND_USER));
+
 // Records which earlier ledgers to link to this ledger and which to keep as they are.
-export function chooseEarlierLedgers(choices: ReadonlyMap<string, LegacyChoice>): Promise<void> {
+// Signed in, the choices are for `destination` (a user id): they are written with it, in
+// the same transaction that binds this ledger to that account, before anything is
+// converted. So an interrupted conversion resumes for that account only, and another
+// account that signs in later finds the ledger bound to the first, not the scopes decided.
+// Signed out (null), they stay on this iPhone until the first sign-in binds the ledger.
+export function chooseEarlierLedgers(choices: ReadonlyMap<string, LegacyChoice>, destination: string | null = null): Promise<void> {
   return withLedger((ledger) => ledger.transaction(async (tx) => {
+    if (destination !== null) {
+      const bound = (await boundUser(tx).get())?.value;
+      if (bound !== undefined && bound !== destination) throw new BoundElsewhereError();
+      await tx.insert(preferences).values({ key: BOUND_USER, value: destination })
+        .onConflictDoUpdate({ target: preferences.key, set: { value: destination } }).run();
+    }
     for (const [scope, choice] of choices) {
-      await tx.insert(legacyScopes).values({ scope, choice }).onConflictDoUpdate({ target: legacyScopes.scope, set: { choice } }).run();
+      await tx.insert(legacyScopes).values({ scope, choice, destination })
+        .onConflictDoUpdate({ target: legacyScopes.scope, set: { choice, destination } }).run();
     }
   }));
 }
@@ -392,14 +417,16 @@ export interface LinkReport {
   divergent: number;
 }
 
-// Converts every statement of the linked scopes that has no outcome yet. Safe to call
+// Converts every statement of the linked scopes that has no outcome yet: those linked
+// signed out, and those linked for the account this ledger is bound to. Safe to call
 // again at any time: the outcome rows say what is done. Statements whose rows fail the
 // checks are recorded as failed (see retryEarlier); copies of one PDF with different rows
 // wait in review (see keepCopy).
 export async function linkEarlier(engine: SyncEngine): Promise<LinkReport> {
   const report: LinkReport = { imported: 0, failed: 0, divergent: 0 };
   const { copies, decided } = await withLedger(async ({ db }) => {
-    const linked = db.select({ scope: legacyScopes.scope }).from(legacyScopes).where(eq(legacyScopes.choice, 'linked'));
+    const linked = db.select({ scope: legacyScopes.scope }).from(legacyScopes).where(and(eq(legacyScopes.choice, 'linked'),
+      sql`(${legacyScopes.destination} IS NULL OR ${legacyScopes.destination} = (${boundUser(db)}))`));
     const [copies, decided] = await Promise.all([
       db.select({ scope: statementTable.scope, body: statementTable.body, pending: statementTable.pending }).from(statementTable)
         .where(inArray(statementTable.scope, linked)).orderBy(asc(rowid)).all(),
@@ -515,10 +542,14 @@ export async function keepCopy(engine: SyncEngine, id: string, scope: string | n
     return;
   }
   const marker = group.copies.find((copy) => copy.scope === IMPORT_SCOPE);
-  // Confirmed entries are reversed, drafts voided (OPS.md: only drafts can be voided).
+  // The entries the imported copy has in effect now: its transactions that are still active
+  // and not reversed. Earlier replacements already reversed or voided theirs, and a target
+  // is never reversed twice. Confirmed entries are reversed, drafts voided (OPS.md: only
+  // drafts can be voided).
   const undo = (state: LedgerState): Op[] => state.directives().flatMap((directive) => {
     const { entry } = directive;
     if (directive.status !== 'active' || entry.type !== 'transaction' || entry.meta?.statement !== id) return [];
+    if (state.isReversed(directive.id)) return [];
     return [entry.flag === '!' ? voidOp(directive.id) : createOp({ type: 'reverse', date: today(), target: directive.id })];
   });
   await engine.submit((state) => [...(marker ? undo(state) : []), ...statementOps(chosen.statement)], {

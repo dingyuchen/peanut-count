@@ -560,9 +560,60 @@ test('transient failures retry with capped, jittered backoff, honor Retry-After,
   }
 });
 
+test('no automatic trigger comes before the server’s earliest retry time; a sync 409 stops and shows', async () => {
+  const server = new FakeServer();
+  const timers = manualTimers();
+  let clock = 1_000_000;
+  const phone = await device({ timers, now: () => clock, random: () => 1, retryBaseMs: 1000, retryMaxMs: 8000, debounceMs: 2000 });
+  try {
+    const transport = server.transport('phone');
+    let answer: Error | null = null;
+    let requests = 0;
+    phone.engine.setTransport({ ...transport, pull: async (since, limit) => {
+      requests += 1;
+      if (answer) throw answer;
+      return transport.pull(since, limit);
+    } });
+    const due = () => Math.min(...[...timers.pending.values()].map(({ delay }) => delay));
+
+    for (const [asked, wait] of [[new HttpError(429, 'rate_limited', 'Slow down.', 30_000), 30_000], [new HttpError(429, 'rate_limited', 'Slow down.'), 1000],
+      [new HttpError(503, 'unavailable', 'Try later.', 20_000), 20_000]] as const) {
+      answer = asked;
+      await assert.rejects(phone.engine.sync(), HttpError);
+      const sent = requests;
+      // A local edit (2 s debounce), the network coming back and the foreground all wait.
+      await phone.engine.submit(() => [coffee()]);
+      assert.ok(due() >= wait, `the edit's sync waits ${wait} ms, not ${due()}`);
+      clock += wait / 2;
+      phone.engine.nudge();
+      assert.equal(await phone.engine.syncSoon(), null);
+      await settled(phone.engine);
+      assert.equal(requests, sent, 'nothing went out before the time the server named');
+      assert.ok(phone.engine.status.retryAt! >= clock + wait / 2 - 1);
+      // Then the scheduled round goes.
+      clock += wait / 2;
+      answer = null;
+      timers.pending.clear();
+      assert.notEqual(await phone.engine.syncSoon(), null);
+      assert.ok(requests > sent, 'sent once the time has come');
+    }
+
+    // A 409 on sync is not retried by itself; it is shown.
+    answer = new HttpError(409, 'conflict', 'The ledger changed.');
+    timers.pending.clear();
+    await assert.rejects(phone.engine.sync(), HttpError);
+    assert.equal(timers.pending.size, 0, 'no retry is scheduled');
+    assert.equal(phone.engine.status.phase, 'error');
+    assert.equal(phone.engine.status.message, 'The ledger changed.');
+  } finally {
+    phone.engine.setTransport(null);
+    await phone.close();
+  }
+});
+
 test('an activity undo is pushed exactly as served, key order included', async () => {
   // The Durable Object recognizes a stale undo by its body (OPS.md "Matcher"), so the app
-  // queues the served body itself (App.tsx onUndoRemote), never a rebuilt or parsed one.
+  // queues the served body itself (present.ts activityCards), never a rebuilt or parsed one.
   const server = new FakeServer();
   const phone = await connect(server);
   try {
