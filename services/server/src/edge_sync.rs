@@ -155,17 +155,24 @@ impl Edge {
         })
     }
 
-    async fn send(
+    fn request(
         &self,
         method: Method,
         path: &str,
         query: &[(&str, &str)],
         token: Option<&str>,
         body: Option<Vec<u8>>,
-    ) -> Result<Response> {
+    ) -> reqwest::RequestBuilder {
         let mut url = self.url.clone();
         url.set_path(path);
-        let mut request = self.client.request(method, url).query(query);
+        let mut request = self
+            .client
+            .request(method, url)
+            .header(
+                "X-Peanut-Client",
+                concat!("cli/", env!("CARGO_PKG_VERSION")),
+            )
+            .query(query);
         if let Some(token) = token {
             request = request.bearer_auth(token);
         }
@@ -175,6 +182,17 @@ impl Edge {
                 .body(body);
         }
         request
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        token: Option<&str>,
+        body: Option<Vec<u8>>,
+    ) -> Result<Response> {
+        self.request(method, path, query, token, body)
             .send()
             .await
             .with_context(|| format!("request {path}"))
@@ -543,9 +561,24 @@ async fn checked(response: Response) -> Result<Response> {
     if status.is_success() {
         return Ok(response);
     }
-    let details = serde_json::from_slice::<ApiError>(&response.bytes().await?)
-        .ok()
-        .map(|error| format!("{}: {}", error.error.code, error.error.message));
+    let bytes = response.bytes().await?;
+    let details = if status == StatusCode::UPGRADE_REQUIRED {
+        #[derive(Deserialize)]
+        struct UpgradeRequired {
+            min_client_version: String,
+        }
+        Some(match serde_json::from_slice::<UpgradeRequired>(&bytes) {
+            Ok(error) => format!(
+                "Update peanut-count to version {} or later to sync",
+                error.min_client_version
+            ),
+            Err(_) => "Update peanut-count to sync".to_string(),
+        })
+    } else {
+        serde_json::from_slice::<ApiError>(&bytes)
+            .ok()
+            .map(|error| format!("{}: {}", error.error.code, error.error.message))
+    };
     Err(HttpError { status, details }.into())
 }
 
@@ -622,4 +655,38 @@ fn save_credentials(path: &Path, origin: &str, session: &Session) -> Result<()> 
         .map_err(|err| err.error)
         .context("save edge credentials")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sets_the_cli_version_on_requests() {
+        let edge = Edge::new("https://edge.test").unwrap();
+        let request = edge
+            .request(Method::GET, "/v1/sync", &[], None, None)
+            .build()
+            .unwrap();
+        assert_eq!(
+            request.headers()["x-peanut-client"],
+            concat!("cli/", env!("CARGO_PKG_VERSION"))
+        );
+    }
+
+    #[tokio::test]
+    async fn reports_the_required_version_without_retrying() {
+        let response = axum::http::Response::builder()
+            .status(StatusCode::UPGRADE_REQUIRED)
+            .body(json!({"code": "client_too_old", "min_client_version": "2.3.4"}).to_string())
+            .unwrap()
+            .into();
+        let error = checked(response).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Update peanut-count to version 2.3.4 or later")
+        );
+        assert!(!retryable_push_error(&error));
+    }
 }

@@ -43,7 +43,7 @@ export function HomeScreen({ items, statusLabel, synced, reviewCount, busy, bann
   refreshing: boolean;
   onAdd: () => void;
   onImport: () => void;
-  onSync: () => void;
+  onSync?: () => void;
   onReview: () => void;
   onOpen: (item: HomeItem) => void;
 }) {
@@ -96,7 +96,7 @@ export function HomeScreen({ items, statusLabel, synced, reviewCount, busy, bann
     keyExtractor={(item) => item.key}
     contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: 32 }}
     stickySectionHeadersEnabled={false}
-    refreshControl={synced ? <RefreshControl refreshing={refreshing} onRefresh={onSync} tintColor={c.muted} /> : undefined}
+    refreshControl={synced && onSync ? <RefreshControl refreshing={refreshing} onRefresh={onSync} tintColor={c.muted} /> : undefined}
     ListHeaderComponent={header}
     ListEmptyComponent={<View style={{ marginTop: 16 }}><EmptyState synced={synced} /></View>}
     renderSectionHeader={({ section }) => <View style={{ marginTop: 24, marginBottom: 8, gap: 2 }}>

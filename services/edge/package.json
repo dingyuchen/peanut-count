@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
-    "build": "wrangler deploy --dry-run",
+    "build": "wrangler deploy --dry-run && wrangler deploy --dry-run --env staging && wrangler deploy --dry-run --env production",
     "test": "vitest run && node --test test/cli/integration.mjs",
     "lint": "tsc --noEmit"
   },

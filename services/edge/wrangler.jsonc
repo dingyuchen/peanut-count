@@ -1,11 +1,7 @@
-// Secrets (not committed): JWT_SECRET, at least 32 random bytes, for HS256 access tokens.
-//   Production: `npx wrangler secret put JWT_SECRET`. Local: `JWT_SECRET=...` in services/edge/.dev.vars.
-// Optional RAW_EMAIL_KEY: 32 random bytes encoded as unpadded base64url, for temporary encrypted MIME.
-// Optional RAW_EMAIL_PREVIOUS_KEYS: JSON array of prior base64url keys retained during rotation.
-// Placeholders to replace before going live: database_id, APP_DOMAIN (passkey RP ID), INGEST_DOMAIN,
-//   APPLE_APP_ID (served in apple-app-site-association) and MAIL_FROM (an Email Sending domain sender).
+// Deployment placeholders: rg -n 'REPLACE_ME|example[.]com|00000000-0000-4000-8000-000000000000' services/edge/wrangler.jsonc apps/ios/eas.json
+// Set Worker secrets with Wrangler. Local development uses the gitignored .dev.vars file.
 {
-  "name": "peanut-count-edge",
+  "name": "peanut-count-edge-local",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-10",
   "compatibility_flags": ["nodejs_compat"],
@@ -21,9 +17,63 @@
   "r2_buckets": [{ "binding": "BACKUPS", "bucket_name": "peanut-backups" }],
   "send_email": [{ "name": "EMAIL" }],
   "vars": {
+    "ENVIRONMENT": "local",
+    "MIN_CLIENT_VERSION": "0.1.0",
     "APP_DOMAIN": "ledger.example.com",
     "INGEST_DOMAIN": "ingest.example.com",
-    "APPLE_APP_ID": "TEAMID.com.example.peanut",
+    "APPLE_APP_ID": "REPLACE_ME_APPLE_TEAM_ID.org.peanutcount.ios",
     "MAIL_FROM": "login@ledger.example.com"
+  },
+  "env": {
+    "staging": {
+      "name": "peanut-count-edge-staging",
+      "observability": {
+        "enabled": true,
+        // Capture application logs without request URLs or email event metadata.
+        "logs": { "enabled": true, "invocation_logs": false },
+        "traces": { "enabled": false }
+      },
+      "durable_objects": { "bindings": [{ "name": "LEDGER", "class_name": "UserLedger" }] },
+      "d1_databases": [{
+        "binding": "REGISTRY",
+        "database_name": "peanut-registry-staging",
+        "database_id": "00000000-0000-4000-8000-000000000000"
+      }],
+      "r2_buckets": [{ "binding": "BACKUPS", "bucket_name": "peanut-backups-staging" }],
+      "send_email": [{ "name": "EMAIL" }],
+      "vars": {
+        "ENVIRONMENT": "staging",
+        "MIN_CLIENT_VERSION": "0.1.0",
+        "APP_DOMAIN": "staging.example.com",
+        "INGEST_DOMAIN": "ingest.staging.example.com",
+        "APPLE_APP_ID": "REPLACE_ME_APPLE_TEAM_ID.org.peanutcount.ios.staging",
+        "MAIL_FROM": "login@staging.example.com"
+      }
+    },
+    "production": {
+      "name": "peanut-count-edge",
+      "observability": {
+        "enabled": true,
+        // Capture application logs without request URLs or email event metadata.
+        "logs": { "enabled": true, "invocation_logs": false },
+        "traces": { "enabled": false }
+      },
+      "durable_objects": { "bindings": [{ "name": "LEDGER", "class_name": "UserLedger" }] },
+      "d1_databases": [{
+        "binding": "REGISTRY",
+        "database_name": "peanut-registry-production",
+        "database_id": "00000000-0000-4000-8000-000000000000"
+      }],
+      "r2_buckets": [{ "binding": "BACKUPS", "bucket_name": "peanut-backups-production" }],
+      "send_email": [{ "name": "EMAIL" }],
+      "vars": {
+        "ENVIRONMENT": "production",
+        "MIN_CLIENT_VERSION": "0.1.0",
+        "APP_DOMAIN": "example.com",
+        "INGEST_DOMAIN": "ingest.example.com",
+        "APPLE_APP_ID": "REPLACE_ME_APPLE_TEAM_ID.org.peanutcount.ios",
+        "MAIL_FROM": "login@example.com"
+      }
+    }
   }
 }

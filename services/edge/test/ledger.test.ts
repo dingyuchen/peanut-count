@@ -69,7 +69,7 @@ it('rejects only the op the core faults on and keeps processing the push', async
       ({ op_id, body: { type: 'open', date: '2026-01-01', account: 'Assets:Fault' + i } }))
     const response = await post('/v1/sync', { device_id: a.device_id, base_seq: 2, ops }, a.access_token)
     expect(response.status).toBe(200)
-    expect(await response.json()).toEqual({ head: 4,
+    expect(await response.json()).toEqual({ head: 4, min_client_version: env.MIN_CLIENT_VERSION,
       accepted: [expect.objectContaining({ op_id: ops[0].op_id, seq: 3 }), expect.objectContaining({ op_id: ops[2].op_id, seq: 4 })],
       rejected: [{ op_id: bad, code: 'internal', reason: 'The ledger core failed on this op' }] })
   } finally { spy.mockRestore() }

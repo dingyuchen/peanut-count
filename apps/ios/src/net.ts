@@ -2,6 +2,8 @@
 // (`{ "error": { "code", "message" } }`). The fetch function is passed in: the app uses
 // expo/fetch, and tests use an in-memory server.
 
+import app from '../app.json' with { type: 'json' };
+
 export interface FetchResponse {
   status: number;
   ok: boolean;
@@ -72,6 +74,7 @@ export async function request<T>(fetch: Fetch, server: string, path: string, { m
       method,
       headers: {
         Accept: 'application/json',
+        'X-Peanut-Client': `ios/${app.expo.version}`,
         ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
@@ -89,7 +92,14 @@ export async function request<T>(fetch: Fetch, server: string, path: string, { m
   }
   if (signal?.aborted) throw new StaleSessionError();
   if (!response.ok) {
-    const payload = await response.json().catch(() => null) as { error?: { code?: unknown; message?: unknown } } | null;
+    const payload = await response.json().catch(() => null) as {
+      min_client_version?: unknown; error?: { code?: unknown; message?: unknown };
+    } | null;
+    if (response.status === 426) {
+      const minimum = payload?.min_client_version;
+      const message = typeof minimum === 'string' ? `Sync requires app version ${minimum} or later.` : 'Install the latest app to sync.';
+      throw new HttpError(426, 'client_too_old', message);
+    }
     const code = typeof payload?.error?.code === 'string' ? payload.error.code : 'http_error';
     const message = typeof payload?.error?.message === 'string' ? payload.error.message : `Server returned HTTP ${response.status}.`;
     throw new HttpError(response.status, code, message, retryAfter(response.headers?.get('Retry-After')));

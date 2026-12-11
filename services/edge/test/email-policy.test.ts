@@ -42,7 +42,7 @@ async function decide(raw: string, { verified = false, allowlisted = false, addr
   if (message.ambiguity) return 'ambiguous'
   const sender = rawSender(message, await parseMime(message.bytes))
   if (!sender) return
-  return senderPolicy(message, sender, 'bounce@forwarder.test', { verified, allowlisted, addresses }, { resolver: keys, log })
+  return senderPolicy(message, sender, { verified, allowlisted, addresses }, { resolver: keys, log })
 }
 
 it('accepts an allowlisted bank signed by its own or an aligned domain', async () => {
@@ -69,13 +69,13 @@ it('keeps tenants under a shared public suffix apart (*.sch.uk, github.io)', asy
   expect(await decide(await signed(pages, 'mail.alice.github.io'), { verified: true })).toEqual(bookable)
 })
 
-it('never trusts an Authentication-Results header, but logs it', async () => {
+it('ignores Authentication-Results claims and logs only the header count', async () => {
   const log = vi.fn()
   expect(await decide(forged + mail(bank), { allowlisted: true }, log)).toBeUndefined()
-  expect(log).toHaveBeenCalledWith(expect.objectContaining({
-    event: 'email_sender_policy', verdict: 'reject', from_domain: 'example-bank.test', known: true, dkim: [],
-    received: [{ header: 'authentication-results', authserv_id: 'mx.cloudflare.net', results: ['dkim=pass header.d=example-bank.test'] }],
-  }))
+  expect(log).toHaveBeenCalledExactlyOnceWith({
+    event: 'email_sender_policy', verdict: 'reject', known: true, path: 'bank', dkim: [], received: 1,
+    outcome: null, unsigned: null, message_id_signed: null, date_signed: null,
+  })
   // A forged pass on top of a real but unaligned signature still fails.
   expect(await decide(forged + await signed(bank, 'forwarder.test', 'fwd'), { allowlisted: true })).toBeUndefined()
   const arc = 'ARC-Authentication-Results: i=1; mx.cloudflare.net; dkim=pass header.d=example-bank.test; arc=none\r\n'
@@ -114,7 +114,7 @@ it('refuses an ambiguous reading in the policy itself, before any lookup', async
     const sender = { field: message.byName.get('from')?.[0] ?? 0, address: bank, domain: 'example-bank.test' }
     const log = vi.fn()
     const lookups = resolver.names.length
-    expect(await senderPolicy(message, sender, 'bounce@forwarder.test', { verified: false, allowlisted: true, addresses: [customer] },
+    expect(await senderPolicy(message, sender, { verified: false, allowlisted: true, addresses: [customer] },
       { resolver, log })).toBeUndefined()
     expect(resolver.names).toHaveLength(lookups)
     expect(log).toHaveBeenCalledWith(expect.objectContaining({ verdict: 'reject', ambiguity: message.ambiguity }))

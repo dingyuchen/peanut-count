@@ -84,7 +84,8 @@ export async function startEdgeWorker(): Promise<EdgeWorker> {
     r2Buckets: ['BACKUPS'],
     email: { send_email: [{ name: 'EMAIL' }] },
     bindings: {
-      APP_DOMAIN: 'ledger.example.com', INGEST_DOMAIN: 'ingest.example.com', APPLE_APP_ID: 'TEAMID.com.example.peanut',
+      ENVIRONMENT: 'local', MIN_CLIENT_VERSION: '0.1.0',
+      APP_DOMAIN: 'ledger.example.com', INGEST_DOMAIN: 'ingest.example.com', APPLE_APP_ID: 'TESTTEAMID.org.peanutcount.ios',
       MAIL_FROM: 'login@ledger.example.com', JWT_SECRET: 'client-test-fixture-secret-with-at-least-32-bytes',
     },
     outboundService: async (request: Request) => {

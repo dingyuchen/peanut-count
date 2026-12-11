@@ -56,6 +56,12 @@ export class Registry {
     return [this.query('INSERT INTO users(id) VALUES(?)', id),
       this.query('INSERT INTO inbound_aliases(token,user_id) VALUES(?,?)', aliasToken(), id)]
   }
+  async ensureSmokeUser(id: string) {
+    await this.db.batch([
+      this.query('INSERT INTO users(id) VALUES(?) ON CONFLICT(id) DO NOTHING', id),
+      this.query('INSERT INTO inbound_aliases(token,user_id) VALUES(?,?) ON CONFLICT(user_id) WHERE revoked_at IS NULL DO NOTHING', aliasToken(), id),
+    ])
+  }
   async verifiedEmailUser(email: string, linkedUser: string | null) {
     const id = linkedUser ?? crypto.randomUUID()
     // Check and create together. Concurrent verifications of one email resolve to the same account.

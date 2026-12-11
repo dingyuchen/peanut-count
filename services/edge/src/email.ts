@@ -124,7 +124,7 @@ export async function receiveEmail(message: ForwardableEmailMessage, env: Bindin
   // could split differently is refused outright, never held for review.
   const rawMessage = readRawMessage(raw)
   if (rawMessage.ambiguity) {
-    console.log(JSON.stringify({ event: 'email_ambiguous_header', user, ambiguity: rawMessage.ambiguity }))
+    console.log(JSON.stringify({ event: 'email_ambiguous_header', ambiguity: rawMessage.ambiguity }))
     return reject('Ambiguous message header')
   }
   let mail: Email
@@ -136,7 +136,7 @@ export async function receiveEmail(message: ForwardableEmailMessage, env: Bindin
   // DKIM is verified before the booking budget is touched. Key lookups that miss the cache are bounded per token.
   // A failed or refused lookup throws TemporaryFailure: Cloudflare then answers 4xx and the sender retries.
   const resolver = new BoundedResolver(defaultKeyResolver, token, () => registry.inboundKeyLookup(token))
-  const auth = await senderPolicy(rawMessage, sender, message.from, trust, { resolver })
+  const auth = await senderPolicy(rawMessage, sender, trust, { resolver })
   if (!auth) return reject('Unauthorized sender')
 
   // The attached From describes the trusted user's original. It cannot authenticate the wrapper.
