@@ -618,7 +618,7 @@ export class UserLedger extends DurableObject<Bindings> {
         if (seen.length) return { status: 'duplicate' as const, fingerprint }
         // One debit per distinct message, in the same serialized transaction as deduplication: redeliveries are free.
         const budget = this.debitIntake(token, received)
-        if (budget === 'ceiling') console.warn(JSON.stringify({ event: 'email_inbound_ceiling' }))
+        if (budget === 'ceiling') console.warn(JSON.stringify({ event: 'email_inbound_ceiling', user: owner }))
         const bookable = auth.outcome === 'bookable'
         // Over budget, mail is held without running the parser. Mail that may not book is parsed for the review
         // card only.

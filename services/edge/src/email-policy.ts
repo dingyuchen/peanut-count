@@ -81,6 +81,21 @@ export function parseAuthenticationResults(value: string) {
   return { authservId, results: parsed }
 }
 
+// What earlier hops claimed, for the log line. ARC-Authentication-Results start with an i= instance.
+function receivedAuthentication(message: RawMessage) {
+  return message.fields.filter(({ name }) => name === 'authentication-results' || name === 'arc-authentication-results')
+    .slice(0, 6).map(field => {
+      const value = fieldValue(field)
+      const parsed = parseAuthenticationResults(field.name === 'authentication-results' ? value : value.replace(/^\s*i\s*=\s*\d+\s*;/i, ''))
+      return {
+        header: field.name,
+        authserv_id: parsed?.authservId.slice(0, 100) ?? null,
+        results: parsed?.results.slice(0, 10).map(({ method, result, properties }) =>
+          [`${method}=${result}`, properties.has('header.d') && `header.d=${properties.get('header.d')}`].filter(Boolean).join(' ')) ?? null,
+      }
+    })
+}
+
 /**
  * The organizational domain used for relaxed DKIM alignment: the registrable domain under the Public Suffix
  * List, ICANN and private sections both (tldts, pinned). Tenants under a shared suffix (*.sch.uk, github.io)
@@ -241,18 +256,18 @@ const outcomeRank: Record<IntakeOutcome, number> = { bookable: 0, unverified_rec
  * From address must be a known sender: an allowlisted bank domain (auto-forward), one of the user's verified
  * addresses (manual forward), or Gmail's forwarding confirmation sender. A DKIM signature aligned with the From
  * domain must verify and cover the very From field that `sender` was read from. Received Authentication-Results
- * and ARC fields are untrusted. Logs record their presence only.
+ * and ARC fields are only logged.
  *
  * Accepted mail books automatically only when one such signature also signs the fields the core interprets
  * (`interpreted`, and Date unless a signed Message-ID keys deduplication) and, for a bank forward, a To or Cc
  * naming one of the user's verified addresses. Otherwise it is held for review. An unsigned Message-ID or Date
  * is withheld from the core.
  */
-export async function senderPolicy(message: RawMessage, sender: Sender, trust: SenderTrust,
+export async function senderPolicy(message: RawMessage, sender: Sender, envelope: string, trust: SenderTrust,
   options: PolicyOptions = {}): Promise<IntakeAuth | undefined> {
   const log = options.log ?? logJson
   if (message.ambiguity) {
-    log({ event: 'email_sender_policy', verdict: 'reject', ambiguity: message.ambiguity })
+    log({ event: 'email_sender_policy', verdict: 'reject', from_domain: sender.domain, ambiguity: message.ambiguity })
     return
   }
   const gmail = sender.address === gmailConfirmationSender
@@ -270,12 +285,12 @@ export async function senderPolicy(message: RawMessage, sender: Sender, trust: S
     .sort((a, b) => outcomeRank[a.outcome] - outcomeRank[b.outcome] || Number(b.messageId) - Number(a.messageId) ||
       Number(b.date) - Number(a.date))
   log({
-    event: 'email_sender_policy', verdict: best ? 'accept' : temporary ? 'tempfail' : 'reject',
-    known, path: gmail ? 'gmail' : bank ? 'bank' : 'forward',
+    event: 'email_sender_policy', verdict: best ? 'accept' : temporary ? 'tempfail' : 'reject', from_domain: sender.domain,
+    envelope_domain: senderDomain(envelope) ?? null, known, path: gmail ? 'gmail' : bank ? 'bank' : 'forward',
     outcome: best?.outcome ?? null, unsigned: best?.missing ?? null, message_id_signed: best?.messageId ?? null,
-    date_signed: best?.date ?? null, dkim: dkim.map(({ result }) => result),
-    received: message.fields.filter(({ name }) => name === 'authentication-results' || name === 'arc-authentication-results').length,
+    date_signed: best?.date ?? null, dkim: dkim.map(({ covered: _, headers: __, ...verdict }) => verdict),
+    received: receivedAuthentication(message),
   })
-  if (temporary) throw new TemporaryFailure('DKIM key lookup failed')
+  if (temporary) throw new TemporaryFailure(`DKIM key lookup failed for ${sender.domain}`)
   return best && { version: authPolicyVersion, outcome: best.outcome, messageIdSigned: best.messageId, dateSigned: best.date }
 }
