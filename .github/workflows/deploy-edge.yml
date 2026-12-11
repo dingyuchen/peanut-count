@@ -1,0 +1,99 @@
+name: Deploy edge
+
+on:
+  workflow_run:
+    workflows: [Build and test]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Git ref to deploy (defaults to the latest edge-v* tag)'
+        type: string
+        required: false
+  push:
+    tags: ['edge-v*']
+
+permissions:
+  contents: read
+
+jobs:
+  staging:
+    if: >-
+      vars.EDGE_DEPLOY_ENABLED == 'true' &&
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    environment: staging
+    concurrency:
+      group: edge-staging
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build
+      - run: npm ci
+      - run: npx turbo run build --filter=peanut-count-edge
+      - name: Migrate and deploy staging
+        working-directory: services/edge
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          npx --no-install wrangler d1 migrations apply peanut-registry-staging --remote --env staging
+          npx --no-install wrangler deploy --env staging
+      - name: Smoke test staging
+        working-directory: services/edge
+        env:
+          EDGE_BASE_URL: ${{ vars.EDGE_BASE_URL }}
+          SMOKE_TEST_SECRET: ${{ secrets.SMOKE_TEST_SECRET }}
+        run: node scripts/smoke.ts --env staging --base-url "$EDGE_BASE_URL"
+
+  production:
+    if: >-
+      vars.EDGE_DEPLOY_ENABLED == 'true' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/edge-v')))
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: edge-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve default production tag
+        if: github.event_name == 'workflow_dispatch' && inputs.ref == ''
+        run: |
+          ref="$(git tag --list 'edge-v*' --sort=-version:refname | sed -n '1p')"
+          if [[ -z "$ref" ]]; then
+            echo 'No edge-v* tag exists. Pass a tested git ref or create a release tag.' >&2
+            exit 1
+          fi
+          git checkout --detach "refs/tags/$ref"
+      - name: Verify the production ref is on main
+        run: git merge-base --is-ancestor HEAD refs/remotes/origin/main
+      - uses: ./.github/actions/setup-build
+      - run: npm ci
+      - run: npx turbo run build --filter=peanut-count-edge
+      - name: Migrate and deploy production
+        working-directory: services/edge
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          npx --no-install wrangler d1 migrations apply peanut-registry-production --remote --env production
+          npx --no-install wrangler deploy --env production
+      - name: Smoke test production
+        working-directory: services/edge
+        env:
+          EDGE_BASE_URL: ${{ vars.EDGE_BASE_URL }}
+        run: node scripts/smoke.ts --env production --base-url "$EDGE_BASE_URL"
